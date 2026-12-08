@@ -1,0 +1,421 @@
+---
+title: Workflows
+description: Define multi-step processes with branches, loops, parallelism, retries, compensation, human approval and cron schedules.
+icon: Workflow
+---
+
+`pkg/workflow` runs a list of steps against a shared `State`. Steps can branch, loop, fan out, wait for a person or an external signal, and roll back completed work when something fails. Runs execute in-process; add Redis-backed persistence to survive restarts.
+
+<WorkflowBuilder />
+
+## Define a workflow
+
+```go title="order.go"
+import "github.com/nuulab/goflow/pkg/workflow"
+
+wf := workflow.New("order-process").
+    Step("validate", func(ctx context.Context, s *workflow.State) (any, error) {
+        if _, ok := s.Get("order_id"); !ok {
+            return nil, workflow.NewFatalError("order_id is required")
+        }
+        return "ok", nil
+    }).Then().
+    Step("charge", chargeCard).Then().
+    Step("notify", sendReceipt).Then().
+    Build()
+```
+
+Every step handler has the signature `func(ctx context.Context, s *workflow.State) (any, error)`. The returned value is stored as the step's result, so later steps can read it:
+
+```go
+func sendReceipt(ctx context.Context, s *workflow.State) (any, error) {
+    txn, _ := s.GetResult("charge")
+    email, _ := s.Get("email")
+    return nil, mailer.Send(ctx, email.(string), txn.(string))
+}
+```
+
+`s.Data` holds the input map passed when the run starts and `s.StepResults` holds step results. Read and write them through the concurrency-safe accessors: `Get`, `Value`, `Set`, `Delete`, `Update(func(map[string]any))` for atomic read-modify-write, `GetResult`, `SetResult`, `DataCopy` and `ResultsCopy`. Indexing the maps directly is only safe when no parallel branch is running. `Step(...)` returns an `*ActionBuilder` (for `Retry`, `Timeout`, `Compensate`); call `.Then()` to get back to the workflow builder.
+
+<Mermaid
+  chart={`flowchart LR
+  start([StartRun]) --> validate --> inv[check_inventory<br/>retry x3]
+  inv --> cond{total > 1000?}
+  cond -- yes --> approve[AwaitApproval]
+  cond -- no --> auto[auto_approve]
+  approve --> charge
+  auto --> charge[charge_card<br/>compensate: refund]
+  charge --> par{{Parallel}}
+  par --> ship[ship_order]
+  par --> email[send_confirmation]
+  ship --> done([completed])
+  email --> done
+  charge -. step fails .-> comp[run compensations<br/>in reverse]`}
+/>
+
+## Run a workflow
+
+<Tabs items={['StartRun (async)', 'Execute (sync)']}>
+  <Tab value="StartRun (async)">
+    ```go
+    engine := workflow.NewEngine(nil) // nil: in-memory only
+    engine.Register(wf)
+
+    run, err := engine.StartRun(ctx, "order-process", map[string]any{
+        "order_id": "ord-123",
+        "total":    1500.0,
+    })
+    if err != nil {
+        log.Fatal(err) // workflow not registered
+    }
+
+    final, err := run.Wait(ctx) // *workflow.StateSnapshot
+    fmt.Println(final.Status, final.StepResults)
+    ```
+
+    `RunHandle` also offers `Status(ctx)`, `Snapshot(ctx)`, `Done()`, `Readable()` and `ReadableContext(ctx)`. `engine.GetRun(id)` returns a handle without checking that the run exists; `engine.LookupRun(ctx, id)` returns `ErrRunNotFound` for unknown runs and `engine.RunExists(ctx, id)` reports whether a run is live, finished or persisted. `engine.Start(...)` is the same as `StartRun` but returns only the run ID.
+  </Tab>
+  <Tab value="Execute (sync)">
+    ```go
+    engine := workflow.NewEngine(nil)
+
+    state, err := engine.Execute(ctx, wf, map[string]any{"order_id": "ord-123"})
+    if err != nil {
+        log.Printf("failed: %v (status %s)", err, state.Status)
+    }
+    ```
+
+    `Execute` does not need `Register`, but `Resume`, cron and webhooks look workflows up by name, so register anything you want to start that way.
+  </Tab>
+</Tabs>
+
+<Callout type="warn" title="Run context">
+  A run uses the context passed to `StartRun` for its whole lifetime. Passing an HTTP request context cancels the run when the request ends; use a long-lived context for background runs.
+</Callout>
+
+Run statuses: `pending`, `running`, `paused`, `awaiting_signal`, `awaiting_approval`, `compensating` (transient, while compensations run), and the terminal `completed`, `failed` and `compensated`. `Status.IsTerminal()` reports whether a status is final.
+
+### Pause and resume a live run
+
+```go
+engine.Pause(runID)   // the current step finishes, then the status becomes "paused"
+engine.Unpause(runID) // continue with the next step
+engine.IsPaused(runID)
+```
+
+Pausing is cooperative: the engine checks the flag between steps, so a step that is running (or waiting for a signal) finishes first. A paused run keeps its goroutine and is saved with status `paused` if persistence is configured. `engine.Resume(ctx, runID)` on a live paused run also unpauses it. `Pause` and `Unpause` return `ErrRunNotFound` for unknown runs and `ErrRunNotActive` for runs that are not executing in this engine.
+
+## Control flow
+
+Branch, loop and parallel blocks take `workflow.Step` values. Build nested steps with the package-level constructors, which take the same options as the builder methods:
+
+| Constructor | Options |
+| --- | --- |
+| `workflow.Action(name, handler)` | `.Retry(policy)`, `.Timeout(d)`, `.Compensate(fn)` |
+| `workflow.If(name, cond)` | `.Then(steps...)`, `.ElseIf(cond, steps...)`, `.Else(steps...)` |
+| `workflow.Loop(name)` | `.ForEach(key)`, `.While(cond)`, `.MaxIterations(n)`, `.BreakWhen(cond)`, `.Do(steps...)` |
+| `workflow.Parallel(name, steps...)` | `.WaitFor(strategy)`, `.WaitForCount(n)` |
+| `workflow.AwaitSignal(name, signal)`, `workflow.AwaitApproval(name, approvers)` | `.Timeout(d)`, `.OnTimeout(action)` |
+| `workflow.Sleep(name, d)`, `workflow.Checkpoint(name)` | |
+| `workflow.SubWorkflow(name, wf)` | `.WithInput(map)` |
+
+`Builder.Add(steps...)` appends any step to the top level. Any type implementing `Execute(ctx, *State) error`, `Name() string` and `Type() StepType` also works.
+
+### Conditionals
+
+```go
+workflow.New("refund").
+    If("large_refund", func(s *workflow.State) bool {
+        return s.Value("amount").(float64) > 500
+    }).
+        Then(workflow.Action("manual_review", queueForReview)).
+        ElseIf(func(s *workflow.State) bool { return s.Value("vip") == true },
+            workflow.Action("vip_refund", refundNow).Retry(workflow.NewRetryPolicy())).
+        Else(workflow.Action("auto_refund", refundNow)).
+    End().
+    Build()
+```
+
+### Loops
+
+```go
+// For each element of s.Data["items"] (must be []any)
+workflow.New("batch").
+    Loop("each_item").ForEach("items").MaxIterations(100).
+        Do(workflow.Action("process", func(ctx context.Context, s *workflow.State) (any, error) {
+            item := s.Value("_item")   // current element
+            index := s.Value("_index") // current index
+            return process(item, index)
+        })).
+    End().
+    Build()
+
+// While loop with a break condition
+workflow.New("poll").
+    Loop("until_ready").
+        While(func(s *workflow.State) bool { r, _ := s.GetResult("check"); return r != "ready" }).
+        MaxIterations(20).
+        Do(workflow.Action("check", checkStatus)).
+    End().
+    Build()
+```
+
+`ForEach` requires a `[]any`; a typed slice such as `[]string` fails with `forEach key 'items' is not an array`. While loops expose the counter as `s.Data["_iteration"]`. `BreakWhen(cond)` exits after the body when `cond` is true. Inside loops, a step's result is overwritten on every iteration.
+
+### Parallel
+
+```go
+workflow.New("enrich").
+    Parallel("fetch",
+        workflow.Action("profile", fetchProfile),
+        workflow.Action("orders", fetchOrders).Timeout(5*time.Second),
+        workflow.Action("tickets", fetchTickets),
+    ).WaitFor(workflow.WaitAll).Then().
+    Step("merge", merge).Then().
+    Build()
+```
+
+| Strategy | Continues when |
+| --- | --- |
+| `WaitFor(workflow.WaitAll)` (default) | All branches finished; returns the first error, if any |
+| `WaitFor(workflow.WaitAny)` | The first branch succeeds; remaining branches are cancelled |
+| `WaitForCount(n)` | `n` branches have succeeded; remaining branches are cancelled (`n` ≤ 0 behaves like `WaitAll`) |
+
+A parallel step always waits for every branch goroutine to return before it returns, so a cancelled branch never writes to the state after the run has moved on. Branches should honour `ctx` to stop promptly.
+
+<Callout type="info" title="Parallel branches share State">
+  Branches run in separate goroutines on the same `State`. Use the accessors (`s.Set`, `s.Get`, `s.Update`, `s.SetResult`) instead of indexing `s.Data` directly; the built-in steps already do. Return values are stored under the state lock.
+</Callout>
+
+### Sleep, checkpoints and sub-workflows
+
+```go
+workflow.New("onboarding").
+    Step("create_account", createAccount).Then().
+    Checkpoint("account_created").
+    Sleep("cool_off", 10*time.Minute).
+    SubWorkflow("welcome", welcomeWorkflow).WithInput(map[string]any{"tier": "free"}).Then().
+    Build()
+```
+
+`Sleep` blocks the run's goroutine. A sub-workflow runs on the parent run's engine as a child run with ID `<parentRunID>-<stepName>` (`SubWorkflowStep.ChildRunID(parentID)` computes it), so `SendSignalTo`, `Approve`, `Pause` and hooks reach steps inside it. A copy of its step results is stored under the sub-workflow step's name.
+
+## Errors and retries
+
+```go
+workflow.New("sync").
+    Step("call_api", callAPI).
+        Retry(workflow.NewRetryPolicy().
+            Attempts(5).
+            Exponential(500*time.Millisecond, 30*time.Second).
+            OnError(isTransient)).
+        Timeout(10 * time.Second).
+    Then().
+    Build()
+```
+
+<TypeTable
+  type={{
+    MaxAttempts: { type: 'int', description: 'Total attempts including the first. Set with Attempts(n). Values ≤ 0 mean a single attempt.', default: '3' },
+    InitialDelay: { type: 'time.Duration', description: 'Delay before the first retry.', default: '1s' },
+    MaxDelay: { type: 'time.Duration', description: 'Upper bound on the delay.', default: '30s' },
+    Multiplier: { type: 'float64', description: 'Backoff multiplier between attempts. Values ≤ 0 mean a constant delay.', default: '2.0' },
+    RetryOn: { type: 'func(error) bool', description: 'Only retry errors for which this returns true. Set with OnError(fn).', default: 'nil (retry all)' },
+  }}
+/>
+
+Control retries from inside a handler:
+
+- `workflow.NewFatalError(msg)` / `workflow.WrapFatal(err)`: never retried.
+- `workflow.NewRetryableError(msg, after)` / `workflow.WrapRetryable(err, after)`: retried after `after` instead of the backoff delay.
+
+`Timeout(d)` applies to the step as a whole, including all retry attempts. When every attempt fails, the error is `max retries exceeded after N attempt(s): <last error>` and wraps the last error, so `errors.Is` and `errors.As` work on it. If the context ends during a backoff, the error wraps both `ctx.Err()` and the last error.
+
+When a step fails the run stops with `step 'name' failed: ...`. To handle errors centrally, set `OnError` on the workflow: return `nil` to skip the failed step and continue, or return an error to fail the run. `OnComplete` runs after every run, successful or not.
+
+```go
+workflow.New("tolerant").
+    Step("optional_enrichment", enrich).Then().
+    Step("save", save).Then().
+    OnError(func(ctx context.Context, s *workflow.State, err error) error {
+        log.Printf("run %s: %v", s.ID, err)
+        return nil // continue with the next step
+    }).
+    OnComplete(func(ctx context.Context, s *workflow.State) {
+        metrics.DefaultMetrics.WorkflowsCompleted.Inc()
+    }).
+    Build()
+```
+
+## Compensation (saga)
+
+Attach a compensation to an action step. If a later step fails, compensations for the steps that completed run in reverse order.
+
+```go
+workflow.New("booking").
+    Step("charge", chargeCard).Compensate(refundCard).Then().
+    Step("reserve", reserveRoom).Compensate(cancelReservation).Then().
+    Step("confirm", sendConfirmation).Then().
+    Build()
+// reserve fails -> refundCard runs; confirm never runs
+```
+
+While compensations run the status is `compensating`. The run then ends as `compensated` if every compensation succeeded, or `failed` if any compensation returned an error (each one is appended to `State.Errors` as `compensation 'name' failed: ...`). The original step error is returned either way.
+
+Compensations work with persistence: only the step names are saved, and the handlers are rebuilt from the registered workflow definition when the run is resumed. Compensations of steps nested in `If`, `Loop` and `Parallel` blocks are found too; step names must therefore be unique within a workflow.
+
+## Human approval and signals
+
+```go
+wf := workflow.New("expense").
+    Step("submit", submit).Then().
+    AwaitApproval("manager_ok", []string{"alice", "bob"}).
+        Timeout(48 * time.Hour).
+        OnTimeout("escalate").
+    Then().
+    AwaitSignal("receipt", "receipt_uploaded").Timeout(time.Hour).Then().
+    Step("reimburse", reimburse).Then().
+    Build()
+
+// elsewhere, for example in an HTTP handler:
+engine.Approve(ctx, runID, "alice")
+engine.Approve(ctx, runID, "bob")       // all listed approvers must approve
+engine.Reject(ctx, runID, "bob", "no")  // fails the step with a fatal error
+
+err := engine.SendSignalTo(ctx, runID, "receipt_uploaded", map[string]any{"url": "s3://..."})
+```
+
+- Approval completes only when every listed approver has called `Approve`; `Approve` returns an error if the run is not currently waiting.
+- `SendSignalTo` targets one run. If the run is waiting on that signal name, the payload becomes the await step's result; otherwise it is buffered (FIFO, up to `MaxBufferedSignals` = 64 per run and name) for the run's next await on that name. Buffered signals are dropped when the run ends. It returns `ErrRunNotFound` for an unknown run, `ErrRunNotActive` for a run that finished or is not executing in this engine, and `ErrSignalBufferFull`.
+- `SendSignal(ctx, name, data)` is the older broadcast form: it delivers to every await step in any run that is waiting on that name right now, and buffers nothing.
+- On timeout the step fails with `context deadline exceeded`; the `OnTimeout` string is stored in `s.Data["_timeout_action"]` for your `OnError` handler.
+
+For typed hooks, webhook-resumed steps and token-based resumption, see [Durable workflows](/docs/guide/durable-workflows).
+
+## Streaming progress
+
+Steps can publish progress to subscribers of a run:
+
+```go
+Step("generate", func(ctx context.Context, s *workflow.State) (any, error) {
+    w := workflow.GetWritable(s)
+    for i, chunk := range chunks {
+        w.Write("generate", map[string]any{"chunk": i})
+        process(chunk)
+    }
+    return "done", nil
+})
+
+for c := range run.Readable() { // replays earlier chunks, closes when the run ends
+    fmt.Println(c.StepName, c.Data)
+}
+```
+
+`Readable()` first replays the retained history, then follows new chunks, and is closed when the run ends. For an unknown run it is closed immediately. To stop reading early (for example when an HTTP client disconnects), use `run.ReadableContext(ctx)`: cancelling `ctx` removes the subscription and closes the channel.
+
+History is bounded: the engine keeps the last `DefaultStreamHistoryLimit` (1024) chunks per run, and the history of the last `DefaultStreamRetainedRuns` (256) finished runs. A subscriber that falls more than the limit behind skips the dropped chunks. Change both with `engine.SetStreamLimits(historyPerRun, retainedRuns)`.
+
+## Persistence and resume
+
+```go
+rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+engine := workflow.NewEngine(workflow.NewPersistence(rdb))
+```
+
+With persistence the engine saves a JSON snapshot before every step, when a run pauses and when the run ends, under `goflow:workflow:<runID>` with a 7-day TTL. A workflow built with `.WithPersistence(p)` uses `p` for its runs instead of the engine's. `workflow.NewMemoryPersistence()` and `workflow.NewPersistenceWithStore(store)` (any `StateStore`) are available for tests and custom backends.
+
+After a restart, register the same workflows and resume:
+
+```go
+engine.Register(orderWorkflow())
+err := engine.Resume(ctx, runID)                                 // from the saved step
+err = engine.ResumeFromCheckpoint(ctx, runID, "account_created") // from a Checkpoint
+final, err := engine.GetRun(runID).Wait(ctx)                     // waits for the resumed run
+```
+
+`Resume` looks the run up in the engine's persistence and in the persistence of every registered workflow. It returns `ErrRunAlreadyRunning` for a live run (unless it is paused, which it unpauses), and `ErrRunFinished` for a `completed` or `compensated` run. A `failed` run is retried from the step that failed. `engine.ResumeRun(ctx, runID)` does the same and returns the `*RunHandle`.
+
+Save errors are not swallowed. A failed checkpoint save is appended to `State.Errors` and the run continues; a failed final save is returned from `Execute` / `ExecuteWithState` wrapped in `workflow.ErrPersistence` (check with `errors.Is`), even when the run itself completed.
+
+<Callout type="warn" title="What persistence does not do">
+  - Everything in `Data` and `StepResults` must be JSON-encodable (no channels or funcs); otherwise saves fail as described above.
+  - After a resume, values in `Data` and `StepResults` are JSON-decoded: numbers become `float64`, structs become `map[string]any`.
+  - Steps are not exactly-once. The step that was running when the process died runs again; make steps idempotent.
+  - Nothing resumes runs automatically on startup; call `Resume` yourself.
+</Callout>
+
+## Cron schedules
+
+`Cron` starts registered workflows on a schedule.
+
+```go
+engine := workflow.NewEngine(nil)
+engine.Register(reportWorkflow) // name "daily-report"
+
+cron := workflow.NewCron(engine)
+if err := cron.Add("weekday-report", "daily-report", workflow.Weekdays(9, 0), map[string]any{
+    "recipients": []any{"team@example.com"},
+}); err != nil {
+    log.Fatal(err) // invalid expression
+}
+_ = cron.Add("sync", "sync-workflow", "*/15 * * * *", nil)
+_ = cron.Add("cleanup", "cleanup", "@daily", nil)
+
+cron.Start(ctx)
+defer cron.Stop()
+```
+
+<CronPlayground />
+
+Supported syntax (five fields: minute, hour, day of month, month, day of week with Sunday = 0):
+
+| Form | Example |
+| --- | --- |
+| Wildcard | `*` |
+| Value, list, range | `5`, `1,15`, `1-5` |
+| Steps | `*/15`, `1-30/5`, `5/15` (from 5 to the field maximum) |
+| Names (case-insensitive) | `JAN`–`DEC`, `SUN`–`SAT`; day of week `7` is also Sunday |
+| Macros | `@yearly` / `@annually`, `@monthly`, `@weekly`, `@daily` / `@midnight`, `@hourly` |
+| Interval | `@every 90m`, `@every 36h` (any Go duration of at least `1s`) |
+
+Helpers return expression strings: `Every(d)`, `At(hour, min)`, `Daily()`, `Hourly()`, `Weekly()`, `Monthly()`, `Weekdays(hour, min)`, `Weekends(hour, min)`.
+
+Semantics:
+
+- **Day of month OR day of week.** As in standard cron, when both day fields are restricted a day matches if either matches: `0 9 1 * MON` fires on every 1st and on every Monday. When only one is restricted, only that one applies. A field that covers its whole range (such as `1-31`) counts as unrestricted.
+- **Exact intervals.** `@every` (and `Every(d)`) runs at exactly that interval, anchored at the moment `Add` (or `Enable`) is called: `Every(90*time.Minute)` runs every hour and a half. If the scheduler misses ticks it skips them and stays on the same grid.
+- **Impossible expressions are rejected.** `ParseCron` and `Add` return an error for expressions that can never match, such as `0 0 30 2 *`. `0 0 29 2 *` is accepted (the search covers nine years).
+- Schedules are checked once per second and use the process's local time zone (set `TZ` in containers). Times skipped by a daylight-saving change do not fire that day.
+
+<Callout type="warn" title="Operational notes">
+  - Seconds fields, `L`, `W` and `#` are not supported.
+  - Schedules live in memory; re-add them on startup (which re-anchors `@every` schedules). Run a single scheduler instance or each instance will start every run.
+</Callout>
+
+Every triggered run receives `_cron_schedule_id` and `_cron_triggered_at` in its input. Manage schedules with `Remove(id)`, `Enable(id)`, `Disable(id)` and `List()`.
+
+<Accordions>
+  <Accordion title="Agent state machines (pkg/agent)">
+    For flows where every step is an LLM agent, `agent.NewStateMachine` and `agent.NewWorkflow(llm, registry).Step(name, agent).Build()` pass each agent's output to the next state. See [Multi-agent systems](/docs/guide/multi-agent#state-machines).
+  </Accordion>
+  <Accordion title="DAG workflows (pkg/queue)">
+    `queue.NewDAGWorkflow()` runs nodes in dependency order, in parallel where possible. `Edge(from, to)` means `from` depends on `to`. Node errors are stored as `"error: ..."` strings in the result map rather than returned.
+
+    ```go
+    results, err := queue.NewDAGWorkflow().
+        Node("fetch", fetch).
+        Node("summarize", summarize).
+        Edge("summarize", "fetch").
+        Execute(ctx, input)
+    ```
+  </Accordion>
+</Accordions>
+
+## Next
+
+<Cards>
+  <Card title="Workflow example" href="/docs/examples/workflow" description="A runnable order pipeline with approval, compensation and parallel steps." />
+  <Card title="Durable workflows" href="/docs/guide/durable-workflows" description="Typed hooks, webhooks and resumable runs." />
+  <Card title="Webhooks" href="/docs/guide/webhooks" description="Start workflows from external HTTP events." />
+  <Card title="Queues" href="/docs/guide/queues" description="Background jobs, retries and dead-letter queues." />
+</Cards>

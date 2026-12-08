@@ -1,0 +1,24 @@
+---
+title: SDK Generator
+description: Generate idiomatic @nuulab/goflow code for React, Next.js, Vue, Nuxt, Svelte, SvelteKit, Solid, Angular, Astro, Node or vanilla JS.
+icon: Braces
+full: true
+---
+
+The SDK has no framework dependencies. Its reactive stores expose a small contract (`subscribe`, `getSnapshot`, `watch`, `asSvelteStore`) that plugs into every UI framework's state primitive.
+
+<SdkPlayground />
+
+| Framework | Binding |
+| --- | --- |
+| React / Next.js | `useSyncExternalStore(store.subscribe, () => store.getSnapshot())` |
+| Vue / Nuxt | `shallowRef` updated by `store.watch(...)` |
+| Svelte / SvelteKit | `store.asSvelteStore()` and `$store` |
+| Solid | `createSignal` updated by `store.watch(setState)` |
+| Angular | `signal()` updated by `store.watch(...)`, cleaned up with `DestroyRef` |
+| Astro / vanilla / Node | `store.watch(render)` |
+
+<Cards>
+  <Card title="Frameworks guide" href="/docs/sdk/frameworks" description="Full integration recipes per framework." />
+  <Card title="Client options" href="/docs/sdk/client" description="baseUrl, apiKey, custom fetch, SSR." />
+</Cards>

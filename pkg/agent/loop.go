@@ -242,60 +242,23 @@ func (s *StreamingLoop) OnResult(fn func(string)) *StreamingLoop {
 	return s
 }
 
-// Execute runs the agent with streaming callbacks.
+// Execute runs the agent with streaming callbacks. It is a thin wrapper
+// over Agent.RunWithEvents, so it uses the agent's memory and honors ctx
+// cancellation the same way Run does.
 func (s *StreamingLoop) Execute(ctx context.Context, task string) (*RunResult, error) {
-	// Initialize conversation
-	s.agent.messages = []core.Message{
-		{Role: core.RoleSystem, Content: s.agent.buildSystemPrompt()},
-		{Role: core.RoleUser, Content: task},
-	}
-
-	result := &RunResult{Steps: make([]StepResult, 0)}
-
-	for i := 0; i < s.agent.config.MaxIterations; i++ {
-		select {
-		case <-ctx.Done():
-			result.Error = ctx.Err()
-			return result, ctx.Err()
-		default:
+	return s.agent.RunWithEvents(ctx, task, func(ev RunEvent) {
+		if ev.Type != EventStep || ev.Step == nil {
+			return
 		}
-
-		result.Iterations = i + 1
-
-		stepResult, err := s.agent.Step(ctx)
-		if err != nil && s.agent.config.StopOnError {
-			result.Error = err
-			return result, err
-		}
-
-		// Fire callbacks
-		if s.onThought != nil && stepResult.Action.Thought != "" {
-			s.onThought(stepResult.Action.Thought)
+		step := *ev.Step
+		if s.onThought != nil && step.Action.Thought != "" {
+			s.onThought(step.Action.Thought)
 		}
 		if s.onAction != nil {
-			s.onAction(stepResult.Action)
+			s.onAction(step.Action)
 		}
-		if s.onResult != nil && stepResult.Observation != "" {
-			s.onResult(stepResult.Observation)
+		if s.onResult != nil && step.Observation != "" {
+			s.onResult(step.Observation)
 		}
-
-		result.Steps = append(result.Steps, stepResult)
-
-		if stepResult.IsFinal {
-			result.Output = stepResult.Observation
-			return result, nil
-		}
-
-		// Continue to next iteration
-		if stepResult.Observation != "" {
-			obsMsg := core.Message{
-				Role:    core.RoleUser,
-				Content: fmt.Sprintf("Observation: %s", stepResult.Observation),
-			}
-			s.agent.messages = append(s.agent.messages, obsMsg)
-		}
-	}
-
-	result.Error = fmt.Errorf("max iterations reached")
-	return result, result.Error
+	})
 }

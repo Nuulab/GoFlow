@@ -4,11 +4,13 @@ package network
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nuulab/goflow/pkg/agent"
 	"github.com/nuulab/goflow/pkg/agent/state"
 	"github.com/nuulab/goflow/pkg/core"
+	"github.com/nuulab/goflow/pkg/trace"
 )
 
 // Network orchestrates multiple agents with shared state and routing.
@@ -29,12 +31,14 @@ type Router[T any] interface {
 
 // RoutingContext provides context for routing decisions.
 type RoutingContext[T any] struct {
-	Network     *Network[T]
-	State       *state.State[T]
-	LastResult  *state.HistoryEntry
-	CallCount   int
-	Input       string
-	Agents      map[string]*agent.Agent
+	// Context is the context passed to Network.Run.
+	Context    context.Context
+	Network    *Network[T]
+	State      *state.State[T]
+	LastResult *state.HistoryEntry
+	CallCount  int
+	Input      string
+	Agents     map[string]*agent.Agent
 }
 
 // NetworkHooks provides lifecycle hooks for network execution.
@@ -82,7 +86,27 @@ func New[T any](cfg Config[T]) *Network[T] {
 }
 
 // Run executes the network with the given input.
-func (n *Network[T]) Run(ctx context.Context, input string) (*NetworkResult[T], error) {
+//
+// If the router returns nil before any agent has run, Run returns a result
+// with an empty Output (and no error). Run stops with ctx.Err() when ctx is
+// cancelled between turns.
+func (n *Network[T]) Run(ctx context.Context, input string) (res *NetworkResult[T], err error) {
+	if n.router == nil {
+		return nil, fmt.Errorf("network %s: no router configured", n.name)
+	}
+	var span *trace.Span
+	if trace.Enabled(ctx) {
+		ctx, span = trace.Start(ctx, trace.KindAgent, "network "+n.name, trace.WithAttrs(map[string]any{
+			trace.AttrAgentID: "network:" + n.name, "router": fmt.Sprintf("%T", n.router), "max_iterations": n.maxIter,
+		}), trace.WithInput(input))
+		defer func() {
+			if res != nil {
+				span.SetOutput(res.Output)
+				span.SetAttr("turns", len(res.History))
+			}
+			span.End(err)
+		}()
+	}
 	if n.hooks != nil && n.hooks.OnStart != nil {
 		n.hooks.OnStart(input, n.state)
 	}
@@ -91,8 +115,16 @@ func (n *Network[T]) Run(ctx context.Context, input string) (*NetworkResult[T], 
 	currentInput := input
 
 	for i := 0; i < n.maxIter; i++ {
+		if err := ctx.Err(); err != nil {
+			if n.hooks != nil && n.hooks.OnError != nil {
+				n.hooks.OnError(err)
+			}
+			return nil, err
+		}
+
 		// Build routing context
 		routingCtx := &RoutingContext[T]{
+			Context:    ctx,
 			Network:    n,
 			State:      n.state,
 			LastResult: n.state.LastResult(),
@@ -105,9 +137,11 @@ func (n *Network[T]) Run(ctx context.Context, input string) (*NetworkResult[T], 
 		selectedAgent := n.router.Route(routingCtx)
 		if selectedAgent == nil {
 			// No agent selected, we're done
+			span.AddEvent("route", map[string]any{trace.AttrAgentID: "", "call": i + 1, "done": true})
 			break
 		}
 
+		span.AddEvent("route", map[string]any{trace.AttrAgentID: selectedAgent.ID(), "call": i + 1})
 		if n.hooks != nil && n.hooks.OnRoute != nil {
 			n.hooks.OnRoute(selectedAgent, routingCtx)
 		}
@@ -154,8 +188,12 @@ func (n *Network[T]) Run(ctx context.Context, input string) (*NetworkResult[T], 
 		n.hooks.OnComplete(n.state)
 	}
 
+	output := ""
+	if lastResult != nil {
+		output = lastResult.Output
+	}
 	return &NetworkResult[T]{
-		Output:  lastResult.Output,
+		Output:  output,
 		State:   n.state,
 		History: n.state.History(),
 	}, nil
@@ -218,10 +256,10 @@ func (r *SequentialRouter[T]) Route(ctx *RoutingContext[T]) *agent.Agent {
 
 // HybridRouter combines code-based and LLM-based routing.
 type HybridRouter[T any] struct {
-	llm          core.LLM
-	codeFirst    func(ctx *RoutingContext[T]) *agent.Agent
-	useAgent     func(ctx *RoutingContext[T]) bool
-	agentPrompt  string
+	llm         core.LLM
+	codeFirst   func(ctx *RoutingContext[T]) *agent.Agent
+	useAgent    func(ctx *RoutingContext[T]) bool
+	agentPrompt string
 }
 
 // NewHybridRouter creates a hybrid router.
@@ -263,10 +301,15 @@ func (r *HybridRouter[T]) Route(ctx *RoutingContext[T]) *agent.Agent {
 	}
 
 	prompt := fmt.Sprintf(r.agentPrompt, agentNames, ctx.Input, lastOutput)
-	resp, err := r.llm.GenerateChat(context.Background(), []core.Message{{Role: core.RoleUser, Content: prompt}})
+	callCtx := ctx.Context
+	if callCtx == nil {
+		callCtx = context.Background()
+	}
+	resp, err := r.llm.GenerateChat(callCtx, []core.Message{{Role: core.RoleUser, Content: prompt}})
 	if err != nil {
 		return nil
 	}
+	resp = strings.TrimSpace(resp)
 
 	if resp == "DONE" {
 		return nil

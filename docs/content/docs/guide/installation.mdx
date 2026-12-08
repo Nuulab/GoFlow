@@ -1,0 +1,154 @@
+---
+title: Installation
+description: Add GoFlow as a Go library, install the goflow CLI and server binaries, or run the stack with Docker.
+icon: Download
+---
+
+## Requirements
+
+| Requirement | Needed for |
+| --- | --- |
+| Go 1.26+ | Everything (minimum version in `go.mod`) |
+| LLM API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | Real model calls |
+| DragonflyDB or Redis | Durable and shared queues, dead-letter queue, workflow persistence, event log, distributed locks (without it the queue is in-memory) |
+| Docker | Container deployments |
+
+## As a library
+
+```bash
+go get github.com/nuulab/goflow@v0.2.0   # or @latest
+```
+
+Import only the packages you use, for example `github.com/nuulab/goflow/pkg/agent` and `github.com/nuulab/goflow/pkg/queue`. The module path is `github.com/nuulab/goflow`.
+
+## The goflow CLI
+
+```bash
+go install github.com/nuulab/goflow/cmd/goflow@v0.2.0   # or @latest
+goflow --version
+```
+
+From a clone, `go install ./cmd/goflow` does the same. The `goflow` binary is both the client (`job`, `workflow`, `tools`, `mcp`, ...) and the server (`goflow server`, `goflow worker`, `goflow scheduler`). See the [CLI reference](/docs/cli).
+
+## Binaries from source
+
+```bash
+git clone https://github.com/nuulab/goflow
+cd goflow
+
+go build -o bin/goflow ./cmd/goflow
+go build -o bin/goflow-server ./cmd/server
+```
+
+| Binary | Purpose |
+| --- | --- |
+| `cmd/goflow` | `goflow` CLI and server ([CLI reference](/docs/cli)) |
+| `cmd/server` | Standalone server configured by flags and env only; API, workers and cron in one process, roles picked with `-mode`. The Docker image's entrypoint (`goflow-server`) |
+| `cmd/worker` | Same as `cmd/server -mode worker` (needs Redis) |
+| `cmd/scheduler` | Same as `cmd/server -mode scheduler` |
+
+`goflow server` and `cmd/server` share one wiring (`internal/app`): the LLM and AI Gateway from the environment, the workspace agent, a file-locked Connect store (`.goflow/connect.json`, shared safely with the CLI), Redis or in-memory queue, workers attached to the API, the workflow engine and cron, the MCP endpoint and graceful shutdown on `SIGINT`/`SIGTERM`. The difference: `goflow server` also reads `goflow.yaml`, so it can load `cron.jobs` and other config keys.
+
+Workers handle the built-in job types `agent_task`, `ai_generate` and `workflow_start`, and the engine has two built-in workflows, `agent_task` and `ai_generate`. To add your own, register them in-tree with `app.RegisterWorkflow` / `app.RegisterJobHandler` (see [Microservice architecture](/docs/guide/microservice)).
+
+## Docker
+
+<Tabs items={['Docker Compose', 'Docker image']}>
+  <Tab value="Docker Compose">
+    `docker-compose.yml` builds the image and runs `goflow-server` (all roles) with DragonflyDB. `GOFLOW_API_KEY` is required:
+
+    ```bash
+    export GOFLOW_API_KEY=$(openssl rand -hex 24)
+    export OPENAI_API_KEY=sk-...   # or ANTHROPIC_API_KEY / GEMINI_API_KEY
+    docker compose up --build
+    ```
+
+    - GoFlow: `http://localhost:8080` (REST, WebSocket and MCP at `/mcp`)
+    - DragonflyDB: `127.0.0.1:6379`, data in the `dragonfly_data` volume
+    - GoFlow state (`.goflow/connect.json`, `mcp.json`, `tools.json`): the `goflow_data` volume
+
+    The compose file passes `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and `GOFLOW_TOOLS_ALLOWED_ENV` through when they are set.
+  </Tab>
+  <Tab value="Docker image">
+    No prebuilt image is published; build it from the repository:
+
+    ```bash
+    docker build -t goflow:latest .
+    docker run -p 8080:8080 \
+      -e GOFLOW_API_KEY=$GOFLOW_API_KEY \
+      -e GOFLOW_REDIS=host.docker.internal:6379 \
+      -e OPENAI_API_KEY=$OPENAI_API_KEY \
+      -v goflow_data:/app/.goflow \
+      goflow:latest
+    ```
+
+    The image builds with `golang:1.26-alpine`, runs on Alpine as the non-root `goflow` user, and contains `/usr/local/bin/goflow-server` (entrypoint) and `/usr/local/bin/goflow` (the CLI, for example `docker run --entrypoint goflow goflow:latest scheduler`). It has a `HEALTHCHECK` on `/health`. Pass `--build-arg VERSION=v1.2.3` to stamp `goflow --version`.
+  </Tab>
+</Tabs>
+
+For Swarm and Kubernetes, see [Deployment](/docs/guide/deployment).
+
+## Server configuration
+
+`goflow-server` (`cmd/server`) is configured with flags and environment variables. Flags override environment variables. `goflow server` accepts the same settings as `--flags`, environment variables or `goflow.yaml` keys (see [Services](/docs/cli/service)).
+
+| Flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `-mode` | `GOFLOW_MODE` | `all` | `all`, `api`, `worker` or `scheduler` |
+| `-port` | `GOFLOW_PORT` | `8080` | HTTP port (modes `all` and `api`) |
+| `-redis` | `GOFLOW_REDIS` | empty | DragonflyDB/Redis `host:port`; empty means an in-memory queue |
+| | `GOFLOW_REDIS_PASSWORD`, `GOFLOW_REDIS_DATABASE` | empty, `0` | Redis credentials and database |
+| `-concurrency` | `GOFLOW_WORKER_CONCURRENCY` | `5` | Worker goroutines |
+| `-verbose` | `GOFLOW_VERBOSE` | `false` | Verbose request logging |
+| `-api-key` | `GOFLOW_API_KEY` | empty | Require `Authorization: Bearer <key>` (or `X-API-Key`) on every request except `/health`, CORS preflights and the workflow webhook route. WebSocket clients may pass `?token=<key>` |
+| `-no-mcp` | `GOFLOW_NO_MCP` | `false` | Disable `/mcp`, `/api/tools` and `/api/mcp` |
+| `-mcp-mode` | `GOFLOW_MCP_MODE` | `gateway` | `gateway` (search, describe, call_tools, run_code) or `direct` (one MCP tool per tool) |
+| `-mcp-manage-tools` | `GOFLOW_MCP_MANAGE_TOOLS` | `false` | Let MCP clients create, update and delete custom tools |
+| `-mcp-allow-script-tools` | `GOFLOW_MCP_ALLOW_SCRIPT_TOOLS` | `false` | Let MCP clients create script tools (needs `-mcp-manage-tools`) |
+| `-mcp-read-only` | `GOFLOW_MCP_READ_ONLY` | `false` | Hide GoFlow tools that change state from MCP clients |
+| `-no-code-mode` | `GOFLOW_NO_CODE_MODE` | `false` | Disable `run_code`, `POST /api/tools/run` and script tools |
+| `-tools-allowed-env` | `GOFLOW_TOOLS_ALLOWED_ENV` | empty | Comma-separated env vars custom HTTP tools may read via `{{env.NAME}}` |
+| `-tools-allow-private-network` | `GOFLOW_TOOLS_ALLOW_PRIVATE_NETWORK` | `false` | Let custom HTTP tools reach loopback and private addresses |
+
+Modes: `worker` requires Redis, because an in-memory queue can't be shared between processes. In `api` mode with an in-memory queue, the server runs its own workers so jobs still get processed.
+
+LLM selection:
+
+| Variable | Description |
+| --- | --- |
+| `GOFLOW_LLM_PROVIDER` | `openai`, `anthropic` (or `claude`) or `gemini` (or `google`). If unset, the first provider with an API key wins, in that order |
+| `GOFLOW_LLM_MODEL` | Model ID for the chosen provider (OpenAI default: `gpt-6.2-sol`) |
+| `OPENAI_API_KEY` | OpenAI key |
+| `OPENAI_BASE_URL` | OpenAI-compatible endpoint (vLLM, Ollama, proxies) |
+| `ANTHROPIC_API_KEY` | Anthropic key |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Gemini key (`GEMINI_API_KEY` wins) |
+| `AI_GATEWAY_API_KEY` | Optional key used by the [AI gateway](/docs/guide/gateway) |
+
+With no key set, the server starts with a stub LLM that always returns a canned final answer. A provider that is set but has no key is a startup error.
+
+<Callout type="warn">
+  If you run with `GOFLOW_LLM_PROVIDER=anthropic`, also set `GOFLOW_LLM_MODEL` (for example `claude-opus-5-5`): the provider's built-in default model has been retired.
+</Callout>
+
+The `goflow` CLI reads `goflow.yaml` from the working directory or `~/.goflow/` (or the file passed with `--config`). Start from `config.example.yaml` (`cp config.example.yaml goflow.yaml`). `${VAR}` references are expanded, and every key can be set with a `GOFLOW_` environment variable (`api.url` → `GOFLOW_API_URL`). `goflow-server` does not read the file.
+
+## Verify
+
+```bash
+go build ./...
+go test ./...                 # tests that need Redis or API keys skip themselves
+
+goflow server &                # or: go run ./cmd/server -port 8080
+curl http://localhost:8080/health
+# {"status":"ok"}
+goflow queue stats
+```
+
+## Next
+
+<Cards>
+  <Card title="Getting started" href="/docs/guide/getting-started" description="Run your first agent." />
+  <Card title="Deployment" href="/docs/guide/deployment" description="Docker, Swarm and Kubernetes in production." />
+  <Card title="CLI reference" href="/docs/cli" description="Manage agents, jobs and workflows from the terminal." />
+  <Card title="LLM providers" href="/docs/guide/llms" description="Configure OpenAI, Anthropic or Gemini." />
+</Cards>

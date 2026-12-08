@@ -1,0 +1,230 @@
+---
+title: Services
+description: Run the GoFlow server, queue workers, and cron scheduler from the CLI, with built-in job types, workflows, cron jobs, and MCP.
+icon: Server
+---
+
+Three commands start long-running processes. Each runs until it receives SIGINT or SIGTERM, then shuts down gracefully: the HTTP server drains (10s limit), workers and the scheduler stop, MCP upstreams disconnect, and the queue and Redis connections close.
+
+| Command | Starts | Mode |
+| --- | --- | --- |
+| `goflow server` | API (REST, WebSocket, MCP, tool API) plus workers and cron | `all` by default; `--mode` picks one role |
+| `goflow worker` | Queue workers only (requires Redis) | `worker` |
+| `goflow scheduler` | Cron scheduler only | `scheduler` |
+
+All three use the same wiring (`internal/app`) as the standalone `cmd/server` binary, so every entry point serves the same API.
+
+## What gets wired
+
+| Component | Details |
+| --- | --- |
+| LLM | `llm.*` from the config file, else the first of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`. Without any key the server warns and uses a stub LLM; a configured provider without a key is an error. |
+| AI Gateway | `gateway.NewFromEnv()`: OpenAI, Anthropic, Google (`GEMINI_API_KEY` first) and Vercel AI Gateway providers from the environment. Serves `/api/gateway/*` and `/api/ai/*`. |
+| Connect | `connect.store` (default `.goflow/connect.json`). The store is file-locked and reloads on change, so `goflow connect` and a running server can share it. |
+| Workspace | The durable workspace agent rooted at `workspace.dir` (default `.`), served at `/api/workspace/*`. |
+| Tools | Built-in tools, `calculator`, and the `web`, `data`, and `math` toolkits. |
+| Queue | Redis/DragonflyDB at `queue.redis` (queue `goflow:jobs`, DLQ, event store, workflow persistence). Empty or unreachable: an in-memory queue. |
+| Workers | `worker.concurrency` goroutines, attached to the API so `/api/queue/stats`, job records and events show their status. |
+| Workflows | The engine with the [built-in workflows](#built-in-jobs-and-workflows) and any registered through [hooks](#registration-hooks). |
+| Scheduler | Cron with the [`cron.jobs`](#cron-jobs) from the config file. |
+| API auth | `api.key` / `--api-key` / `GOFLOW_API_KEY`: every request except `/health`, CORS preflights and workflow webhooks needs `Authorization: Bearer <key>` (or `X-API-Key`). |
+| MCP | `/mcp` (Streamable HTTP), `/api/tools` and `/api/mcp/servers`, on by default in gateway mode. |
+
+### Modes
+
+| Mode | API | Workers | Cron |
+| --- | --- | --- | --- |
+| `all` (default) | yes | yes | yes |
+| `api` | yes | only with an in-memory queue | no |
+| `worker` | no | yes (Redis required) | no |
+| `scheduler` | no | no | yes |
+
+<Callout type="info">
+An in-memory queue lives inside one process: jobs are lost on restart and can't be shared. That's why `--mode api` without Redis still runs its own workers, and why `goflow worker` (or `--mode worker`) refuses to start without Redis.
+</Callout>
+
+## server
+
+```bash title="Usage"
+goflow server [flags]
+```
+
+| Flag | Shorthand | Default | Config key | Description |
+| --- | --- | --- | --- | --- |
+| `--port` | `-p` | `8080` | `server.port` | HTTP port. |
+| `--mode` | | `all` | `server.mode` | `all`, `api`, `worker`, or `scheduler`. |
+| `--concurrency` | `-c` | `5` | `worker.concurrency` | Worker goroutines when this process runs workers. |
+| `--no-mcp` | | `false` | `mcp.enabled: false` | Disable `/mcp`, `/api/tools` and `/api/mcp`. |
+| `--mcp-mode` | | `gateway` | `mcp.mode` | `gateway` (search, describe, call_tools, run_code) or `direct` (one MCP tool per tool). |
+| `--mcp-manage-tools` | | `false` | `mcp.manage_tools` | Let MCP clients create, update and delete custom tools. |
+| `--mcp-allow-script-tools` | | `false` | `mcp.allow_script_tools` | Let MCP clients create script tools (needs `--mcp-manage-tools`). |
+| `--mcp-read-only` | | `false` | `mcp.read_only` | Hide goflow tools that change state from MCP clients. |
+| `--no-code-mode` | | `false` | `mcp.code_mode: false` | Disable `run_code`, `POST /api/tools/run` and script tools. |
+| `--tools-allowed-env` | | `""` | `tools.allowed_env` | Comma-separated env vars custom HTTP tools may read via `{{env.NAME}}` (also `GOFLOW_TOOLS_ALLOWED_ENV`). |
+| `--tools-allow-private-network` | | `false` | `tools.allow_private_network` | Let custom HTTP tools reach loopback and private addresses. |
+
+The global `--redis`, `--api-key` and `-v/--verbose` flags also apply. Other settings come from the config file: `server.cors.allowed_origins`, `agent.max_iterations`, `agent.default_timeout`, `agent.verbose`, `workflow.persistence`, `cron.*`, `mcp.upstreams_file`, `mcp.tools_file`, `connect.store`, `workspace.dir`, and `llm.*`.
+
+```bash title="Examples"
+export GOFLOW_API_KEY=$(openssl rand -hex 24)
+goflow server
+goflow server -p 3000 -v --redis localhost:6379
+goflow server --mode api --mcp-read-only --tools-allowed-env TRACKER_TOKEN
+```
+
+```text title="Output (stderr)"
+🧠 LLM provider: openai
+🌐 AI Gateway: 1 provider(s)
+✅ Connected to Redis/DragonflyDB at localhost:6379
+⚙️  Mode: all
+🔄 Workflows: agent_task, ai_generate
+⏰ Cron scheduler started (1 schedule(s))
+🔧 Worker host-4242 started (5 goroutines; jobs: agent_task, ai_generate, workflow_start)
+🚀 API listening on [::]:8080  auth: API key required  mcp: /mcp (gateway mode)
+```
+
+## worker
+
+```bash title="Usage"
+goflow worker [flags]
+```
+
+| Flag | Shorthand | Default | Config key | Description |
+| --- | --- | --- | --- | --- |
+| `--concurrency` | `-c` | `5` | `worker.concurrency` | Worker goroutines. |
+
+```bash title="Example"
+goflow worker -c 10 --redis localhost:6379
+```
+
+The worker consumes the `goflow:jobs` queue with up to 3 attempts per job and sends exhausted jobs to the `jobs` DLQ, tagged with a worker ID of `<hostname>-<pid>`. It handles the [built-in job types](#built-in-jobs-and-workflows) and any registered through hooks. Without Redis the command exits with an error.
+
+## scheduler
+
+```bash title="Usage"
+goflow scheduler
+```
+
+Runs the cron scheduler with the `cron.jobs` from the config file. Cron starts workflow runs in this process, using Redis for workflow persistence when `queue.redis` is set.
+
+### Cron jobs
+
+```yaml title="goflow.yaml"
+cron:
+  enabled: true
+  jobs:
+    - id: daily-summary
+      workflow: agent_task
+      schedule: "@daily"          # cron syntax, @hourly/@daily/@weekly/@monthly, or "@every 15m"
+      input:
+        task: "Summarize yesterday's failed jobs"
+        tools: ["web"]
+    - id: hourly-haiku
+      workflow: ai_generate
+      schedule: "0 * * * *"
+      input: { prompt: "Write a haiku about queues" }
+```
+
+Each job needs a registered `workflow` and a valid `schedule`; otherwise the process fails to start with an error naming the job. `id` defaults to `<workflow>@<schedule>`. Set `cron.enabled: false` to skip the scheduler in `--mode all`.
+
+## Built-in jobs and workflows
+
+Workers handle these job types (enqueue them with [`goflow job enqueue`](/docs/cli/jobs#job-enqueue), the REST API, or the SDK):
+
+| Job type | Payload | Does |
+| --- | --- | --- |
+| `agent_task` | `{"task", "tools", "max_iterations", "system_prompt", "model"}` | Runs an agent. `tools` takes toolkit or tool names; `model` is an AI Gateway model such as `anthropic/<model>` (default: the server LLM). |
+| `ai_generate` | `{"prompt", "system", "model", "temperature", "max_tokens"}` | Runs one completion. |
+| `workflow_start` | `{"workflow", "input"}` | Starts a workflow run. The run outlives the job. |
+
+Results are written to the process log. Each run is bounded by `agent.default_timeout`, and `agent_task` caps `max_iterations` at 50 (out-of-range values use `agent.max_iterations`).
+
+<Callout type="warn">
+Queued `agent_task` jobs may only use the `web`, `data`, and `math` toolkits (and `calculator`). Asking for `file`, `shell`, `git` or one of their tools fails the job, so queued work can't reach the server's filesystem or processes.
+</Callout>
+
+The engine also registers two workflows with the same inputs, so you can start them with [`goflow workflow start`](/docs/cli/workflows#workflow-start) or schedule them with cron:
+
+| Workflow | Input | Step |
+| --- | --- | --- |
+| `agent_task` | same as the `agent_task` job | `run_agent` returns the agent's answer |
+| `ai_generate` | same as the `ai_generate` job | `generate` returns the completion |
+
+## Registration hooks
+
+Code in the GoFlow module can add workflows and job handlers to every process started by `goflow server`, `goflow worker`, `goflow scheduler` and `cmd/server`. Register them from an `init` function in a package the binary imports:
+
+```go title="internal/app/myjobs.go"
+package app
+
+import (
+	"context"
+
+	"github.com/nuulab/goflow/pkg/queue"
+	"github.com/nuulab/goflow/pkg/workflow"
+)
+
+func init() {
+	RegisterWorkflow("nightly_report", func(a *App) (*workflow.Workflow, error) {
+		return workflow.New("nightly_report").
+			Step("generate", func(ctx context.Context, st *workflow.State) (any, error) {
+				return a.Generate(ctx, AIGenerate{Prompt: "Summarize today's activity"})
+			}).Then().Build(), nil
+	})
+
+	RegisterJobHandler("send_invoice", func(a *App) queue.Handler {
+		return func(ctx context.Context, job *queue.Job) error {
+			var p struct{ CustomerID string `json:"customer_id"` }
+			if err := job.UnmarshalPayload(&p); err != nil {
+				return err
+			}
+			a.Logf("invoicing %s", p.CustomerID)
+			return nil
+		}
+	})
+}
+```
+
+Factories receive the wired `*App` (its `LLM`, `Gateway`, `Engine`, `Queue`, `Connect`, `Model(spec)`, `Generate`, `RunAgentTask`). Registering an existing name replaces it, so a hook can override a built-in. For a single process, call `App.AddWorkflow(wf)` and `App.HandleJob(type, handler)` between `app.New` and `Run`.
+
+<Callout type="info">
+`internal/app` is an internal package: only code inside the `github.com/nuulab/goflow` module can import it. In your own module, build the server with [`pkg/api`](/docs/api/rest), `pkg/queue` and `pkg/workflow` directly.
+</Callout>
+
+## cmd/server
+
+The Docker image runs the standalone `cmd/server` binary (`goflow-server`). It uses single-dash Go flags, each defaulting to an environment variable, and does not read `goflow.yaml`:
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `-mode` | `GOFLOW_MODE` | `all` |
+| `-port` | `GOFLOW_PORT` | `8080` |
+| `-redis` | `GOFLOW_REDIS` (plus `GOFLOW_REDIS_PASSWORD`, `GOFLOW_REDIS_DATABASE`) | `""` (in-memory) |
+| `-concurrency` | `GOFLOW_WORKER_CONCURRENCY` | `5` |
+| `-api-key` | `GOFLOW_API_KEY` | `""` |
+| `-verbose` | `GOFLOW_VERBOSE` | `false` |
+| `-no-mcp` | `GOFLOW_NO_MCP` | `false` |
+| `-mcp-mode` | `GOFLOW_MCP_MODE` | `gateway` |
+| `-mcp-manage-tools` | `GOFLOW_MCP_MANAGE_TOOLS` | `false` |
+| `-mcp-allow-script-tools` | `GOFLOW_MCP_ALLOW_SCRIPT_TOOLS` | `false` |
+| `-mcp-read-only` | `GOFLOW_MCP_READ_ONLY` | `false` |
+| `-no-code-mode` | `GOFLOW_NO_CODE_MODE` | `false` |
+| `-tools-allowed-env` | `GOFLOW_TOOLS_ALLOWED_ENV` | `""` |
+| `-tools-allow-private-network` | `GOFLOW_TOOLS_ALLOW_PRIVATE_NETWORK` | `false` |
+
+The LLM comes from `GOFLOW_LLM_PROVIDER`, `GOFLOW_LLM_MODEL` and the provider API keys. Flags win over environment variables. `cmd/worker` and `cmd/scheduler` are the same binary with the mode fixed.
+
+## Running the full stack
+
+A typical local setup with Redis:
+
+```bash title="Terminal"
+docker run -d -p 6379:6379 docker.dragonflydb.io/dragonflydb/dragonfly
+export GOFLOW_API_KEY=$(openssl rand -hex 24) GOFLOW_REDIS=localhost:6379
+goflow server --mode api &
+goflow worker -c 10 &
+goflow scheduler &
+goflow events -f
+```
+
+For production deployments, see [Deployment](/docs/guide/deployment) and [Scaling](/docs/guide/scaling).

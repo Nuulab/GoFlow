@@ -1,69 +1,62 @@
 ---
-title: Documentation
-description: Learn how to build AI agents, workflows, and background jobs with GoFlow.
-icon: BookOpen
+title: GoFlow Documentation
+description: Build AI agents, durable workflows, background jobs and AI-powered APIs in Go, and drive them from any JavaScript framework.
+icon: House
 ---
 
-import { Cards, Card } from 'fumadocs-ui/components/card';
-import { Callout } from 'fumadocs-ui/components/callout';
-
-<div className="goflow-hero">
-
-# GoFlow Documentation
-
-**GoFlow** is the high-performance AI orchestration framework for Go. Build intelligent agents, durable workflows, and background jobs with a simple, powerful API.
-
-</div>
-
-<Callout type="info">
-  **New to GoFlow?** Start with the [Getting Started](/docs/guide/getting-started) guide to build your first agent in 5 minutes.
-</Callout>
-
-## Get Started
+GoFlow is a Go framework for production AI systems. One binary gives you tool-using **agents**, a multi-provider **AI gateway**, **durable workflows** with signals and approvals, **Redis-backed queues**, third-party **connectors**, and a stateful **workspace** runtime. Everything is exposed over REST, SSE and WebSocket, and a dependency-free **JavaScript SDK** works in any framework.
 
 <Cards>
-  <Card title="What is GoFlow?" href="/docs/guide/what-is-goflow" description="Learn about GoFlow's architecture and core concepts." />
-  <Card title="Getting Started" href="/docs/guide/getting-started" description="Build your first AI agent in 5 minutes." />
-  <Card title="Installation" href="/docs/guide/installation" description="Install GoFlow and set up your environment." />
+  <Card title="Quick start" href="/docs/guide/getting-started" description="Run your first agent in five minutes." />
+  <Card title="Playground" href="/docs/playground" description="Build agents and workflows interactively, or call a live server." />
+  <Card title="JavaScript SDK" href="/docs/sdk" description="@nuulab/goflow for React, Vue, Svelte, Node and more." />
+  <Card title="REST reference" href="/docs/api/rest" description="Every endpoint, with a runnable console." />
 </Cards>
 
-## Core Features
+## Architecture
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Clients
+    SDK["JS SDK (any framework)"]
+    CLI["goflow CLI"]
+    Dash["Dashboard UI"]
+  end
+  subgraph Server["GoFlow server (cmd/server)"]
+    API["REST + SSE + WebSocket"]
+    Agents["Agents"]
+    AI["AI SDK + Gateway"]
+    WF["Workflow engine"]
+    WS["Workspace"]
+    Conn["Connect"]
+  end
+  Q[("Redis / DragonflyDB")]
+  W["Workers"]
+  LLM["OpenAI · Anthropic · Gemini · Vercel AI Gateway"]
+  SDK --> API
+  CLI --> API
+  Dash --> API
+  API --> Agents & AI & WF & WS & Conn
+  Agents --> AI
+  WS --> AI
+  AI --> LLM
+  API --> Q
+  Q --> W`}
+/>
+
+## Explore by capability
 
 <Cards>
-  <Card title="Agents" href="/docs/guide/agents" description="Build AI agents with tool use, memory, and multi-provider LLM support." />
-  <Card title="Workflows" href="/docs/guide/workflows" description="Durable execution engine with state persistence and automatic retries." />
-  <Card title="Queues" href="/docs/guide/queues" description="High-throughput background job processing with Redis/DragonflyDB." />
-  <Card title="LLM Providers" href="/docs/guide/providers" description="Configure OpenAI, Anthropic, Gemini, and local models." />
+  <Card title="Agents" href="/docs/guide/agents" description="Think/act loops with tools, memory and hooks." />
+  <Card title="AI SDK" href="/docs/guide/ai-sdk" description="GenerateText, StreamText, structured output, embeddings and tool calling." />
+  <Card title="AI Gateway" href="/docs/guide/gateway" description="Route across providers with fallbacks, cooldowns and cost-aware sorting." />
+  <Card title="Connect" href="/docs/guide/connect" description="Connectors, installations, scoped tokens and signed triggers." />
+  <Card title="Workspace" href="/docs/guide/workspace" description="Sessions, skills and long-term memory for assistant runtimes." />
+  <Card title="Workflows" href="/docs/guide/workflows" description="Retries, timeouts, sagas, signals, approvals and cron." />
+  <Card title="Durable workflows" href="/docs/guide/durable-workflows" description="Hooks, webhooks and streamed step results." />
+  <Card title="Queues" href="/docs/guide/queues" description="Priorities, batching, retries and dead-letter queues." />
 </Cards>
 
-## SDKs & Tools
+## For AI tools
 
-<Cards>
-  <Card title="JavaScript SDK" href="/docs/sdk" description="TypeScript client for agents, workflows, and queues with streaming." />
-  <Card title="CLI Reference" href="/docs/cli" description="Command-line tools for development and operations." />
-</Cards>
-
-## API Reference
-
-<Cards>
-  <Card title="Agent API" href="/docs/api/agent" description="Core agent runtime package documentation." />
-  <Card title="Workflow API" href="/docs/api/workflow" description="Workflow engine package documentation." />
-  <Card title="Queue API" href="/docs/api/queue" description="Job queue package documentation." />
-  <Card title="REST API" href="/docs/api/api-server" description="HTTP endpoints and WebSocket events." />
-</Cards>
-
-## Why GoFlow?
-
-| Feature | GoFlow | Python Alternatives |
-|---------|--------|---------------------|
-| **Performance** | ~10x faster | Baseline |
-| **Deployment** | Single binary | Complex pip/venv |
-| **Concurrency** | Native goroutines | GIL limitations |
-| **Type Safety** | Compile-time | Runtime |
-| **Memory** | ~10x less | Baseline |
-
----
-
-<div className="text-center text-fd-muted-foreground text-sm mt-8">
-  Created by **Nuulab** • Released under the **MIT License**
-</div>
+These docs are machine-readable. Append `.md` to any page URL for Markdown, or use [`/llms.txt`](/llms.txt) for the index and [`/llms-full.txt`](/llms-full.txt) for everything in one file. The **Copy Markdown** button on each page does the same.

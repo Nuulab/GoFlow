@@ -4,6 +4,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,19 +43,65 @@ func (v *pathValidator) validate(path string) error {
 		return nil // No restrictions
 	}
 
-	absPath, err := filepath.Abs(path)
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("invalid path: empty path")
+	}
+
+	resolvedPath, err := resolvePathWithSymlinks(path)
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
 	}
 
 	for _, allowed := range v.allowedPaths {
-		allowedAbs, _ := filepath.Abs(allowed)
-		if strings.HasPrefix(absPath, allowedAbs) {
+		resolvedAllowed, err := resolvePathWithSymlinks(allowed)
+		if err != nil {
+			continue
+		}
+
+		rel, err := filepath.Rel(resolvedAllowed, resolvedPath)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)) {
 			return nil
 		}
 	}
 
 	return fmt.Errorf("path not in allowed directories: %s", path)
+}
+
+// resolvePathWithSymlinks resolves symlinks for existing paths or for the nearest
+// existing ancestor directory when targeting a file/directory not yet created.
+func resolvePathWithSymlinks(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cleanPath := filepath.Clean(absPath)
+
+	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
+		return resolved, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	// Walk up until an existing ancestor can be symlink-resolved.
+	var tail []string
+	cur := cleanPath
+	for {
+		parent := filepath.Dir(cur)
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		if parent == cur {
+			return cleanPath, nil
+		}
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := append([]string{resolvedParent}, tail...)
+			return filepath.Join(parts...), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		cur = parent
+	}
 }
 
 func readFileTool(validator *pathValidator) *Tool {

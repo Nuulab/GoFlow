@@ -1,0 +1,466 @@
+---
+title: Workflow Kit
+description: Let the users of your SaaS build their own automations in an embeddable editor, from actions you define in Go or any language, and run them durably on GoFlow with run history and traces.
+icon: Waypoints
+---
+
+The Workflow Kit turns GoFlow into the automation engine of **your** product. You define the actions (send an email, tag a contact, create an invoice); your users drag them into workflows in an editor you embed in your app; GoFlow runs those workflows durably, per user account, with full run history and tracing.
+
+It has three parts:
+
+- **`pkg/workflowkit`** (Go): action registry, workflow definitions and validation, durable execution on [`pkg/workflow`](/docs/guide/durable-workflows), run history, tenant tokens and the REST + SSE API at `/api/workflow-kit`.
+- **`@nuulab/workflow-kit`** (browser): the `<goflow-workflow-editor>`, `<goflow-workflow-runs>` and `<goflow-workflow-list>` Web Components (any framework), React wrappers, a headless TypeScript core, and `createActionHandler()` for remote actions.
+- **`client.workflowKit`** in [`@nuulab/goflow`](/docs/guide/microservice): the server-side SDK (mint tokens, send events, manage workflows).
+
+Try the real components below. They run in mock mode: an in-memory adapter, no server. Build a branch, press **Test**, open **Runs**.
+
+<WorkflowKitPlayground />
+
+## How it fits together
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Browser
+    E["goflow-workflow-editor / runs / list"]
+  end
+  subgraph App["Your app backend"]
+    T["/token: mint tenant token"]
+    A["/actions: createActionHandler()"]
+    V["your events: user.signup, invoice.paid"]
+  end
+  subgraph GoFlow["goflow-server"]
+    K["/api/workflow-kit"]
+    W["workflow engine + traces"]
+  end
+  E -- "tenant token (1 tenant, short-lived)" --> K
+  E -. "asks for a token" .-> T
+  T -- "API key" --> K
+  V -- "API key: POST /events" --> K
+  K --> W
+  W -- "signed HTTP (HMAC)" --> A`}
+/>
+
+The API key stays on your servers. The browser only ever holds a **tenant token**: short-lived, signed by GoFlow, valid for one tenant (one of your customers' accounts) and only on `/api/workflow-kit/*`.
+
+## Concepts
+
+| Concept | What it is |
+| --- | --- |
+| **Action** | Something a workflow can do, defined by you: `kind`, name, category, icon, a JSON Schema for its inputs (the editor builds the form from it) and one for its output (used for autocomplete). Runs as a Go function or a remote HTTP call. |
+| **Event type** | An event your app emits (`user.signup`) with a schema of its data, so the editor can offer it as a trigger and autocomplete `event.data` fields. |
+| **Tenant** | One account of your product. Every workflow and run belongs to exactly one tenant; tenant tokens can't see other tenants. |
+| **Workflow** | A definition built by a user: a trigger, nodes and edges. Versioned on every save. |
+| **Trigger** | `event` (with an optional filter, `billing.*` prefixes allowed), `cron`, `webhook` (GoFlow assigns a secret URL) or `manual`. |
+| **Node** | `action`, `condition` (if / else), `parallel` (lanes that join), `delay` (for a duration or until a time) or `wait_for_event` (with a match rule and a timeout). |
+| **Run** | One execution, with per-node status, attempts, input, output and errors, plus the exact workflow version it ran. |
+
+## Quick start
+
+<Steps>
+<Step>
+
+### Run GoFlow with the kit
+
+The kit is on by default in `goflow-server` (and `goflow server`). It stores workflows and runs under `.goflow/workflow-kit`.
+
+```bash
+GOFLOW_API_KEY=change-me goflow-server
+# Workflow Kit: enabled (/api/workflow-kit, 0 action(s))
+```
+
+Set `GOFLOW_WORKFLOW_KIT_DEMO_ACTIONS=1` to get six simulated actions (email, Slack, CRM, AI, billing) while you try things out.
+
+</Step>
+<Step>
+
+### Define actions
+
+<Tabs items={['Go', 'Remote (JavaScript)']}>
+<Tab value="Go">
+
+Register Go actions on the app's kit before `Run`:
+
+```go title="main.go"
+a, _ := app.New(cfg)
+kit := a.WorkflowKit
+
+kit.RegisterAction(workflowkit.Action{
+	Kind:        "crm.tag",
+	Name:        "Tag contact",
+	Category:    "CRM",
+	Icon:        "tag",
+	Description: "Add a tag to a contact.",
+	Input: workflowkit.Schema{
+		"type":     "object",
+		"required": []any{"contact", "tag"},
+		"properties": map[string]any{
+			"contact": map[string]any{"type": "string", "title": "Contact email", "format": "email"},
+			"tag":     map[string]any{"type": "string", "enum": []any{"lead", "customer", "vip"}},
+		},
+	},
+	Output: workflowkit.Schema{"type": "object", "properties": map[string]any{
+		"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	}},
+	Retry: &workflowkit.RetryConfig{Attempts: 5, Backoff: "2s"},
+	Handler: func(ctx context.Context, c *workflowkit.Call) (any, error) {
+		// c.Input has templates resolved; c.Run.TenantID says whose account this is.
+		tags, err := crm.AddTag(ctx, c.Run.TenantID, c.Input["contact"].(string), c.Input["tag"].(string))
+		if errors.Is(err, crm.ErrNoSuchContact) {
+			return nil, workflow.WrapFatal(err) // don't retry
+		}
+		return map[string]any{"tags": tags}, err
+	},
+})
+
+kit.RegisterEvent(workflowkit.EventType{
+	Name: "user.signup",
+	Schema: workflowkit.Schema{"type": "object", "properties": map[string]any{
+		"email": map[string]any{"type": "string"},
+		"plan":  map[string]any{"type": "string", "enum": []any{"free", "pro"}},
+	}},
+})
+```
+
+</Tab>
+<Tab value="Remote (JavaScript)">
+
+Actions can live in your existing app, in any language. In JavaScript, `createActionHandler()` returns a standard `(Request) => Response` handler, so it runs unchanged in Next.js route handlers, Hono, Bun, Deno and Cloudflare Workers (`toNodeHandler()` adapts it for Express).
+
+```ts title="app/api/goflow/actions/route.ts"
+import { createActionHandler, defineAction, NonRetriableError } from '@nuulab/workflow-kit/server';
+
+const handler = createActionHandler({
+  secret: process.env.GOFLOW_ACTIONS_SECRET!, // ≥ 16 chars, shared with GoFlow
+  actions: [
+    defineAction({
+      kind: 'acme.lookup_customer',
+      name: 'Look up customer',
+      category: 'Acme CRM',
+      icon: 'user',
+      input_schema: { type: 'object', required: ['email'], properties: { email: { type: 'string', format: 'email' } } },
+      output_schema: { type: 'object', properties: { id: { type: 'string' }, plan: { type: 'string' } } },
+      async handler({ input, run }) {
+        const c = await db.customers.find(run.tenant_id, input.email);
+        if (!c) throw new NonRetriableError('no such customer');
+        return { id: c.id, plan: c.plan };
+      },
+    }),
+  ],
+});
+
+export const POST = handler;
+```
+
+Register the endpoint once (GoFlow fetches its catalog and keeps it):
+
+```ts
+await goflow.workflowKit.addRemote('https://app.example.com/api/goflow/actions', process.env.GOFLOW_ACTIONS_SECRET!);
+```
+
+or set `GOFLOW_WORKFLOW_KIT_REMOTE_URL` and `GOFLOW_WORKFLOW_KIT_REMOTE_SECRET`.
+
+</Tab>
+</Tabs>
+
+</Step>
+<Step>
+
+### Mint tenant tokens in your backend
+
+Authenticate your user as usual, then ask GoFlow for a token for **their** account:
+
+```ts title="app/api/goflow/token/route.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const goflow = new GoFlowClient({ baseUrl: process.env.GOFLOW_URL, apiKey: process.env.GOFLOW_API_KEY, autoConnect: false });
+
+export async function GET(req: Request) {
+  const user = await requireUser(req); // your auth
+  const { token, expires_at } = await goflow.workflowKit.mintToken(user.accountId, { ttl_seconds: 900 });
+  return Response.json({ token, expires_at });
+}
+```
+
+Tokens default to one hour (max 24 hours) and the scopes `read`, `write` and `run`. Mint a `read`-only token to embed run history for users who shouldn't edit.
+
+</Step>
+<Step>
+
+### Embed the editor
+
+<Tabs items={['React', 'Vue', 'Svelte', 'Angular', 'HTML']}>
+<Tab value="React">
+
+```tsx
+import { WorkflowEditor, WorkflowRuns } from '@nuulab/workflow-kit/react';
+
+const getToken = () => fetch('/api/goflow/token').then((r) => r.json()).then((t) => t.token);
+
+export function Automation({ id }: { id: string }) {
+  return (
+    <>
+      <WorkflowEditor baseUrl={GOFLOW_URL} getToken={getToken} workflowId={id} onSave={(e) => console.log('saved v', e.workflow.version)} />
+      <WorkflowRuns baseUrl={GOFLOW_URL} getToken={getToken} workflowId={id} traceUrl="/admin/traces/{trace_id}" />
+    </>
+  );
+}
+```
+
+</Tab>
+<Tab value="Vue">
+
+```vue
+<script setup lang="ts">
+import '@nuulab/workflow-kit/elements';
+const props = defineProps<{ id: string }>();
+const getToken = () => fetch('/api/goflow/token').then((r) => r.json()).then((t) => t.token);
+</script>
+
+<template>
+  <goflow-workflow-editor :base-url="GOFLOW_URL" :workflow-id="props.id" .getToken="getToken" @goflow-save="(e) => console.log(e.detail.workflow)" />
+</template>
+```
+
+Tell Vue the tags are custom elements: `compilerOptions.isCustomElement = (tag) => tag.startsWith('goflow-')`.
+
+</Tab>
+<Tab value="Svelte">
+
+```svelte
+<script lang="ts">
+  import '@nuulab/workflow-kit/elements';
+  export let id: string;
+  const getToken = () => fetch('/api/goflow/token').then((r) => r.json()).then((t) => t.token);
+</script>
+
+<goflow-workflow-editor base-url={GOFLOW_URL} workflow-id={id} getToken={getToken} on:goflow-save={(e) => console.log(e.detail.workflow)} />
+```
+
+</Tab>
+<Tab value="Angular">
+
+```ts
+import { Component, CUSTOM_ELEMENTS_SCHEMA, Input } from '@angular/core';
+import '@nuulab/workflow-kit/elements';
+
+@Component({
+  selector: 'app-automation',
+  standalone: true,
+  schemas: [CUSTOM_ELEMENTS_SCHEMA],
+  template: `<goflow-workflow-editor [attr.base-url]="url" [attr.workflow-id]="id" [getToken]="getToken" (goflow-save)="saved($event)"></goflow-workflow-editor>`,
+})
+export class AutomationComponent {
+  @Input() id = '';
+  url = GOFLOW_URL;
+  getToken = () => fetch('/api/goflow/token').then((r) => r.json()).then((t) => t.token);
+  saved(e: CustomEvent) { console.log(e.detail.workflow); }
+}
+```
+
+</Tab>
+<Tab value="HTML">
+
+Serve `node_modules/@nuulab/workflow-kit/dist/workflow-kit.js` (one file, Preact included) from your app or CDN:
+
+```html
+<script type="module" src="/vendor/workflow-kit.js"></script>
+
+<goflow-workflow-editor base-url="https://flows.example.com" workflow-id="wf_123"></goflow-workflow-editor>
+<script type="module">
+  const editor = document.querySelector('goflow-workflow-editor');
+  editor.getToken = () => fetch('/api/goflow/token').then((r) => r.json()).then((t) => t.token);
+  editor.addEventListener('goflow-save', (e) => console.log('saved', e.detail.workflow));
+</script>
+```
+
+</Tab>
+</Tabs>
+
+</Step>
+<Step>
+
+### Send events
+
+Whenever something happens in a user's account, tell GoFlow. Matching enabled workflows of **that tenant** start; runs waiting for the event resume.
+
+```ts
+await goflow.workflowKit.sendEvent({ name: 'user.signup', data: { email, plan }, id: `signup-${userId}` }, { tenant: accountId });
+```
+
+An `id` makes the call idempotent: an event id seen recently returns the earlier result with `duplicate: true`.
+
+</Step>
+</Steps>
+
+## Workflow definitions
+
+Definitions are plain JSON, so you can also create them from code, templates or an LLM:
+
+```json title="definition.json"
+{
+  "name": "Welcome new users",
+  "enabled": true,
+  "trigger": { "type": "event", "event": "user.signup", "filter": { "rules": [{ "left": "{{event.data.seats}}", "op": "gte", "right": 2 }] } },
+  "nodes": [
+    { "id": "welcome", "type": "action", "action": "email.send", "inputs": { "to": "{{event.data.email}}", "subject": "Welcome, {{event.data.name}}!" } },
+    { "id": "is_paid", "type": "condition", "condition": { "match": "any", "rules": [{ "left": "{{event.data.plan}}", "op": "in", "right": ["pro", "enterprise"] }] } },
+    { "id": "alert", "type": "action", "action": "slack.post", "inputs": { "channel": "#sales", "text": "New {{event.data.plan}} signup" } },
+    { "id": "wait", "type": "delay", "delay": "3d" },
+    { "id": "checkin", "type": "action", "action": "email.send", "retry": { "attempts": 5, "backoff": "10s" }, "inputs": { "to": "{{event.data.email}}", "subject": "How is it going? (msg {{steps.welcome.output.message_id}})" } }
+  ],
+  "edges": [
+    { "from": "$trigger", "to": "welcome" },
+    { "from": "welcome", "to": "is_paid" },
+    { "from": "is_paid", "to": "alert", "handle": "true" },
+    { "from": "is_paid", "to": "wait", "handle": "false" },
+    { "from": "alert", "to": "wait" },
+    { "from": "wait", "to": "checkin" }
+  ]
+}
+```
+
+| Node type | Fields | Output (`steps.<id>.output`) |
+| --- | --- | --- |
+| `action` | `action`, `inputs`, `retry`, `step_timeout`, `on_error` (`fail` or `continue`), `disabled` | what the action returns |
+| `condition` | `condition` (`match`: `all`/`any`, `rules`); edges with handle `true` / `false` | `result` |
+| `parallel` | one edge per lane; lanes must meet at a single join node | none |
+| `delay` | `delay` (`30s`, `15m`, `2h`, `3d`, `1w`, max 366 days) or `until` (RFC 3339 or a template) | `slept_until` |
+| `wait_for_event` | `event`, `timeout`, optional `match` (use `incoming.data` for the awaited event) | `received`, `event` |
+
+Edges start at `$trigger` or a node. A condition branch without an edge ends the run on that branch; branches and lanes continue together at the node where they meet.
+
+### Templates
+
+String inputs can reference data with `{{ }}`. A value that is exactly one reference keeps its type (`"{{event.data.seats}}"` is a number); references inside longer text are formatted as text.
+
+| Reference | Value |
+| --- | --- |
+| `{{event.data.email}}` | event payload (also `event.name`, `event.id`, `event.ts`) |
+| `{{steps.lookup.output.plan}}` | output of an earlier step; arrays index as `items[0]` |
+| `{{run.id}}`, `{{workflow.name}}`, `{{tenant.id}}` | run metadata |
+| `{{incoming.data.order_id}}` | the awaited event, inside a `wait_for_event` match |
+
+The editor autocompletes references (type `{{` or press `Ctrl+Space`), shows each one's type, and marks outputs of steps that only run on some branches as *may be empty*.
+
+### Conditions
+
+Rules compare `left` (usually a reference) with `right` using `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `not_contains`, `starts_with`, `ends_with`, `in`, `not_in`, `exists`, `not_exists`, `empty`, `not_empty`, `is_true`, `is_false` or `matches` (regular expression). Numbers compare numerically even when one side is text (`"42"` equals `42`); RFC 3339 times compare as times.
+
+### Validation
+
+`POST /api/workflow-kit/workflows/validate` (and the editor, instantly, with a TypeScript mirror of the same rules) returns issues with a `node_id`, `edge_id` or `field` so they show inline:
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `input_required`, `input_invalid` | error | an input fails the action's JSON Schema (`field`: `inputs.to`) |
+| `action_unknown`, `node_type_unknown` | error | unknown action kind or node type |
+| `cycle`, `multiple_next`, `lanes_overlap` | error | loops, a step with two next steps, lanes that merge at different places |
+| `ref_unknown_step`, `ref_not_before`, `ref_invalid` | error | a reference to a missing step, a step that runs later, or an unknown root |
+| `trigger_cron_invalid`, `delay_invalid`, `wait_timeout_required` | error | bad schedule or duration |
+| `unreachable`, `ref_conditional`, `ref_unknown_field`, `input_type_mismatch` | warning | not connected; may be empty; not in the output schema; types differ |
+
+Drafts with errors save (so autosave never loses work) but stay disabled; enabling, or saving a live workflow, requires zero errors (`422` with the issues).
+
+## The editor
+
+- **Canvas**: infinite pan and zoom (trackpad, wheel, pinch), fit, auto-layout that draws branches side by side and lanes as columns, a minimap, and manual positions when you drag a node (**Tidy up** returns to auto-layout).
+- **Building**: a searchable palette grouped by category; drag onto any **+** (between steps, on an empty branch, as a new lane) or click to add after the selection; drag from a step's port to connect; deleting a step bridges the flow.
+- **Inspector**: forms generated from each action's JSON Schema (`title`, `description`, `enum`, `format`, `default`, `x-widget: textarea | secret`, `x-placeholder`), a condition builder, durations with quick picks, the trigger's webhook URL, retry and timeout settings, and renaming a step id rewrites its references.
+- **Feedback**: inline badges and field errors, a problems list, undo/redo, autosave with a visible state (and conflict detection when someone else saved), and **Test** runs the current draft against sample data with live results on the canvas.
+- **Accessibility**: every step is a focusable button with a full label; Tab and arrow keys move along connections, Enter edits, Delete removes, `A` adds, `?` lists all shortcuts; focus rings everywhere; motion respects `prefers-reduced-motion`.
+- **Responsive**: the components measure their own width, so they adapt inside any container: below 760 px the palette becomes a drawer and the inspector a bottom sheet.
+
+### Theming
+
+The components render in a shadow root and read CSS custom properties, so your styles can't break them and theming is one rule:
+
+```css
+goflow-workflow-editor, goflow-workflow-runs, goflow-workflow-list {
+  --gf-accent: #7c3aed;
+  --gf-font: 'Inter', system-ui, sans-serif;
+  --gf-radius: 8px;
+  --gf-height: 720px;
+}
+```
+
+`theme="light" | "dark" | "auto"` (default `auto`, following `prefers-color-scheme`). The defaults match GoFlow's console: zinc neutrals, Geist and Geist Mono (load the fonts on your page to use them).
+
+### Headless
+
+Everything the components do is available without them:
+
+```ts
+import { EditorStore, KitClient, computeLayout, validate } from '@nuulab/workflow-kit';
+
+const client = new KitClient({ baseUrl, getToken });
+const { workflow } = await client.getWorkflow(id);
+const store = new EditorStore(workflow, await client.catalog());
+store.subscribe((s) => render(s.def, s.layout, s.issues, s.variables));
+store.addNode({ type: 'action', action: 'email.send' }, { kind: 'after', from: '$trigger' });
+store.undo();
+await client.updateWorkflow(store.get().def);
+```
+
+## Security
+
+| Control | How |
+| --- | --- |
+| API key never in browsers | Browsers use tenant tokens your backend mints; `POST /tokens` and the operator routes (`/remotes`, `/tenants`) require the API key. |
+| Tenant isolation | Tokens are HMAC-SHA256 signed and carry one tenant id; every read and write is filtered to it. Naming another tenant is `403`, another tenant's ids are `404`. |
+| Narrow surface | The server accepts tenant tokens only on canonical `/api/workflow-kit/*` paths, never on any other API, the WebSocket or token minting (tested in `pkg/api`). |
+| Short-lived, scoped | 1 hour by default (24 h max), scopes `read`, `write`, `run`. The components refresh tokens through `getToken` before expiry and after a `401`. |
+| Signed remote calls | Every call to a remote action carries a timestamp, a unique delivery id and `v1=HMAC-SHA256(secret, ts.delivery.body)`; receivers reject bad signatures, requests outside a 5-minute window and replayed delivery ids. |
+| Sensitive inputs | Inputs marked `x-widget: secret` (or `format: password`) are masked in run history and trace previews; node inputs and outputs in history are capped (16 KiB by default). |
+| Webhooks | Webhook triggers get a random 192-bit token in the URL; only `POST /hooks/{token}` is exempt from auth. |
+
+Signing keys: `GOFLOW_WORKFLOW_KIT_SECRET`, else derived from the API key (so all replicas agree), else a random key stored in the kit's directory.
+
+<Callout type="warn" title="Set GOFLOW_API_KEY in production">
+  Tenant isolation needs an API key. Without `GOFLOW_API_KEY` the whole GoFlow API is open, including every tenant's workflows, so run without one only on a local machine.
+</Callout>
+
+## Running
+
+Runs execute on GoFlow's workflow engine with the kit's file store as persistence:
+
+- **Durable**: each node's output is stored as it completes. If the server restarts mid-run (even in a three-day delay or a wait), the run resumes on the next start; completed nodes are not run again.
+- **Retries and timeouts**: per node (`retry.attempts`, `retry.backoff`, doubling up to `max_backoff`; `step_timeout` per attempt), with action defaults. Remote `4xx` answers and `NonRetriableError` stop immediately; `429`/`5xx` retry, honoring `Retry-After`.
+- **Cancel and retry**: cancel any active run; **Retry** re-runs a failed run from the failed node, reusing the outputs of the nodes that succeeded; **Rerun** starts over with the same event.
+- **History**: `GET /runs` lists runs with per-status node counts; `GET /runs/{id}` returns every node's status, attempts, input, output, error and timing, plus the workflow version that ran. The last 500 runs per workflow are kept.
+- **Live updates**: `GET /stream` (server-sent events) pushes `run.updated` and `node.updated` for the tenant, the components use it to animate runs on the graph.
+- **Test runs**: `POST /workflows/test` runs an unsaved draft (delays and waits skipped by default). Actions see `run.test: true`, so you can avoid real side effects.
+
+## Tracing
+
+Every run is a trace in the [console](/docs/guide/console) and `/api/traces`. The root `workflow` span is the run (`run_id` is the run id) and every node is a `step` span; all of them carry `workflow_kit.*` attributes:
+
+| Attribute | On |
+| --- | --- |
+| `workflow_kit.run_id`, `workflow_kit.tenant_id`, `workflow_kit.workflow_id` | every span of the run |
+| `workflow_kit.version`, `workflow_kit.trigger`, `workflow_kit.event`, `workflow_kit.test` | the run span |
+| `workflow_kit.node_id`, `workflow_kit.node_type`, `workflow_kit.action`, `workflow_kit.branch`, `workflow_kit.memoized` | node spans |
+
+Retries appear as span events. Find every run of a tenant with `GET /api/traces?attr=workflow_kit.tenant_id:acme`, and link the runs view to your trace viewer with `trace-url="/console/traces/{trace_id}"`.
+
+## Configuration
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `GOFLOW_WORKFLOW_KIT` | on | `off` disables the kit and its routes |
+| `GOFLOW_WORKFLOW_KIT_DIR` | `.goflow/workflow-kit` | workflows, runs, remote endpoints and engine state (JSON files, atomic writes) |
+| `GOFLOW_WORKFLOW_KIT_SECRET` | derived | tenant-token signing key |
+| `GOFLOW_WORKFLOW_KIT_DEMO_ACTIONS` | off | registers six simulated actions and three event types |
+| `GOFLOW_WORKFLOW_KIT_REMOTE_URL`, `_SECRET` | | a remote action endpoint to register at startup |
+
+Embedding GoFlow as a library instead? Create the kit yourself with `workflowkit.New(workflowkit.Config{Store, Engine, Cron, TokenSecret})`, call `Start`, and mount `kit.Handler()` (see the [reference](/docs/api/workflow-kit)).
+
+## Compared to Inngest's Workflow Kit
+
+| | GoFlow Workflow Kit | Inngest Workflow Kit |
+| --- | --- | --- |
+| Frameworks | Web Components for any framework, React wrappers, headless core | React components only |
+| Editor | Infinite canvas, branches and parallel lanes, minimap, auto-layout, drag and drop, inline validation, autocomplete with types, undo/redo, keyboard operation | Vertical list of actions, no branching canvas |
+| Persistence | Built in (file store), versions and optimistic concurrency | You store the workflow JSON |
+| Run history | Built-in API and `<goflow-workflow-runs>` with a live overlay on the graph | Not included |
+| Engine | GoFlow server or your Go app; actions in Go or any language over signed HTTP | Requires Inngest functions in TypeScript |
+| Browser access | Short-lived per-tenant tokens | You build the API layer |

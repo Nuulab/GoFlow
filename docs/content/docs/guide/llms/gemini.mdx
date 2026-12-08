@@ -1,33 +1,60 @@
 ---
 title: Google Gemini
-description: Using Google Gemini models with GoFlow
+description: Use Google Gemini models through the gemini package, with notes on authentication, schemas, streaming and embeddings.
+icon: Gem
 ---
-
-## Supported Models
-
-| Model | Context | Best For |
-|-------|---------|----------|
-| `gemini-1.5-pro` | 2M | Most capable, massive context window |
-| `gemini-1.5-flash` | 1M | Fast, efficient, large context |
-| `gemini-1.5-flash-8b` | 1M | High throughput, lowest cost |
-| `gemini-1.0-pro` | 32K | Legacy usage |
-
-## Usage
-
-### Initialization
 
 ```go
 import "github.com/nuulab/goflow/pkg/llm/gemini"
 
-// Default: gemini-1.5-flash
-llm := gemini.New("")
-
-// Specify model
-llm := gemini.New("", gemini.WithModel("gemini-1.5-pro"))
-
-// With custom options
-llm := gemini.New("AIza-your-key",
-    gemini.WithModel("gemini-1.5-pro"),
-    gemini.WithTimeout(120*time.Second),
-)
+llm := gemini.New("")                                            // GEMINI_API_KEY, then GOOGLE_API_KEY
+llm = gemini.New("", gemini.WithModel("gemini-3-flash-preview"))
 ```
+
+| Option | Default |
+| --- | --- |
+| `WithModel(id)` | `gemini.DefaultModel` = `gemini-3-flash-preview` |
+| `WithEmbeddingModel(id)` | `gemini.DefaultEmbeddingModel` = `gemini-embedding-001` |
+| `WithBaseURL(url)` | `https://generativelanguage.googleapis.com/v1beta` |
+| `WithTimeout(d)` | `5m` (applies to the whole request, including streams) |
+
+`gemini.APIKeyFromEnv()` returns the key `New("")` uses: `GEMINI_API_KEY`, else `GOOGLE_API_KEY`. The gateway and server use the same order.
+
+Any model ID available to your key in the Gemini API works. Preview model IDs change often; pin the model you have tested.
+
+## Request details
+
+- Calls `POST {baseURL}/models/{model}:generateContent` with the key in the `x-goog-api-key` header, so it never appears in URLs, logs or error messages.
+- System messages become `systemInstruction` parts; `assistant` messages are sent with the `model` role and every other role as `user`.
+- Options map to `generationConfig`: `temperature`, `topP`, `maxOutputTokens`, `stopSequences`. Zero values are omitted.
+- The response text is every non-thought text part of the first candidate, joined. Usage counts thinking tokens as output tokens.
+
+## Streaming
+
+`Stream`, `StreamChat` and `StreamWithTools` call `streamGenerateContent?alt=sse` and emit each chunk's text as soon as it arrives. Function calls, the finish reason and usage come in the final `StreamWithTools` event.
+
+## Native tools and structured output
+
+`GenerateWithTools` sends function declarations and `toolConfig` (`AUTO`, `NONE`, `ANY` or a single allowed function) and maps `ResponseFormat` to `responseSchema` with a JSON MIME type.
+
+Gemini accepts only an OpenAPI subset of JSON Schema, so tool parameters and response schemas go through `gemini.SanitizeSchema` first: unsupported keywords such as `additionalProperties`, `$schema` and `$id` are dropped, local `$ref`s are inlined, `["string", "null"]` becomes `nullable`, `const` becomes a one-value `enum`, `oneOf` becomes `anyOf`, and `required` keeps only declared properties.
+
+Tool calls keep the ID Gemini returns, or get a unique local `gemini_call_…` ID (never sent back). Gemini 3 `thoughtSignature`s are stored in `ToolCall.Signature` and echoed on the next request, and all function responses for one turn are sent in a single content.
+
+## Embeddings
+
+The client implements `core.Embedder`: `EmbedQuery` calls `embedContent` with task type `RETRIEVAL_QUERY`, and `Embed` calls `batchEmbedContents` (100 inputs per request) with `RETRIEVAL_DOCUMENT`. The API reports no token usage for embeddings.
+
+```go
+emb := gemini.New("", gemini.WithEmbeddingModel("gemini-embedding-001"))
+vecs, err := emb.Embed(ctx, []string{"Go channels", "Rust ownership"})
+```
+
+## Errors
+
+HTTP errors are returned as `Gemini API error (<status>): <message>`; a blocked prompt returns `Gemini blocked the prompt: <reason>`. The client does not retry.
+
+<Cards>
+  <Card title="LLM providers" href="/docs/guide/llms" description="Shared interface, options and streaming." />
+  <Card title="AI SDK" href="/docs/guide/ai-sdk" description="Typed objects and tool loops on Gemini." />
+</Cards>

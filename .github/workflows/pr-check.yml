@@ -1,0 +1,53 @@
+name: PR check
+
+# Makes sure a pull request is ready for a maintainer to review: a
+# conventional title and a filled-in description. It reads only the PR's
+# metadata, never its code, so it is safe for pull requests from forks.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  pr:
+    name: PR description
+    # Dependabot's update PRs don't use the template; they still need CI and a review.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const problems = [];
+
+            const types = ['feat', 'fix', 'docs', 'refactor', 'perf', 'test', 'build', 'ci', 'chore', 'revert'];
+            const title = /^(\w+)(\([\w./-]+\))?!?: \S.{3,}$/.exec(pr.title);
+            if (!title || !types.includes(title[1])) {
+              problems.push(`The title should look like "type(scope): summary", where type is one of ${types.join(', ')}. For example: "fix(queue): retry delayed jobs after a restart".`);
+            }
+
+            const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const section = (name) => {
+              const m = new RegExp(`##\\s*${name}[^\\n]*\\n([\\s\\S]*?)(?=\\n##\\s|$)`, 'i').exec(body);
+              return m ? m[1].trim() : '';
+            };
+            if (section('What').length < 20) problems.push('Describe **what** the pull request changes under "## What" (a sentence or two).');
+            if (section('Why').length < 20) problems.push('Explain **why** under "## Why", or link the issue it fixes ("Fixes #123").');
+            if (section('How was it tested').length < 10) problems.push('Say **how you tested it** under "## How was it tested".');
+            const unchecked = (body.match(/^\s*- \[ \]/gm) || []).length;
+            const checked = (body.match(/^\s*- \[[xX]\]/gm) || []).length;
+            if (checked === 0) problems.push('Tick the checklist items that apply (or remove the ones that don\'t).');
+
+            const summary = core.summary.addHeading('Pull request check', 3);
+            if (problems.length) {
+              summary.addList(problems).addRaw('\nSee CONTRIBUTING.md for what makes a pull request ready for review.');
+              await summary.write();
+              core.setFailed(`This pull request isn't ready for review yet:\n- ${problems.join('\n- ')}`);
+            } else {
+              summary.addRaw(`Title and description look good (${checked} checklist item(s) ticked, ${unchecked} open).`);
+              await summary.write();
+            }

@@ -1,0 +1,154 @@
+---
+title: Tool Hub & Code Mode
+description: One searchable tool API over GoFlow tools, custom tools and MCP servers, with parallel batch calls, projections and sandboxed code mode to cut tokens.
+icon: Boxes
+---
+
+The tool hub (`pkg/mcp/toolhub`) is a tool API that sits between AI clients and tools. Providers plug tools in; clients search, describe, call one tool, or run a **batch**. Code mode (`pkg/mcp/codemode`) runs model-written JavaScript against the same API.
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant M as Model
+  participant G as MCP gateway
+  participant H as Tool hub
+  participant T as Tools
+  M->>G: search_tools("customer orders")
+  G->>H: Search
+  H-->>M: 3 summaries (no schemas)
+  M->>G: call_tools([find, orders($ref find.0.id), stats])
+  par independent calls
+    H->>T: crm.search_customers
+    H->>T: queue.stats
+  end
+  H->>T: crm.get_orders(id from find)
+  H-->>M: only the selected fields`}
+/>
+
+## Why it saves tokens
+
+| | Direct MCP tools | Tool hub batch | Code mode |
+| --- | --- | --- | --- |
+| Schemas in context | every tool, every turn | 4 meta-tools + the ones you describe | 4 meta-tools |
+| Round trips for 5 dependent calls | 5 | 1 | 1 |
+| Intermediate results in context | all of them | only `select`ed fields of `return`ed calls | none, just the final `return` |
+| Best for | a few tools | fan-out, chains, lookups | loops, filters, joins, conditionals |
+
+## Providers
+
+```go title="hub.go"
+hub := toolhub.New(toolhub.WithLimits(toolhub.Limits{MaxCallsPerBatch: 50, DefaultConcurrency: 8}))
+
+hub.Add(toolhub.RegistryProvider("local", registry))            // any GoFlow tools.Registry
+hub.Add(goflowtools.New(goflowtools.Config{BaseURL: url}))      // the GoFlow platform ("goflow")
+hub.Add(githubClient.Provider())                                 // an MCP server (pkg/mcp.Client)
+hub.Add(toolhub.FuncProvider("billing", toolhub.Func{           // plain Go functions
+	Name: "refund", Description: "Refund a charge",
+	Handler: func(ctx context.Context, args json.RawMessage) (any, error) { ... },
+}))
+```
+
+Tool names are qualified as `<source>.<tool>`, for example `github.search_issues`.
+
+## Batch calls
+
+```json title="POST /api/tools/batch"
+{
+  "calls": [
+    { "id": "find",   "tool": "crm.search_customers", "args": { "q": "Acme" } },
+    { "id": "orders", "tool": "crm.get_orders", "args": { "customer_id": { "$ref": "find.items.0.id" } }, "select": ["*.total"] },
+    { "id": "note",   "tool": "slack.post", "args": { "text": "Acme has ${orders.length} orders" } },
+    { "id": "stats",  "tool": "goflow.queue_stats", "select": ["pending", "failed"] }
+  ],
+  "return": ["orders", "stats"]
+}
+```
+
+- **Parallelism.** Calls without references run concurrently, up to `concurrency` (default 8). A call waits only for the calls it references.
+- **References.** A value that is exactly `{"$ref": "<id>.<path>"}` takes the referenced value with its type. `"${<id>.<path>}"` inside a string inserts text. References read the full, unprojected output.
+- **Paths.** Dot-separated keys, numeric indexes (negative counts from the end), `*` for every element, and `length` for an array's size.
+- **Projection.** `select` keeps only the listed paths. One path returns the bare value; several return an object keyed by path.
+- **Visibility.** `return` lists the call ids to include in the response. Hidden calls still run.
+- **Size.** Each output is capped at `max_output_bytes` (default 4096). Long strings and arrays are trimmed and the result is marked `truncated`.
+- **Failures.** A failed call doesn't stop the others; calls that depend on it are `skipped`. Set `stop_on_error` to cancel everything after the first failure. Cycles, unknown references and duplicate ids are rejected up front.
+
+## Code mode
+
+For logic a batch can't express, run JavaScript:
+
+```js title="POST /api/tools/run  { code }"
+const customers = await tools.crm.search_customers({ q: "Acme" });
+const active = customers.items.filter((c) => c.status === "active");
+const orders = await parallel(
+  active.map((c) => ({ tool: "crm.get_orders", args: { customer_id: c.id }, select: ["*.total"] })),
+);
+console.log("active customers:", active.length);
+return active.map((c, i) => ({ id: c.id, spend: orders[i].reduce((a, b) => a + b, 0) }));
+```
+
+| Global | Description |
+| --- | --- |
+| `tools.<source>.<tool>(args)` | Call a tool; returns its decoded JSON. Also `call(name, args)`. |
+| `parallel([{tool, args, select}])` | Run calls concurrently; throws if any fails. |
+| `parallelSettled([...])` | Like `parallel`, but returns `{ok, value \| error}` per call. |
+| `search(query, limit)`, `describe(name)` | Discover tools from inside the script. |
+| `console.log(...)` | Collected into `logs` (first 50 lines). |
+| `args` | Arguments, when the script runs as a custom tool. |
+
+Scripts may use `await` and `return`. The response is `{ result, logs, calls, truncated, error, duration_ms }`; script errors (syntax, thrown exceptions, timeouts) come back in `error`.
+
+## Custom tools
+
+Create tools at runtime without writing Go. They're stored in `.goflow/tools.json`, appear in the hub as `custom.<name>`, and work everywhere: MCP clients, agents, batches and code mode.
+
+<Tabs items={['HTTP tool', 'Script tool']}>
+<Tab value="HTTP tool">
+```json title="POST /api/tools/definitions"
+{
+  "name": "create_ticket",
+  "description": "Open a support ticket in Linear-like tracker",
+  "kind": "http",
+  "http": {
+    "method": "POST",
+    "url": "https://api.tracker.example/teams/{{team}}/issues",
+    "headers": { "Authorization": "Bearer {{env.TRACKER_TOKEN}}" },
+    "body": { "title": "{{title}}", "priority": "{{priority}}", "labels": ["from-goflow"] },
+    "select": ["id", "url"]
+  }
+}
+```
+
+`{{field}}` inserts an argument (dot paths work). A body string that is exactly `"{{field}}"` keeps the argument's JSON type. When `input_schema` is omitted, it's inferred: every placeholder becomes a required string.
+</Tab>
+<Tab value="Script tool">
+```json title="POST /api/tools/definitions"
+{
+  "name": "account_health",
+  "description": "Orders, open tickets and queue failures for one customer",
+  "kind": "script",
+  "input_schema": { "type": "object", "properties": { "customer_id": { "type": "string" } }, "required": ["customer_id"] },
+  "script": {
+    "code": "const [o, t] = await parallel([{ tool: 'crm.get_orders', args: { customer_id: args.customer_id } }, { tool: 'custom.list_tickets', args: { customer: args.customer_id } }]); return { orders: o.length, open_tickets: t.filter(x => x.open).length };"
+  }
+}
+```
+</Tab>
+</Tabs>
+
+Manage them with `GET/POST /api/tools/definitions`, `GET/PUT/DELETE /api/tools/definitions/{name}`, `POST /api/tools/definitions/{name}/test`, the CLI (`goflow tools create -f def.json`, `goflow tools definitions`, `goflow tools delete <name>`), the SDK (`client.tools.definitions.*`), or, with `goflow mcp serve --manage-tools`, from the model itself through `create_custom_tool`, `update_custom_tool`, `delete_custom_tool`, `list_custom_tools` and `get_custom_tool`. Script tools need code mode: when it is off (`MCPConfig.DisableCodeMode`), the API refuses `"kind": "script"` with a 400 instead of saving a tool that could never run. Models can create script tools only with `--allow-script-tools`.
+
+## Guardrails
+
+| Risk | Default protection | Knob |
+| --- | --- | --- |
+| Runaway scripts | 15s timeout (max 60s), 50 tool calls, 64 KiB code, 8 KiB result | `codemode.Options` |
+| Host access from scripts | No `require`, `fetch`, `process`, timers or filesystem | none needed |
+| Secret exfiltration via HTTP tools | `{{env.NAME}}` only for allow-listed names | `customtools.Options.AllowedEnv`, `GOFLOW_TOOLS_ALLOWED_ENV` |
+| SSRF into your network | Loopback, private, link-local and CGNAT addresses refused at dial time | `AllowPrivateNetwork`, `AllowedHosts` |
+| Unbounded responses | 1 MiB HTTP response cap; batch outputs trimmed | `MaxResponseBytes`, `max_output_bytes` |
+| Tool recursion | Script tools nest at most 4 deep | `MaxDepth` |
+| Models creating tools | Management tools off by default; script creation needs explicit opt-in | `--manage-tools`, `--allow-script-tools` |
+
+<Cards>
+  <Card title="MCP guide" href="/docs/guide/mcp" description="Gateway mode, clients and upstream servers." />
+  <Card title="MCP reference" href="/docs/api/mcp" description="Every exported type and function." />
+</Cards>

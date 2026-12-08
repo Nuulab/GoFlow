@@ -1,0 +1,23 @@
+{
+  "key": "APP",
+  "name": "Acme app",
+  "description": "A GitHub project with the Go checks from checks/catalogue.yaml.",
+  "repo": {
+    "provider": "github",
+    "owner": "acme",
+    "name": "app",
+    "default_branch": "main"
+  },
+  "settings": {
+    "simulated": false,
+    "model": "anthropic/claude-opus-5-5",
+    "auto_merge_tiers": ["t0", "t1", "t2"],
+    "shell_allow": ["go", "gofmt"],
+    "checks": [
+      {"name": "go-fmt", "command": "test -z \"$(gofmt -l .)\"", "timeout_seconds": 120},
+      {"name": "go-vet", "command": "go vet ./...", "timeout_seconds": 600},
+      {"name": "go-build", "command": "go build ./...", "timeout_seconds": 600},
+      {"name": "go-test", "command": "go test -race -count=1 ./...", "timeout_seconds": 1200}
+    ]
+  }
+}

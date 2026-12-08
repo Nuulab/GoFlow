@@ -1,0 +1,257 @@
+---
+title: Multi-Agent Systems
+description: Coordinate several agents with supervisors, pipelines, parallel teams, voting, debates, hierarchies, state machines and typed-state networks.
+icon: Users
+---
+
+Every pattern on this page composes ordinary `*agent.Agent` values. Give each agent a focused persona and only the tools it needs.
+
+```go title="specialist.go"
+// specialist keeps GoFlow's JSON action protocol and adds a persona.
+func specialist(llm core.LLM, persona string, registry *tools.Registry) *agent.Agent {
+    if registry == nil {
+        registry = tools.NewRegistry()
+    }
+    return agent.New(llm, registry,
+        agent.WithSystemPrompt(persona+"\n\n"+agent.DefaultConfig().SystemPrompt))
+}
+```
+
+<Callout type="warn">
+  `WithSystemPrompt` replaces the default prompt that teaches the model the `{"action": ..., "action_input": ...}` format. Always append `agent.DefaultConfig().SystemPrompt` (see [Agents](/docs/guide/agents#custom-system-prompts)). Runs on one agent are serialized and share its memory, so do not put the same agent in two parallel patterns; give each slot its own agent.
+</Callout>
+
+<Mermaid
+  chart={`flowchart TB
+  subgraph Supervisor
+    T1[task] --> R{Router} --> A1[math agent]
+    R --> A2[writer agent]
+  end
+  subgraph Pipeline
+    T2[task] --> P1[outliner] --> P2[editor] --> O2[output]
+  end
+  subgraph Team / Consensus / Ensemble
+    T3[task] --> V1[agent 1] & V2[agent 2] & V3[agent 3]
+    V1 & V2 & V3 --> C{combine:<br/>map, vote or combiner}
+  end`}
+/>
+
+## Choosing a pattern
+
+| Pattern | Use when | Entry point |
+| --- | --- | --- |
+| Supervisor | One specialist should handle each task | `agent.NewSupervisor(llm, router)` |
+| Pipeline | Each stage refines the previous stage's output | `agent.NewPipeline()` |
+| Team | You want every agent's answer, in parallel | `agent.NewTeam(llm)` |
+| Consensus | Several agents answer and you need one decision | `agent.NewConsensus(llm)` |
+| Debate | Agents should respond to each other over rounds | `agent.NewDebate(llm)` |
+| Ensemble | Run in parallel and merge outputs with your own function | `agent.NewEnsemble()` |
+| Hierarchical | An agent should split work into sub-agents itself | `agent.NewHierarchicalSupervisor(llm, registry)` |
+| State machine | Fixed stages with success and error transitions | `agent.NewStateMachine(llm, registry)` |
+| Network | Code-driven routing over shared typed state | `network.New(network.Config[T]{...})` |
+
+## Supervisor and routing
+
+```go
+router := agent.NewKeywordRouter().
+    AddKeywords("math", "calculate", "percent", "sum").
+    AddKeywords("writer", "write", "draft", "summarize")
+
+sup := agent.NewSupervisor(llm, router).
+    AddAgent("math", specialist(llm, "You are a careful math assistant.", mathTools)).
+    AddAgent("writer", specialist(llm, "You are a concise technical writer.", nil))
+
+res, err := sup.Run(ctx, "Calculate 17 percent of 2,340")
+// res.Output, res.Delegations[0].Agent == "math"
+```
+
+`Supervisor.Run` routes once and runs the chosen agent; it does not chain agents. `CreateAgent(name, registry, opts...)` builds and registers an agent with the supervisor's LLM.
+
+Routers implement `Route(ctx, task string, available []string) (string, error)`:
+
+- `NewKeywordRouter()` scores agents by how many of their keywords occur in the task (case-insensitive).
+- `NewLLMRouter(llm)` asks the model for an agent name and accepts only an exact match.
+
+<Callout type="info">
+  Both built-in routers fall back to "the first available agent" when nothing matches, and the available list comes from a map, so the fallback is effectively random. Write your own `Router` when you need a deterministic default.
+</Callout>
+
+## Pipeline
+
+```go
+pipe := agent.NewPipeline().
+    Add(specialist(llm, "You are an outliner. Produce a 3-bullet outline.", nil)).
+    Add(specialist(llm, "You are an editor. Turn the outline into one paragraph.", nil))
+
+res, err := pipe.Run(ctx, "Explain why Go suits backend AI services")
+```
+
+Each agent's `Output` becomes the next agent's task. The first failure stops the pipeline with `agent N failed: ...`. Agents are reset after their stage.
+
+## Team
+
+```go
+team := agent.NewTeam(llm).
+    AddAgent("optimist", optimist).
+    AddAgent("pessimist", pessimist)
+
+results := team.RunAll(ctx, "Should we rewrite our service in Go?") // map[string]*RunResult
+subset := team.RunSelected(ctx, "...", "optimist")
+```
+
+Errors are not returned; inspect each `RunResult.Error`.
+
+## Consensus
+
+```go
+c := agent.NewConsensus(llm).
+    WithVoters(reviewerA, reviewerB, reviewerC).
+    WithWeightedVoter(seniorReviewer, 2.0).
+    WithStrategy(agent.WeightedVote)
+
+res, err := c.Decide(ctx, "Approve this change? Answer YES or NO.")
+// res.Decision, res.Agreement (0-1), res.Unanimous, res.VoteCounts, res.Votes
+```
+
+| Strategy | Decision |
+| --- | --- |
+| `MajorityVote` (default) | Most common answer; returns an error (with the result) if it has 50% or less |
+| `PluralityVote` | Most common answer |
+| `UnanimousVote` | Error unless every answer is identical |
+| `WeightedVote` | Answer with the highest total weight (`WithVoters` gives weight 1) |
+| `LLMJudge` | A judge LLM (`WithJudge`, or the consensus LLM) picks the best answer |
+
+Votes are compared as exact strings, so instruct voters to answer from a fixed set (YES/NO, a label). If any voter errors, `Decide` returns that error.
+
+## Debate and ensemble
+
+```go
+debate := agent.NewDebate(llm).
+    WithDebaters(proAgent, conAgent).
+    WithRounds(3).
+    WithModerator(llm) // optional; writes the Conclusion
+dr, _ := debate.Run(ctx, "Monolith or microservices for a 5-person team?")
+// dr.Rounds[i].Statements, dr.Conclusion
+
+ens := agent.NewEnsemble().Add(a1).Add(a2).Add(a3).
+    WithCombiner(func(outputs []string) string { return strings.Join(outputs, "\n---\n") })
+merged, err := ens.Run(ctx, task) // default combiner returns the longest output
+```
+
+In a debate, round 1 asks for initial positions; later rounds show each debater the others' previous statements. Debaters that error are skipped for that round.
+
+## Hierarchical agents
+
+`HierarchicalSupervisor` gives a root agent a `spawn_agent` tool so it can delegate subtasks to child agents, up to a depth and concurrency limit.
+
+```go
+hs := agent.NewHierarchicalSupervisor(llm, registry).
+    WithDepth(3).      // default 3
+    WithSpawnLimit(10) // max concurrently running agents, default 10
+
+res, err := hs.Run(ctx, "Write a market report on vector databases")
+// res.Output, res.TotalAgents, res.AgentTree (IDs like root, root.0, root.0.1)
+```
+
+Each agent gets its own copy of the registry plus `spawn_agent`, so the shared registry is not modified. The model calls it with `{"subtask": "...", "reason": "..."}`; the child agent runs the subtask and its final answer comes back as the observation `Sub-agent completed: <output>`. Spawning fails with an error observation once the depth limit or the concurrent-agent limit is reached.
+
+## Message channels
+
+Agents (or any goroutines) can exchange messages over in-process pub/sub channels.
+
+```go
+hub := agent.NewChannelHub()
+ch := hub.GetChannel("research") // created on first use
+
+sub := ch.Subscribe("findings") // "*" receives every topic
+go func() {
+    for msg := range sub {
+        fmt.Println(msg.From, msg.Payload)
+    }
+}()
+
+ch.Publish("findings", "researcher", map[string]any{"source": "arxiv"})
+recent := ch.History("findings", 10)
+
+// Wrap an agent with an ID and a channel
+ca := agent.NewChannelAgent(researcher, "researcher", ch)
+ca.Send("findings", "three sources found")
+reply, err := ca.Ask(ctx, "questions", "Which source is newest?") // waits on questions.response.researcher
+```
+
+Subscriber buffers hold 10 messages; when a subscriber is full, new messages are dropped for it. Channels live in one process; use [queues](/docs/guide/queues) or Redis pub/sub across processes.
+
+## State machines
+
+```go
+sm := agent.NewStateMachine(llm, registry).
+    State("research").WithAgent(researcher).OnComplete("draft").OnEvent("error", "fallback").Build().
+    State("draft").WithAgent(writer).OnComplete("review").Build().
+    State("review").WithAgent(reviewer).Build(). // no transition: terminal
+    State("fallback").WithAgent(apologizer).Build()
+
+res, err := sm.Run(ctx, "Compare Postgres and DynamoDB for event sourcing")
+// res.FinalState, res.StatesVisited, res.StateResults["draft"].Output
+```
+
+The first state built is the initial state (override with `SetInitialState`). When a state's agent finishes, the machine fires `complete` (or `error` if the run failed) and follows the matching transition, passing the output as the next task. A state without a matching transition ends the run. `OnEnter` / `OnExit` hooks receive a shared `map[string]any`, also readable with `SetContext` / `GetContext`.
+
+`agent.NewWorkflow(llm, registry).Step("a", a1).Step("b", a2).Build()` is a shortcut for a linear machine.
+
+## Networks with typed state
+
+`pkg/agent/network` runs agents in a loop where a router picks the next agent each turn, with a generic shared state from `pkg/agent/state`.
+
+```go
+import (
+    "github.com/nuulab/goflow/pkg/agent/network"
+    "github.com/nuulab/goflow/pkg/agent/state"
+)
+
+type Research struct {
+    Topic   string
+    Sources []string
+}
+
+researcher := specialist(llm, "You are a researcher.", webTools) // Name() == "researcher"
+writer := specialist(llm, "You are a writer.", nil)              // Name() == "writer"
+
+net := network.New(network.Config[Research]{
+    Name:         "report",
+    Agents:       []*agent.Agent{researcher, writer},
+    InitialState: Research{Topic: "vector databases"},
+    MaxIter:      6,
+    Router: network.NewCodeRouter(func(rc *network.RoutingContext[Research]) *agent.Agent {
+        switch rc.CallCount {
+        case 0:
+            return rc.Agents["researcher"]
+        case 1:
+            return rc.Agents["writer"]
+        default:
+            return nil // stop
+        }
+    }),
+})
+
+res, err := net.Run(ctx, "Write a short report on vector databases")
+// res.Output, res.History; net.State().Update(func(r *Research) { ... })
+```
+
+- Agents are keyed by `Agent.Name()`, derived from a system prompt starting `You are a ...`; give every agent a distinct persona.
+- Each agent's output is the next agent's input. Returning `nil` from the router ends the run.
+- Routers: `NewCodeRouter(fn)`, `NewSequentialRouter(agents...)`, and `NewHybridRouter(llm, codeFirst, useLLM)`, which falls back to asking the LLM for an agent name (`DONE` to stop).
+- `state.State[T]` offers `Get`, `Set`, `Update`, a key-value store (`SetKV`, `GetKV`), history (`History`, `LastResult`, `AgentCalls`) and `Snapshot` / `LoadSnapshot` for persistence.
+
+- If the router returns `nil` on the first turn, `Run` returns a result with an empty `Output` and no history. A network without a router returns an error.
+- `RoutingContext.Context` is the context passed to `Run` (`HybridRouter` uses it for its LLM call), and `Run` returns `ctx.Err()` if the context is cancelled between turns.
+
+For prompts that change with state (sections shown only on the first call, or when a state key is set), see `pkg/agent/prompt`: `prompt.NewBuilder(base).Always(...).When(...).OnFirstCall(...).Build()`.
+
+## Next
+
+<Cards>
+  <Card title="Multi-agent example" href="/docs/examples/multi-agent" description="Supervisor, pipeline, consensus and team in one program." />
+  <Card title="Agents" href="/docs/guide/agents" description="Options, hooks and the agent loop." />
+  <Card title="Workflows" href="/docs/guide/workflows" description="Durable, non-LLM orchestration with retries and approvals." />
+  <Card title="Agent API reference" href="/docs/api/agent" description="Signatures for pkg/agent." />
+</Cards>

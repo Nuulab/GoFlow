@@ -1,0 +1,154 @@
+# The full GoFlow Factory, one service per component that runs as a
+# process. Build the image once from a GoFlow checkout (GOFLOW_SRC):
+#
+#   docker compose build
+#   docker compose up                       # what is built today
+#   docker compose --profile postgres up    # plus PostgreSQL (for pgstore/pgqueue)
+#   docker compose --profile planes up      # plus the side services (write their configs first)
+#
+# The side services (profile "planes") read a config file from ./config/;
+# each one's comment links the docs page that describes it. Status of every
+# component: `goflow factory components`.
+x-image: &image
+  image: ${GOFLOW_IMAGE:-goflow-factory:local}
+
+services:
+  # ── Control plane ────────────────────────────────────────────────────
+  # goflow-server: REST/SSE API (/api/factory/v1), mission engine, QA gate,
+  # receipts, merge decision; the console UI at /console/ (pkg/console).
+  goflow-server:
+    <<: *image
+    build:
+      context: ${GOFLOW_SRC:-../../..}
+      dockerfile: playbooks/factory/deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      GOFLOW_PORT: "8080"
+      GOFLOW_API_KEY: ${GOFLOW_API_KEY:?set GOFLOW_API_KEY (openssl rand -hex 24)}
+      GOFLOW_REDIS: dragonfly:6379
+      GOFLOW_FACTORY_DIR: /app/.goflow/factory
+      GOFLOW_FACTORY_MODEL: ${GOFLOW_FACTORY_MODEL:-}
+      GOFLOW_CONSOLE_PASSWORD: ${GOFLOW_CONSOLE_PASSWORD:-}
+      GOFLOW_CONSOLE_SECRET: ${GOFLOW_CONSOLE_SECRET:-}
+      GOFLOW_SANDBOX_SOCKET: /run/goflow/sandbox.sock
+      # Provider keys for goflow-server's own gateway. With goflow-modelgw,
+      # keep them there instead and give agents run tokens.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # With the postgres profile, keep factory records in PostgreSQL (pkg/factory/pgstore):
+      # GOFLOW_FACTORY_DATABASE_URL: postgres://goflow:goflow@postgres:5432/goflow?sslmode=disable
+    volumes:
+      - factory-data:/app/.goflow
+      - sandbox-run:/run/goflow
+      - ${REPOS_DIR:-./repos}:/repos
+    depends_on:
+      - dragonfly
+      - goflow-sandboxd
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  dragonfly:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly
+    command: ["--logtostderr"]
+    volumes:
+      - dragonfly-data:/data
+    restart: unless-stopped
+
+  # Optional: PostgreSQL for pkg/factory/pgstore and pkg/queue/pgqueue.
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: goflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-goflow}
+      POSTGRES_DB: goflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  # goflow-modelgw (pkg/factory/modelgw): the model gateway. Holds the
+  # provider keys, checks run tokens and meters weighted tokens against
+  # budgets. Config: docs/content/docs/guide/factory-model-plane.mdx
+  goflow-modelgw:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-modelgw", "serve", "-config", "/etc/goflow/modelgw.yaml"]
+    profiles: ["planes"]
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - ./config/modelgw.yaml:/etc/goflow/modelgw.yaml:ro
+    ports:
+      - "127.0.0.1:8081:8081"
+    restart: unless-stopped
+
+  # goflow-sentinel (pkg/factory/sentinel): the outside watchdog. Run it on
+  # another host in production. Config: docs/content/docs/guide/factory-trusted-core.mdx
+  goflow-sentinel:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-sentinel", "-config", "/etc/goflow/sentinel.yaml"]
+    profiles: ["planes"]
+    volumes:
+      - ./config/sentinel.yaml:/etc/goflow/sentinel.yaml:ro
+    restart: unless-stopped
+
+  # ── Runner plane ─────────────────────────────────────────────────────
+  # goflow-sandboxd: the sandbox driver. It alone holds the Docker socket and
+  # serves hardened sandboxes on a Unix socket (mode 0660).
+  goflow-sandboxd:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-sandboxd", "-config", "/etc/goflow/sandboxd.json"]
+    user: "0:0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./sandboxd.json:/etc/goflow/sandboxd.json:ro
+      - sandbox-run:/run/goflow
+    restart: unless-stopped
+
+  # goflow-egress (pkg/factory/egress): the sandboxes' only route out, a
+  # CONNECT proxy with per-sandbox SNI allow-lists.
+  # Config: docs/content/docs/guide/factory-runner-plane.mdx
+  goflow-egress:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-egress", "-config", "/etc/goflow/egress.json"]
+    profiles: ["planes"]
+    volumes:
+      - ./config/egress.json:/etc/goflow/egress.json:ro
+    restart: unless-stopped
+
+  # goflow-runner (pkg/factory/runner): claims jobs, creates sandboxes
+  # through goflow-sandboxd and runs goflow-agent-host inside them
+  # (goflow-agent-host is a binary in the sandbox image, not a service).
+  # Config: docs/content/docs/guide/factory-runner-plane.mdx
+  goflow-runner:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-runner", "-config", "/etc/goflow/runner.json"]
+    profiles: ["planes"]
+    volumes:
+      - ./config/runner.json:/etc/goflow/runner.json:ro
+      - sandbox-run:/run/goflow
+    restart: unless-stopped
+
+  # goflow-laya (pkg/factory/laya): the local decision service (/v1/decide,
+  # /v1/catalogue) on port 7801. Starts with the embedded starter catalogue
+  # and the rules backend; every starter question is disabled until enabled.
+  goflow-laya:
+    <<: *image
+    entrypoint: ["/usr/local/bin/goflow-laya", "-addr", "0.0.0.0:7801"]
+    profiles: ["planes"]
+    ports:
+      - "127.0.0.1:7801:7801"
+    restart: unless-stopped
+
+volumes:
+  factory-data:
+  dragonfly-data:
+  postgres-data:
+  sandbox-run:

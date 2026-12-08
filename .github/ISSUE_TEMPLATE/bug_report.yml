@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in GoFlow doesn't work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check the [docs](https://github.com/nuulab/goflow/tree/main/docs) and existing issues first. **Security problems:** don't open an issue; follow [SECURITY.md](https://github.com/nuulab/goflow/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: GoFlow version
+      description: "`goflow --version`, the `version` from `GET /health`, or the module version in go.mod."
+      placeholder: v0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Agents / AI SDK, Gateway / LLM providers, Workflows, Queues, MCP / tools, Memory, Tracing / console, Workflow Kit, Factory, JS SDK, CLI, Docs, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The smallest code or commands that show the problem.
+      render: go
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Remove API keys and other secrets first.
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Go 1.26, macOS 15 / Ubuntu 24.04, Redis 7, Node 22"

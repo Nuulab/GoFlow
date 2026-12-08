@@ -1,0 +1,312 @@
+---
+title: Durable Workflows
+description: Start workflow runs with handles, suspend steps on typed hooks or HTTP webhooks, stream step output to clients and control retries with fatal and retryable errors.
+icon: Workflow
+---
+
+The durable layer of `pkg/workflow` (`durable.go`) adds workflow-sdk-style primitives on top of the [workflow engine](/docs/guide/workflows): `StartRun` returns a `RunHandle` you can wait on or stream from, steps can pause on a **hook** (resumed from code or `POST /api/workflows/hooks/{token}`) or a **webhook** (resumed by any HTTP request), and errors tell the retry policy whether to try again.
+
+## Quick start
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/nuulab/goflow/pkg/workflow"
+)
+
+func main() {
+	engine := workflow.NewEngine(nil) // pass workflow.NewPersistence(redisClient) for Redis snapshots
+
+	wf := workflow.New("report").
+		Step("collect", func(ctx context.Context, st *workflow.State) (any, error) {
+			out := workflow.GetWritable(st)
+			for i := 1; i <= 3; i++ {
+				out.Write("collect", fmt.Sprintf("batch %d/3", i))
+				time.Sleep(100 * time.Millisecond)
+			}
+			return 3, nil
+		}).Then().
+		Build()
+	engine.Register(wf)
+
+	run, err := engine.StartRun(context.Background(), "report", map[string]any{"team": "core"})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Replays earlier chunks, then follows live ones; closed when the run ends.
+	for c := range run.Readable() {
+		fmt.Println(c.StepName, c.Data)
+	}
+
+	snap, _ := run.Wait(context.Background())
+	fmt.Println(snap.Status, snap.StepResults["collect"]) // completed 3
+}
+```
+
+## Runs and handles
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant App
+  participant E as Engine
+  participant R as Run goroutine
+  participant C as Client
+  App->>E: StartRun(ctx, "refund", input)
+  E->>R: ExecuteWithState
+  E-->>App: RunHandle{ID}
+  R->>R: GetWritable(st).Write(...)
+  R-->>C: StreamChunk via Readable / SSE
+  R->>E: hook.Await(ctx) suspends step
+  C->>E: Resume(token, payload)
+  E-->>R: payload delivered
+  R->>E: run completes, Done() closes`}
+/>
+
+| Call | Returns | Notes |
+| --- | --- | --- |
+| `engine.StartRun(ctx, name, input)` | `*RunHandle, error` | Looks up by registered name, runs in a goroutine. Error `workflow not found: <name>`. |
+| `engine.Start(ctx, name, input)` | `string, error` | Same, returns only the run ID. |
+| `engine.GetRun(runID)` | `*RunHandle` | Never fails and does not check the ID. `Done()` is nil for runs not started (`StartRun`) or resumed (`Resume`, `ResumeFromCheckpoint`) by this engine. |
+| `engine.LookupRun(ctx, runID)` | `*RunHandle, error` | Like `GetRun`, but returns an error wrapping `ErrRunNotFound` when the run is not live, finished or persisted. |
+| `engine.RunExists(ctx, runID)` | `bool` | Live or finished in this engine, or present in any configured persistence. Use it to answer 404 immediately. |
+| `engine.ResumeRun(ctx, runID)` | `*RunHandle, error` | `Resume` returning the handle; `Wait` and `Done` work for the resumed run. |
+| `engine.Pause(runID)` / `engine.Unpause(runID)` | `error` | Cooperative pause between steps; see [Workflows](/docs/guide/workflows#pause-and-resume-a-live-run). |
+| `run.Status(ctx)` | `Status, error` | From `Snapshot`. |
+| `run.Snapshot(ctx)` | `*StateSnapshot, error` | Live state if running, else the finished in-memory state, else persistence (if configured). |
+| `run.Done()` | `<-chan struct{}` | Closed when the run returns. |
+| `run.Wait(ctx)` | `*StateSnapshot, error` | Blocks on `Done()` (if known), then returns `Snapshot`. |
+| `run.Readable()` / `run.ReadableContext(ctx)` | `<-chan StreamChunk` | Step output; see [Streaming](#streaming-step-output). |
+
+<Callout type="warn">
+The context passed to `StartRun` governs the whole run. Passing an HTTP request context cancels the run when the request ends; use `context.Background()` or a service-lifetime context.
+</Callout>
+
+## Hooks
+
+A hook suspends a step until someone delivers a payload for its token. `DefineHook[T]` gives a typed, reusable definition with optional validation.
+
+```go title="refund.go"
+type Approval struct {
+	Approved bool   `json:"approved"`
+	By       string `json:"by"`
+}
+
+var approvalHook = workflow.DefineHook[Approval]("refund-approval", func(a Approval) error {
+	if a.By == "" {
+		return errors.New("by is required")
+	}
+	return nil
+})
+
+func refundWorkflow(engine *workflow.Engine) *workflow.Workflow {
+	return workflow.New("refund").
+		Step("request-approval", func(ctx context.Context, st *workflow.State) (any, error) {
+			hook := approvalHook.Create(engine)
+			// Publish the token so a UI or another service can resume it
+			workflow.GetWritable(st).Write("request-approval", map[string]any{"hook_token": hook.Token})
+
+			decision, err := hook.Await(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !decision.Approved {
+				return nil, workflow.NewFatalError("refund denied by " + decision.By)
+			}
+			return decision, nil
+		}).Then().
+		Step("issue-refund", func(ctx context.Context, st *workflow.State) (any, error) {
+			return issueRefund(ctx, st.Data["order_id"].(string))
+		}).Retry(workflow.NewRetryPolicy().Attempts(5)).Then().
+		Build()
+}
+```
+
+Resume it from Go, with validation:
+
+```go
+err := approvalHook.Resume(engine, token, Approval{Approved: true, By: "alice"})
+```
+
+or by token alone, for example from an HTTP handler. The token remembers the definition that created it, so these calls decode the payload into `T` and run the same validator:
+
+```go
+err := engine.ResumeHook(token, map[string]any{"approved": true, "by": "alice"})
+err = engine.ResumeHookJSON(token, requestBody) // raw JSON bytes, decoded straight into T
+
+switch {
+case errors.Is(err, workflow.ErrHookNotFound):   // unknown or already used token -> 404
+case errors.Is(err, workflow.ErrHookValidation): // bad JSON or validator error -> 400
+}
+```
+
+Hook semantics:
+
+- Tokens are 32 random hex characters (or your own: `approvalHook.Create(engine, "order-42")`), single use. A second resume returns an error wrapping `ErrHookNotFound`.
+- A payload that fails decoding or validation returns an error wrapping `ErrHookValidation` and leaves the token open, so a corrected payload can be sent. `engine.HookExists(token)` reports whether a token is still waiting.
+- A standalone `HookManager` (`workflow.NewHookManager().Create()`) has no definition and accepts any payload; passing it a `json.RawMessage` delivers the JSON decoded into `any`.
+- Webhook tokens only accept HTTP requests: `ResumeHook` on a webhook token returns `ErrHookValidation`.
+- `Create` registers the token immediately with a one-slot buffer, so resuming before the step reaches `Await` is safe.
+- If `Await`'s context ends first, the token is cancelled and `ctx.Err()` is returned.
+- `HookDef.Name` is descriptive only; tokens are not namespaced by hook name.
+- Steps reach the engine through closure capture, as above; `State` does not expose it.
+
+## Webhooks
+
+A webhook is a hook whose payload is an HTTP request. `CreateWebhook` returns a token and a URL under `/.well-known/workflow/v1/webhook/`.
+
+```go title="payment.go"
+workflow.New("checkout").
+	Step("await-payment", func(ctx context.Context, st *workflow.State) (any, error) {
+		wh := engine.CreateWebhook("https://api.example.com")
+		workflow.GetWritable(st).Write("await-payment", map[string]any{"callback_url": wh.URL})
+
+		waitCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		req, err := wh.Await(waitCtx)
+		if err != nil {
+			return nil, err
+		}
+		var evt struct {
+			Status string `json:"status"`
+		}
+		if err := req.JSON(&evt); err != nil {
+			return nil, workflow.WrapFatal(err)
+		}
+		return evt.Status, nil
+	}).Then().
+	Build()
+```
+
+Serve the endpoint with `engine.WebhookHTTPHandler()` in your own mux (the GoFlow API server already serves this route, with CORS and JSON errors):
+
+```go
+mux.Handle("/.well-known/workflow/v1/webhook/", engine.WebhookHTTPHandler())
+```
+
+The handler accepts any method, captures `Method`, `Headers`, `Query` and the raw `Body` into a `WebhookRequest`, and responds:
+
+| Status | Body | When |
+| --- | --- | --- |
+| 200 | `{"ok":true}` | token found and resumed |
+| 400 | `missing webhook token` | no token in the path |
+| 404 | `workflow: hook token not found or already resumed: "…"` | unknown or used token |
+
+Webhook URLs are unauthenticated bearer capabilities: anyone with the URL can resume the step once. Verify signatures from the request headers inside the step if the sender provides them.
+
+## Streaming step output
+
+`GetWritable(state)` returns a `StreamWriter`; `Write(stepName, data)` publishes a `StreamChunk{RunID, StepName, Data, Timestamp}` to every subscriber of that run.
+
+- A subscriber first receives the run's retained history, then live chunks, in order. Late subscribers get the full retained history, not just the last few chunks.
+- The channel is closed when the run ends (after the remaining chunks are delivered), and immediately for an unknown run or one whose history was evicted.
+- `run.ReadableContext(ctx)` removes the subscription and closes the channel when `ctx` ends. Use it whenever a consumer can stop early (an SSE client disconnecting); a `Readable()` consumer must read until the channel closes.
+- Publishing never blocks the step. Each run keeps its last `DefaultStreamHistoryLimit` (1024) chunks; a subscriber more than that far behind skips the dropped chunks. The history of the last `DefaultStreamRetainedRuns` (256) finished runs is kept for late subscribers. Tune both with `engine.SetStreamLimits(historyPerRun, retainedRuns)`.
+- History lives in engine memory and is not persisted.
+
+## Errors and retries
+
+`RetryPolicy.Execute` (used by `.Retry(...)` on action steps) inspects step errors:
+
+| Error | Constructor | Retry behavior |
+| --- | --- | --- |
+| `*FatalError` | `NewFatalError(msg)`, `WrapFatal(err)` | Returned immediately, no retry. `IsFatal(err)` detects it, including when wrapped. |
+| `*RetryableError` | `NewRetryableError(msg, after)`, `WrapRetryable(err, after)` | Retried; waits `RetryAfter` instead of the backoff delay. `IsRetryable(err)` returns it. |
+| any other error | | Retried with exponential backoff, filtered by `RetryPolicy.OnError` if set. |
+
+```go
+Step("call-api", func(ctx context.Context, st *workflow.State) (any, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err // backoff retry
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == 429:
+		return nil, workflow.NewRetryableError("rate limited", 10*time.Second)
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, workflow.NewFatalError(resp.Status)
+	}
+	return resp.StatusCode, nil
+}).Retry(workflow.NewRetryPolicy().Attempts(5).Exponential(500*time.Millisecond, 20*time.Second)).Then()
+```
+
+After the final attempt the error is `max retries exceeded after N attempt(s): <last error>`, wrapping the last error. `MaxAttempts` ≤ 0 means one attempt. A rejected `AwaitApproval` step fails with a `FatalError` (`approval rejected`).
+
+## Durability today
+
+| Piece | Where it lives |
+| --- | --- |
+| Run state (`Data`, `StepResults`, `CurrentStep`, `Checkpoints`, `Errors`, compensation step names) | Redis via `Persistence`, saved before every step, on pause and at the end (7-day TTL). Save errors are recorded in `Errors`; a failed final save is returned wrapped in `ErrPersistence`. |
+| Compensation handlers | Rebuilt from the registered workflow definition on resume |
+| Hook and webhook tokens, buffered signals, pause flags | Engine memory |
+| Stream history | Engine memory (bounded, see above) |
+| `Done()` channels | Engine memory |
+
+With persistence configured (on the engine, or per workflow with `WithPersistence`), `engine.Resume(ctx, runID)` reloads a run and continues at its `CurrentStep`; a step that was suspended on a hook starts again and creates a fresh token. Register workflows under the same name after a restart so `Resume` can find them. See the [workflow reference](/docs/api/workflow#persistence) for details.
+
+## Over HTTP and from JS
+
+Mount your engine in the API server so HTTP and SDK clients can start runs, stream and resume:
+
+```go title="server.go"
+engine := workflow.NewEngine(nil)
+engine.Register(refundWorkflow(engine))
+
+srv := api.NewServer(api.Config{Engine: engine, LLM: model})
+log.Fatal(srv.Start(8080))
+```
+
+| Endpoint | Go | JS SDK |
+| --- | --- | --- |
+| `POST /api/workflows/{name}/start` with `{"input": {...}}` | `engine.StartRun(context.Background(), name, input)` | `client.workflow(name).start(input)` |
+| `GET /api/workflows/{runId}` | `engine.GetRun(runId).Snapshot(ctx)` | `client.workflow(runId).status()` |
+| `GET /api/workflows/{runId}/stream` (SSE) | `engine.LookupRun` + `run.ReadableContext(r.Context())` | `client.workflow(runId).stream()` |
+| `POST /api/workflows/{runId}/pause` | `engine.Pause(runId)` | `client.workflow(runId).pause()` |
+| `POST /api/workflows/{runId}/resume` | `engine.Resume(context.Background(), runId)` | `client.workflow(runId).resume()` |
+| `POST /api/workflows/{runId}/signal` with `{"signal", "data"}` | `engine.SendSignalTo(ctx, runId, signal, data)` | `client.workflow(runId).signal(name, data)` |
+| `POST /api/workflows/hooks/{token}` | `engine.ResumeHookJSON(token, body)` (runs the hook's validator) | `client.resumeWorkflowHook(token, payload)` |
+| any method `/.well-known/workflow/v1/webhook/{token}` | `engine.ResumeWebhook(token, req)` | `client.triggerWorkflowWebhook(token, payload, headers?)` |
+
+Engine errors become HTTP statuses:
+
+| Error | Status |
+| --- | --- |
+| Unregistered workflow name on start, `ErrRunNotFound`, `ErrHookNotFound` | 404 |
+| `ErrRunNotActive`, `ErrRunAlreadyRunning`, `ErrRunFinished` | 409 |
+| `ErrHookValidation` (invalid JSON or the validator rejected the payload), non-object `input` | 400 |
+| `ErrSignalBufferFull` | 429 |
+| No engine configured | 503 |
+
+The stream endpoint returns 404 at once for an unknown run. Otherwise it sends each `StreamChunk` as `data: {"run_id":…,"step_name":…,"data":…,"timestamp":…}` (retained history first, then live chunks) and ends with `data: [DONE]` when the run finishes; there is no server-side timeout, so the stream lasts as long as the run. Stream by the **run ID** returned from `start`, not the workflow name.
+
+The webhook route never requires the API key (the token is the credential), sends CORS headers, and answers `{"ok": true}` or a JSON `{"error": …}`. Request bodies for webhooks and hooks are capped at 1 MiB (413 above).
+
+```ts title="refund.ts"
+const run = await client.workflow('refund').start({ order_id: 'o_1' });
+
+for await (const chunk of client.workflow(run.id).stream<{ hook_token?: string }>()) {
+  if (chunk.data?.hook_token) {
+    await client.resumeWorkflowHook(chunk.data.hook_token, { approved: true, by: 'alice' });
+  }
+}
+```
+
+<ApiPlayground endpoint="workflows.stream" />
+
+See the [REST reference](/docs/api/rest) and the [JS SDK workflows guide](/docs/sdk/workflows).
+
+## Related
+
+<Cards>
+  <Card title="Workflows" href="/docs/guide/workflows" description="Steps, branches, loops, signals and sagas." />
+  <Card title="pkg/workflow reference" href="/docs/api/workflow" description="Engine, builder, cron and durable APIs." />
+  <Card title="Webhooks" href="/docs/guide/webhooks" description="Inbound events across GoFlow." />
+  <Card title="Cron playground" href="/docs/playground/cron" description="Test schedules for workflow cron triggers." />
+</Cards>

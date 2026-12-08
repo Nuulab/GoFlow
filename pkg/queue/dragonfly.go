@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -12,10 +13,10 @@ import (
 
 // DragonflyQueue implements Queue using DragonflyDB (Redis-compatible).
 type DragonflyQueue struct {
-	client    *redis.Client
-	config    Config
-	queueKey  string
-	dlqKey    string // Dead Letter Queue
+	client   *redis.Client
+	config   Config
+	queueKey string
+	dlqKey   string // Dead Letter Queue
 }
 
 // NewDragonflyQueue creates a new DragonflyDB queue.
@@ -42,8 +43,12 @@ func NewDragonflyQueue(cfg Config) (*DragonflyQueue, error) {
 	}, nil
 }
 
-// Enqueue adds a job to the queue using LPUSH.
-func (dq *DragonflyQueue) Enqueue(ctx context.Context, job *Job) error {
+// Enqueue adds a job to the queue using LPUSH (or the priority sorted set
+// when Priority > 0). Config.MaxRetries is applied to jobs with no MaxRetries.
+func (dq *DragonflyQueue) Enqueue(ctx context.Context, job *Job) (err error) {
+	endSpan := traceEnqueue(ctx, job, dq.queueKey, time.Time{})
+	defer func() { endSpan(err) }()
+	applyConfigDefaults(dq.config, job)
 	data, err := json.Marshal(job)
 	if err != nil {
 		return fmt.Errorf("queue: failed to marshal job: %w", err)
@@ -77,33 +82,156 @@ func (dq *DragonflyQueue) enqueuePriority(ctx context.Context, job *Job, data []
 	return nil
 }
 
-// Dequeue retrieves and removes the next job using BRPOP.
+// Dequeue retrieves and removes the next job using priority order first, then BRPOP.
 func (dq *DragonflyQueue) Dequeue(ctx context.Context, timeout time.Duration) (*Job, error) {
-	// First check priority queue
-	job, err := dq.dequeuePriority(ctx)
-	if err == nil && job != nil {
-		return job, nil
-	}
+	deadline := time.Now().Add(timeout)
 
-	// Fall back to standard queue with blocking pop
-	result, err := dq.client.BRPop(ctx, timeout, dq.queueKey).Result()
+	for {
+		// Move due delayed jobs onto the ready queues first.
+		_, _ = dq.PromoteDue(ctx, 100)
+
+		// Always check priority queue before blocking on standard queue.
+		job, err := dq.dequeuePriority(ctx)
+		if err == nil && job != nil {
+			return job, nil
+		}
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, nil
+		}
+
+		// Bound each BRPop wait slice so newly enqueued priority jobs aren't starved.
+		slice := remaining
+		if slice > time.Second {
+			slice = time.Second
+		}
+
+		result, err := dq.client.BRPop(ctx, slice, dq.queueKey).Result()
+		if err != nil {
+			if err == redis.Nil {
+				continue
+			}
+			return nil, fmt.Errorf("queue: dequeue failed: %w", err)
+		}
+
+		if len(result) < 2 {
+			continue
+		}
+
+		var job2 Job
+		if err := json.Unmarshal([]byte(result[1]), &job2); err != nil {
+			return nil, fmt.Errorf("queue: failed to unmarshal job: %w", err)
+		}
+
+		return &job2, nil
+	}
+}
+
+// scheduledKey is the sorted set holding delayed jobs (score = unix seconds).
+func (dq *DragonflyQueue) scheduledKey() string {
+	return dq.queueKey + ":scheduled"
+}
+
+// EnqueueAt stores job in the <name>:scheduled sorted set until at. Due jobs
+// are moved to the ready queue by Dequeue (so any Worker picks them up) and
+// by a running Scheduler. A time that is not in the future enqueues
+// immediately. Config.MaxRetries is applied as in Enqueue.
+func (dq *DragonflyQueue) EnqueueAt(ctx context.Context, job *Job, at time.Time) (err error) {
+	applyConfigDefaults(dq.config, job)
+	if !at.After(time.Now()) {
+		return dq.Enqueue(ctx, job)
+	}
+	endSpan := traceEnqueue(ctx, job, dq.queueKey, at)
+	defer func() { endSpan(err) }()
+	job.RunAt = at
+	data, err := json.Marshal(job)
+	if err != nil {
+		return fmt.Errorf("queue: failed to marshal job: %w", err)
+	}
+	if err := dq.client.ZAdd(ctx, dq.scheduledKey(), redis.Z{
+		Score:  unixSeconds(at),
+		Member: data,
+	}).Err(); err != nil {
+		return fmt.Errorf("queue: schedule failed: %w", err)
+	}
+	return nil
+}
+
+// EnqueueDelayed is EnqueueAt(ctx, job, time.Now().Add(delay)).
+func (dq *DragonflyQueue) EnqueueDelayed(ctx context.Context, job *Job, delay time.Duration) error {
+	return dq.EnqueueAt(ctx, job, time.Now().Add(delay))
+}
+
+// ScheduledLen returns the number of delayed jobs not yet due or promoted.
+func (dq *DragonflyQueue) ScheduledLen(ctx context.Context) (int64, error) {
+	return dq.client.ZCard(ctx, dq.scheduledKey()).Result()
+}
+
+// ListScheduled returns up to limit delayed jobs, soonest first.
+func (dq *DragonflyQueue) ListScheduled(ctx context.Context, limit int) ([]*Job, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	members, err := dq.client.ZRange(ctx, dq.scheduledKey(), 0, int64(limit-1)).Result()
+	if err != nil && err != redis.Nil {
+		return nil, err
+	}
+	out := make([]*Job, 0, len(members))
+	for _, m := range members {
+		var job Job
+		if json.Unmarshal([]byte(m), &job) == nil {
+			out = append(out, &job)
+		}
+	}
+	return out, nil
+}
+
+// PromoteDue moves up to limit delayed jobs whose time has come onto the
+// ready queue and returns how many were moved. Each job is claimed with ZREM
+// first, so concurrent promoters (several workers or schedulers) never
+// enqueue the same job twice.
+func (dq *DragonflyQueue) PromoteDue(ctx context.Context, limit int64) (int, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	members, err := dq.client.ZRangeByScore(ctx, dq.scheduledKey(), &redis.ZRangeBy{
+		Min:   "-inf",
+		Max:   strconv.FormatFloat(unixSeconds(time.Now()), 'f', -1, 64),
+		Count: limit,
+	}).Result()
 	if err != nil {
 		if err == redis.Nil {
-			return nil, nil // No job available
+			return 0, nil
 		}
-		return nil, fmt.Errorf("queue: dequeue failed: %w", err)
+		return 0, err
 	}
-
-	if len(result) < 2 {
-		return nil, nil
+	moved := 0
+	for _, m := range members {
+		removed, err := dq.client.ZRem(ctx, dq.scheduledKey(), m).Result()
+		if err != nil || removed == 0 {
+			continue // claimed by someone else
+		}
+		var job Job
+		if err := json.Unmarshal([]byte(m), &job); err != nil {
+			continue
+		}
+		if err := dq.Enqueue(ctx, &job); err != nil {
+			// Put it back so it isn't lost.
+			dq.client.ZAdd(ctx, dq.scheduledKey(), redis.Z{Score: unixSeconds(time.Now()), Member: m})
+			return moved, err
+		}
+		moved++
 	}
+	return moved, nil
+}
 
-	var job2 Job
-	if err := json.Unmarshal([]byte(result[1]), &job2); err != nil {
-		return nil, fmt.Errorf("queue: failed to unmarshal job: %w", err)
-	}
-
-	return &job2, nil
+func unixSeconds(t time.Time) float64 {
+	return float64(t.UnixNano()) / 1e9
 }
 
 // dequeuePriority retrieves from the priority queue.
@@ -186,8 +314,8 @@ func (dq *DragonflyQueue) Close() error {
 
 // MoveToDLQ moves a failed job to the dead letter queue.
 func (dq *DragonflyQueue) MoveToDLQ(ctx context.Context, job *Job, reason string) error {
-	job.Metadata["dlq_reason"] = reason
-	job.Metadata["dlq_time"] = time.Now().Format(time.RFC3339)
+	job.WithMetadata("dlq_reason", reason)
+	job.WithMetadata("dlq_time", time.Now().Format(time.RFC3339))
 
 	data, err := json.Marshal(job)
 	if err != nil {

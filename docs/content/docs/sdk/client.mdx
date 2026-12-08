@@ -1,0 +1,287 @@
+---
+title: Client
+description: Configure GoFlowClient, authenticate, inject fetch or WebSocket implementations, subscribe to real-time events, and handle errors and cancellation.
+icon: Plug
+---
+
+`GoFlowClient` is the only object you construct. Every feature hangs off it as a getter (`client.ai`, `client.queue`), a factory (`client.agent(id)`, `client.workflow(id)`), or a method.
+
+```ts
+import { GoFlowClient } from '@nuulab/goflow';
+// or: import GoFlowClient from '@nuulab/goflow';
+```
+
+## Configuration
+
+The constructor accepts either a base URL string or a `GoFlowConfig` object. Both are optional.
+
+```ts title="client.ts"
+// String shorthand: same as { baseUrl: 'http://localhost:8080' }
+const a = new GoFlowClient('http://localhost:8080');
+
+// Object form
+const b = new GoFlowClient({
+  baseUrl: 'https://goflow.internal.example.com',
+  apiKey: process.env.GOFLOW_API_KEY,
+  headers: { 'X-Request-Source': 'billing-service' },
+  autoConnect: false,
+});
+
+// No arguments: same-origin requests to /api/*, WebSocket derived from window.location
+const c = new GoFlowClient();
+```
+
+<TypeTable
+  type={{
+    baseUrl: {
+      type: 'string',
+      description: "HTTP origin of the GoFlow server. A trailing slash is stripped. Use '' (or omit) to send same-origin requests such as fetch('/api/ai/generate'), which suits browser apps behind a reverse proxy or framework rewrite.",
+      default: "''",
+    },
+    wsUrl: {
+      type: 'string',
+      description: "WebSocket endpoint. Defaults to baseUrl with http replaced by ws plus '/ws'. With an empty baseUrl it is derived from globalThis.location (wss: on https pages). With neither, it stays empty and no socket is opened.",
+    },
+    apiKey: {
+      type: 'string',
+      description: 'Sent as Authorization: Bearer <apiKey> on every HTTP request, including streams. It is not sent on the WebSocket handshake.',
+    },
+    headers: {
+      type: 'Record<string, string>',
+      description: 'Extra headers merged into every HTTP request. Content-Type: application/json is always set. Authorization from apiKey overrides an Authorization entry here.',
+    },
+    fetch: {
+      type: 'typeof fetch',
+      description: "Custom fetch used for every HTTP call, for example SvelteKit's load fetch, a Next.js fetch with caching options, an instrumented fetch, or a mock in tests. Falls back to globalThis.fetch.",
+    },
+    WebSocket: {
+      type: 'typeof WebSocket',
+      description: 'Custom WebSocket constructor, for example from the ws package on Node.js 18–21. Falls back to the global WebSocket.',
+    },
+    autoConnect: {
+      type: 'boolean',
+      description: 'Open the WebSocket in the constructor. Ignored (no error) when no WebSocket implementation or URL is available, so it is SSR-safe. Connection errors during auto-connect are swallowed.',
+      default: 'true',
+    },
+    reconnect: {
+      type: 'boolean',
+      description: 'Reconnect after the socket closes. disconnect() sets this to false permanently for the instance.',
+      default: 'true',
+    },
+    reconnectInterval: {
+      type: 'number',
+      description: 'Delay in milliseconds before each reconnect attempt. Fixed interval, no backoff.',
+      default: '3000',
+    },
+  }}
+/>
+
+### Same-origin mode
+
+With `baseUrl: ''` every request path is relative (`/api/...`). This is the recommended browser setup. The page and the API share an origin, so there is no CORS preflight and no key in the bundle, and your proxy adds credentials server-side.
+
+```ts title="lib/goflow.ts"
+export const goflow = new GoFlowClient({ baseUrl: '' });
+// GET /api/queue/stats → proxied by your framework or reverse proxy to GoFlow
+```
+
+<Callout type="warn">
+  Relative URLs only work where `fetch` resolves them against a page origin, which means browsers. On the server (SSR, Node, edge) pass an absolute `baseUrl`, or pass a framework `fetch` that resolves relative paths, such as SvelteKit's `load({ fetch })`.
+</Callout>
+
+### Authentication
+
+The server's CORS middleware allows only the `Content-Type` and `Authorization` request headers. Custom `headers` therefore work server-to-server and same-origin, but cross-origin browser requests that carry them fail the CORS preflight.
+
+The GoFlow server does not check `Authorization` itself. Put an authenticating proxy in front of it when you expose it beyond a private network.
+
+### Custom fetch
+
+```ts title="instrumented.ts"
+const client = new GoFlowClient({
+  baseUrl: 'http://localhost:8080',
+  autoConnect: false,
+  fetch: async (input, init) => {
+    const started = performance.now();
+    const res = await fetch(input, init);
+    console.debug(init?.method ?? 'GET', input, res.status, `${Math.round(performance.now() - started)}ms`);
+    return res;
+  },
+});
+```
+
+If neither `config.fetch` nor `globalThis.fetch` exists, every HTTP method throws `fetch is not available in this environment; pass config.fetch`.
+
+### Custom WebSocket
+
+```ts title="node18.ts"
+import WebSocket from 'ws';
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({
+  baseUrl: 'http://localhost:8080',
+  WebSocket: WebSocket as unknown as typeof globalThis.WebSocket,
+});
+```
+
+## WebSocket connection
+
+With `autoConnect` (the default) the constructor calls `connect()` in the background. Call it yourself to await the handshake or to connect later:
+
+```ts
+const client = new GoFlowClient({ baseUrl: 'http://localhost:8080', autoConnect: false });
+
+await client.connect(); // resolves on open, rejects on the first socket error
+// ...
+client.disconnect();    // closes the socket, cancels pending reconnects, disables reconnect
+```
+
+`connect()` throws when no WebSocket implementation is available or `wsUrl` cannot be determined. If the socket is already open it resolves immediately.
+
+| Method | Description |
+| --- | --- |
+| `connect(): Promise<void>` | Opens `wsUrl` (server route `GET /ws`). |
+| `disconnect(): void` | Closes the socket. Reconnection is disabled for this instance afterwards. |
+| `subscribe(...topics: string[]): void` | Sends `{ type: 'subscribe', payload: { topics } }`. |
+| `unsubscribe(...topics: string[]): void` | Sends `{ type: 'unsubscribe', payload: { topics } }`. |
+| `publish(channel: string, topic: string, data: any): void` | Publishes to a pub/sub channel. See [Channels](/docs/sdk/queues#channels). |
+
+`subscribe`, `unsubscribe`, and `publish` are dropped without error if the socket is not open.
+
+<Callout type="info">
+  The current server broadcasts every event to every connected socket. It records subscriptions and acknowledges them with a `subscribed` event, but it does not filter on them. Filter on the client with `on(...)`.
+</Callout>
+
+## Events
+
+Every WebSocket message is a `WSEvent`:
+
+```ts
+interface WSEvent {
+  type: string;      // 'agent.step', 'job.queued', 'workflow.started', 'channel.message', ...
+  agent_id?: string;
+  data?: any;
+  timestamp: string;
+}
+```
+
+Each incoming event is emitted three ways: under its `type`, under `agent:<agent_id>` when it carries an agent ID, and under the wildcard `'*'`. The client also emits lifecycle events of its own.
+
+| Event name | Payload | Source |
+| --- | --- | --- |
+| `connected` | `{}`, once per connection when the socket opens. The server's welcome message (`type: 'connected'`) is delivered only to `'*'` listeners. | client |
+| `disconnected` | `{}` | client |
+| `error` | The socket `Event` | client |
+| `subscribed` | `WSEvent` with `data.topics` | server |
+| `agent.started`, `agent.step`, `agent.tool_call`, `agent.completed` | `WSEvent` | server agent hooks |
+| `job.*`, `workflow.started`, `workflow.signal` | `WSEvent` whose `data` is an event record | server event feed |
+| `channel.message` | `WSEvent` with `data: { channel, topic, data }` | pub/sub |
+| `agent:<id>` | Any `WSEvent` for that agent | client fan-out |
+| `*` | Every server `WSEvent` | client fan-out |
+
+```ts title="events.ts"
+// on() returns an unsubscribe function
+const off = client.on<WSEvent>('agent.completed', (e) => {
+  console.log(e.agent_id, e.data.output);
+});
+
+// once() auto-removes after the first call (returns void)
+client.once('connected', () => console.log('socket ready'));
+
+// off() needs the same handler reference
+const log = (e: WSEvent) => console.log(e.type);
+client.on('*', log);
+client.off('*', log);
+
+off();
+```
+
+| Method | Signature |
+| --- | --- |
+| `on` | `on<T = any>(event: string, handler: (data: T) => void): () => void` |
+| `off` | `off(event: string, handler: (data: any) => void): void` |
+| `once` | `once<T = any>(event: string, handler: (data: T) => void): void` |
+
+A handler that throws is caught and logged with `console.error`. Other handlers still run.
+
+## Error handling
+
+Every failed request rejects with a `GoFlowError`, exported from both `@nuulab/goflow` and `@nuulab/goflow/ui`:
+
+```ts
+class GoFlowError extends Error {
+  name: 'GoFlowError';
+  status: number;   // HTTP status of the response
+  code?: string;    // body.code when the server sends one; 'stream_error' for in-stream errors
+  body?: unknown;   // parsed JSON body, raw text body, or the stream event that carried the error
+}
+```
+
+- On a non-2xx response the message is the server's JSON `error` field (for example `agent is already running`), the trimmed text body when the response is plain text, or `HTTP <status>` when the body is empty.
+- Streaming methods throw a `GoFlowError` when the request fails and when the stream emits an `error` event. In-stream errors have `code: 'stream_error'` and the status of the streaming response, usually `200`. See [Streaming](/docs/sdk/streaming#errors).
+- Network failures reject with the underlying `fetch` error, and aborted requests with an `AbortError`. Neither is a `GoFlowError`.
+
+```ts title="status-aware.ts"
+import { GoFlowError, isGoFlowError } from '@nuulab/goflow';
+
+try {
+  await client.agent('support').run('hello');
+} catch (err) {
+  if (err instanceof GoFlowError && err.status === 409) {
+    // agent is already running
+  } else if (isGoFlowError(err) && err.status >= 500) {
+    console.error('server error', err.status, err.body);
+  } else {
+    throw err;
+  }
+}
+```
+
+## Cancellation with AbortSignal
+
+The three streaming methods accept `{ signal?: AbortSignal }`. Aborting closes the HTTP request, and the async iterator rejects with an `AbortError`:
+
+```ts
+const controller = new AbortController();
+setTimeout(() => controller.abort(), 10_000);
+
+try {
+  for await (const part of client.ai.streamText({ prompt: 'Long essay…' }, { signal: controller.signal })) {
+    // ...
+  }
+} catch (err) {
+  if ((err as Error).name !== 'AbortError') throw err;
+}
+```
+
+| Method | Accepts `signal` |
+| --- | --- |
+| `client.ai.streamText(request, { signal })` | Yes |
+| `client.agent(id).runStream(task, { signal })` | Yes |
+| `client.workflow(id).stream({ signal })` | Yes |
+| All other methods | No. Use a custom `fetch` to enforce timeouts. |
+
+Leaving a stream loop early with `break`, `return`, or `throw` also closes the request: the SDK cancels the response body and aborts the fetch, so you only need a signal to stop a stream from outside the loop.
+
+To time out every non-streaming request:
+
+```ts
+const client = new GoFlowClient({
+  baseUrl: 'http://localhost:8080',
+  fetch: (input, init) => fetch(input, { signal: AbortSignal.timeout(30_000), ...init }),
+});
+```
+
+The streaming methods always pass their own `signal` (linked to the one you give them), and the spread order lets it take precedence, so this timeout applies to non-streaming calls. Give a stream its own deadline with `{ signal: AbortSignal.timeout(60_000) }`.
+
+## Instance guidance
+
+- In browsers, create one client per app and share it (module singleton or context provider) so there is one WebSocket.
+- On servers, create a client per request when you inject request-scoped `fetch` or headers, and set `autoConnect: false`.
+- Controller getters such as `client.ai` return a new lightweight object on every access. They hold no state, so do not cache them for identity comparisons.
+
+## Related
+
+- [REST API reference](/docs/api/rest)
+- [WebSocket protocol](/docs/api/websocket)
+- [Frameworks](/docs/sdk/frameworks)

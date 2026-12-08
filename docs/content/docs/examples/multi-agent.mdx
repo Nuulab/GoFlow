@@ -1,0 +1,116 @@
+---
+title: Multi-Agent
+description: Route tasks with a supervisor, chain agents in a pipeline, vote with consensus and fan out with a team.
+icon: Users
+---
+
+Four coordination patterns in one program. Every agent is built by a small `specialist` helper that adds a persona while keeping GoFlow's JSON action protocol.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/nuulab/goflow/pkg/agent"
+    "github.com/nuulab/goflow/pkg/core"
+    "github.com/nuulab/goflow/pkg/llm/openai"
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+// specialist builds an agent with a persona while keeping GoFlow's
+// JSON action protocol from the default system prompt.
+func specialist(llm core.LLM, persona string, registry *tools.Registry) *agent.Agent {
+    if registry == nil {
+        registry = tools.NewRegistry()
+    }
+    return agent.New(llm, registry,
+        agent.WithSystemPrompt(persona+"\n\n"+agent.DefaultConfig().SystemPrompt),
+        agent.WithMaxIterations(8),
+    )
+}
+
+func main() {
+    ctx := context.Background()
+    llm := openai.New("")
+
+    mathTools := tools.NewRegistry()
+    _ = mathTools.Register(tools.CalculatorTool())
+
+    // 1. Supervisor: route each task to exactly one specialist.
+    router := agent.NewKeywordRouter().
+        AddKeywords("math", "calculate", "sum", "percent", "multiply").
+        AddKeywords("writer", "write", "draft", "summarize", "email")
+
+    supervisor := agent.NewSupervisor(llm, router).
+        AddAgent("math", specialist(llm, "You are a careful math assistant.", mathTools)).
+        AddAgent("writer", specialist(llm, "You are a concise technical writer.", nil))
+
+    sr, err := supervisor.Run(ctx, "Calculate 17 percent of 2,340")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("[supervisor] %s answered: %s\n", sr.Delegations[0].Agent, sr.Output)
+
+    // 2. Pipeline: each agent's output becomes the next agent's task.
+    pipeline := agent.NewPipeline().
+        Add(specialist(llm, "You are an outliner. Turn the request into a 3-bullet outline.", nil)).
+        Add(specialist(llm, "You are an editor. Turn the outline you are given into one short paragraph.", nil))
+
+    pr, err := pipeline.Run(ctx, "Explain why Go suits backend AI services")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println("[pipeline]", pr.Output)
+
+    // 3. Consensus: several agents answer, the most common answer wins.
+    consensus := agent.NewConsensus(llm).
+        WithVoters(
+            specialist(llm, "You are a reviewer. Answer with exactly YES or NO.", nil),
+            specialist(llm, "You are a skeptical reviewer. Answer with exactly YES or NO.", nil),
+            specialist(llm, "You are a pragmatic reviewer. Answer with exactly YES or NO.", nil),
+        ).
+        WithStrategy(agent.PluralityVote)
+
+    cr, err := consensus.Decide(ctx, "Is a message queue useful for retrying failed LLM calls?")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("[consensus] %q (%.0f%% agreement)\n", cr.Decision, cr.Agreement*100)
+
+    // 4. Team: the same task in parallel on every member.
+    team := agent.NewTeam(llm).
+        AddAgent("optimist", specialist(llm, "You are an optimist. Reply in one sentence.", nil)).
+        AddAgent("pessimist", specialist(llm, "You are a pessimist. Reply in one sentence.", nil))
+
+    for name, r := range team.RunAll(ctx, "Should we rewrite our Python service in Go?") {
+        if r != nil {
+            fmt.Printf("[team:%s] %s\n", name, r.Output)
+        }
+    }
+}
+```
+
+## Run it
+
+```bash
+export OPENAI_API_KEY=sk-...
+go run .
+```
+
+The program makes roughly a dozen model calls. Output varies by model; the supervisor line names the agent the router picked (`math` here, because the task contains `calculate` and `percent`).
+
+## What to notice
+
+- **Keyword routing is deterministic** for matching tasks; when nothing matches, the supervisor falls back to an arbitrary agent. Use `agent.NewLLMRouter(llm)` or your own `Router` for open-ended input.
+- **Pipelines pass `Output` as the next task**, so each persona describes what it receives.
+- **Consensus compares exact strings.** The voters are told to answer `YES` or `NO`; free-form answers rarely agree.
+- **Teams return a map** and swallow errors; check each `RunResult.Error`.
+- **One agent per slot.** `Run` calls on one agent are serialized and share its memory, so the program builds a fresh agent for every slot to run them in parallel with a clean context.
+
+<Cards>
+  <Card title="Multi-agent guide" href="/docs/guide/multi-agent" description="Debates, hierarchies, state machines and networks." />
+  <Card title="Agents guide" href="/docs/guide/agents" description="How each agent loop works." />
+</Cards>

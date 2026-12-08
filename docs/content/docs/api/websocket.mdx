@@ -1,0 +1,251 @@
+---
+title: WebSocket
+description: Real-time agent, job, workflow, and channel events over the /ws endpoint.
+icon: Radio
+---
+
+The API server exposes a single WebSocket endpoint at `/ws` (implemented in `pkg/api/websocket.go` with `golang.org/x/net/websocket`). It pushes agent lifecycle events, job and workflow events, and pub/sub channel messages to connected clients, and accepts a few client commands.
+
+## Connect
+
+```text title="Endpoint"
+ws://localhost:8080/ws
+```
+
+- Use `wss://` when the server is behind TLS.
+- Clients without an `Origin` header (Node, CLIs, servers) are accepted. When `Origin` is present it must match the `allowed_origins` setting (`*` allows any origin), or the upgrade is rejected with 403.
+- When the server has an API key (`GOFLOW_API_KEY`), pass it as `?token=<key>` (browsers cannot set headers on the handshake); `Authorization: Bearer` and `X-API-Key` headers work too. Without it the upgrade fails with 401. See [Authentication](/docs/api/rest#authentication).
+- The hub starts when the server's handler is built, so `/ws` works whether you call `Server.Start` or mount `Server.Handler()` on your own `http.Server`.
+
+Immediately after connecting, the server sends a welcome event:
+
+```json title="Server → client"
+{ "type": "connected", "data": { "message": "Connected to GoFlow" }, "timestamp": "2026-12-07T10:15:00Z" }
+```
+
+## Message format
+
+### Server to client
+
+Every frame from the server is one JSON-encoded `Event`:
+
+<TypeTable
+  type={{
+    type: { type: 'string', description: 'Event type, for example agent.step or job.queued.', required: true },
+    topic: { type: 'string', description: 'Primary topic the event was published on, for example agent:assistant or job:<id>. Absent on direct replies.' },
+    agent_id: { type: 'string', description: 'Set on agent.* events.' },
+    data: { type: 'any', description: 'Event payload. Shape depends on type.' },
+    timestamp: { type: 'string', description: 'RFC 3339 time the event was sent.', required: true },
+  }}
+/>
+
+### Client to server
+
+Clients send JSON `ClientMessage` objects:
+
+<TypeTable
+  type={{
+    type: { type: 'string', description: 'subscribe, unsubscribe, publish, or ping. Other values are ignored.', required: true },
+    topic: { type: 'string', description: 'Shorthand for a single topic (subscribe and unsubscribe).' },
+    payload: { type: 'object', description: 'Command payload; see below.' },
+  }}
+/>
+
+## Event types
+
+| Type | `data` | Topics | Source |
+| --- | --- | --- | --- |
+| `connected` | `{ message }` | direct | Sent once on connect. |
+| `subscribed` | `{ topics }` | direct | Reply to `subscribe`. |
+| `unsubscribed` | `{ topics }` | direct | Reply to `unsubscribe`. |
+| `pong` | none | direct | Reply to `ping`. |
+| `error` | `{ error }` | direct | Invalid command, for example `publish` without a channel. |
+| `agent.started` | `{ task }` | `agent:<id>`, `agents` | Agent run begins. |
+| `agent.step` | `{ action, observation, is_final }` | `agent:<id>`, `agents` | After each ReAct step. |
+| `agent.tool_call` | `{ tool, input }` | `agent:<id>`, `agents` | Before a tool executes. |
+| `agent.completed` | `{ output, iterations, success, error? }` | `agent:<id>`, `agents` | Agent run finishes, successfully or not. |
+| `job.queued` | `EventRecord` | `job:<id>`, `jobs` | `POST /api/queue/enqueue`. |
+| `job.retried` | `EventRecord` | `job:<id>`, `jobs` | Job or DLQ retry, or a failed attempt re-enqueued by a worker. |
+| `job.started`, `job.completed`, `job.dlq` | `EventRecord` | `job:<id>`, `jobs` | Status changes from workers attached with `Server.AttachWorker`. |
+| `workflow.started` | `EventRecord` | `workflow:<run>`, `workflows` | `POST /api/workflows/:name/start`. |
+| `workflow.paused`, `workflow.resumed` | `EventRecord` | `workflow:<run>`, `workflows` | `POST /api/workflows/:id/pause` and `/resume`. |
+| `workflow.signal` | `EventRecord` | `workflow:<run>`, `workflows` | `POST /api/workflows/:id/signal`. |
+| `channel.message` | `{ channel, topic, data }` | `channel:<name>`, `channel:<name>:<topic>`, `channels` | `publish` command or `POST /api/channels`. |
+
+Agent events carry `agent_id` at the top level:
+
+```json title="agent.step"
+{
+  "type": "agent.step",
+  "topic": "agent:assistant",
+  "agent_id": "assistant",
+  "data": { "action": "calculator", "observation": "36", "is_final": false },
+  "timestamp": "2026-12-07T10:15:01.204Z"
+}
+```
+
+Job and workflow events wrap the same `EventRecord` returned by [`GET /api/events`](/docs/api/rest#get-apievents):
+
+```json title="job.queued"
+{
+  "type": "job.queued",
+  "topic": "job:9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60",
+  "data": {
+    "id": "evt-1765102500000000000-3",
+    "type": "job.queued",
+    "job_id": "9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60",
+    "job_type": "send_email",
+    "timestamp": "2026-12-07T10:15:00Z",
+    "data": { "priority": 5 }
+  },
+  "timestamp": "2026-12-07T10:15:00.002Z"
+}
+```
+
+```json title="channel.message"
+{
+  "type": "channel.message",
+  "topic": "channel:orders",
+  "data": { "channel": "orders", "topic": "created", "data": { "orderId": 42 } },
+  "timestamp": "2026-12-07T10:15:03Z"
+}
+```
+
+## Commands
+
+### subscribe
+
+Adds topics to the connection's subscription set and replies with `subscribed`. Topics can be given in `payload.topics`, in `topic`, or both. A message with no topics is ignored.
+
+```json title="Client → server"
+{ "type": "subscribe", "payload": { "topics": ["agent:assistant"] } }
+```
+
+```json title="Server → client"
+{ "type": "subscribed", "data": { "topics": ["agent:assistant"] }, "timestamp": "2026-12-07T10:15:00Z" }
+```
+
+### unsubscribe
+
+Removes topics given in `payload.topics`, in `topic`, or both, and replies with `unsubscribed`. Removing the last topic returns the connection to receiving every event.
+
+```json title="Client → server"
+{ "type": "unsubscribe", "topic": "agent:assistant" }
+```
+
+```json title="Server → client"
+{ "type": "unsubscribed", "data": { "topics": ["agent:assistant"] }, "timestamp": "2026-12-07T10:15:04Z" }
+```
+
+### publish
+
+Publishes a `channel.message` event on `channel:<channel>`, `channel:<channel>:<topic>`, and `channels`. It reaches every client subscribed to one of those topics (and clients without subscriptions), including the sender. No acknowledgement is sent; a missing `payload.channel` gets an `error` reply.
+
+```json title="Client → server"
+{ "type": "publish", "payload": { "channel": "orders", "topic": "created", "data": { "orderId": 42 } } }
+```
+
+### ping
+
+```json title="Client → server"
+{ "type": "ping" }
+```
+
+The server replies with `{ "type": "pong", "timestamp": "..." }`.
+
+## Subscription semantics
+
+Every broadcast event is published on one or more topics (listed in the [event table](#event-types); the first is sent as `topic`). Delivery depends on the connection's subscriptions:
+
+- A connection with **no subscriptions** receives every event. This keeps simple dashboards working without any commands.
+- Once a connection subscribes to at least one topic, it receives **only** events published on a matching topic. Direct replies (`connected`, `subscribed`, `pong`, ...) are always delivered.
+
+A subscription matches a topic when:
+
+| Subscription | Matches |
+| --- | --- |
+| `*` | Every topic. |
+| `agent:assistant` | Exactly that topic. |
+| `agent:*` | Every topic starting with `agent:` (any agent). The same works for `job:*`, `workflow:*`, and `channel:*`. |
+| `agents`, `jobs`, `workflows`, `channels` | Every event of that kind. |
+
+```json title="Only one agent and all queue activity"
+{ "type": "subscribe", "payload": { "topics": ["agent:assistant", "jobs"] } }
+```
+
+Other delivery details:
+
+- Each client has a 256-event send buffer; events are dropped for clients that fall behind.
+- The hub's broadcast queue also holds 256 events; when it is full, new events are dropped and logged.
+- Events are not persisted or replayed. Use [`GET /api/events`](/docs/api/rest#get-apievents) to backfill after reconnecting.
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant C as Client
+  participant S as GoFlow /ws
+  participant A as Agent
+  C->>S: WebSocket upgrade (?token=<key>)
+  S-->>C: connected
+  C->>S: subscribe agent:assistant
+  S-->>C: subscribed
+  Note over C,S: POST /api/agents/assistant/run
+  A->>S: agent.started
+  S-->>C: agent.started
+  A->>S: agent.step / agent.tool_call
+  S-->>C: agent.step / agent.tool_call
+  A->>S: agent.completed
+  S-->>C: agent.completed`}
+/>
+
+## JavaScript SDK
+
+`GoFlowClient` opens the socket automatically when a `WebSocket` implementation and URL are available (`autoConnect` defaults to `true`). The URL is derived from `baseUrl` (`http` becomes `ws`, plus `/ws`) unless you pass `wsUrl`, and `?token=<apiKey>` is appended when `apiKey` is set. The client reconnects every `reconnectInterval` ms (default 3000) after a drop unless `reconnect: false` is set or `disconnect()` was called.
+
+The client remembers the topics it subscribed to and re-sends them after every reconnect. The typed helpers subscribe for you: `agent(id).onStep()` and friends subscribe to `agent:<id>`, `channel(name)` subscribes to `channel:<name>` while it has handlers, and `createMonitor()` subscribes to `jobs` and `workflows`. Because any subscription turns on filtering for the whole connection, subscribe to every topic you rely on (or `*`) once you use one of these helpers.
+
+```ts title="realtime.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: 'http://localhost:8080', autoConnect: false });
+await client.connect();
+
+// Receive queue events (needed once this connection subscribes to anything)
+client.subscribe('jobs');
+
+// Every event by type
+client.on('job.queued', (event) => console.log('queued', event.data.job_id));
+
+// Every event for one agent (emitted for events with agent_id)
+client.on('agent:assistant', (event) => console.log(event.type, event.data));
+
+// Everything
+const off = client.on('*', (event) => console.log(event.type));
+off(); // unsubscribe the handler
+
+// Typed agent helpers (also send a subscribe command)
+const agent = client.agent('assistant');
+agent.onStep((step) => console.log(step.action, step.observation));
+agent.onToolCall(({ tool, input }) => console.log(tool, input));
+agent.onComplete(({ output }) => console.log(output));
+
+// Pub/sub channels
+const orders = client.channel('orders');
+orders.subscribe('created', (data) => console.log('order', data));
+orders.publish('created', { orderId: 42 });
+
+// Raw commands
+client.subscribe('agent:assistant');
+client.unsubscribe('agent:assistant');
+client.publish('orders', 'created', { orderId: 43 });
+
+client.disconnect();
+```
+
+The client also emits local `connected`, `disconnected`, and `error` events for socket state. Topics subscribed while the socket is closed are sent once it opens; `publish` and other commands sent while it is closed are dropped. In Node versions without a global `WebSocket`, pass one with the `WebSocket` option; no `Origin` header is needed. See [Client](/docs/sdk/client) for all options.
+
+## Related
+
+<Cards>
+  <Card title="REST API" href="/docs/api/rest" description="HTTP endpoints that trigger the events on this page." />
+  <Card title="Streaming" href="/docs/sdk/streaming" description="SSE streams for agents, AI text, and workflows." />
+</Cards>

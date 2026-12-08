@@ -1,0 +1,78 @@
+---
+title: Upgrade to 0.2
+description: Move a GoFlow 0.1 application to 0.2, covering the breaking changes and the new defaults.
+icon: CircleArrowUp
+---
+
+GoFlow 0.2 adds a lot (see the [changelog](/docs/changelog)) and changes a few defaults. Most applications upgrade with steps 1 and 2; the rest apply only if you use the feature.
+
+<Steps>
+<Step>
+### Update the module
+
+GoFlow 0.2 needs Go 1.26 or newer.
+
+```bash title="terminal"
+go get github.com/nuulab/goflow@v0.2.0
+go mod tidy
+```
+</Step>
+<Step>
+### Reinstall the CLI from its new path
+
+The CLI moved from `cmd/cli` to `cmd/goflow`. Update install lines, Makefiles and Dockerfiles.
+
+```bash title="terminal"
+go install github.com/nuulab/goflow/cmd/goflow@v0.2.0
+goflow --version   # v0.2.0
+```
+</Step>
+<Step>
+### Check commands that need environment variables
+
+The shell tool now gives commands only an allow-listed environment (`tools.DefaultEnvAllow`: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR` and a few more), so API keys and cloud credentials no longer leak to anything an agent runs. If a command needs another variable, allow it by name:
+
+```go title="tools.go"
+cfg := tools.DefaultShellConfig()
+cfg.EnvAllow = append(cfg.EnvAllow, "GOPATH", "GOCACHE")
+// or, only where the environment holds no secrets:
+// cfg.InheritEnv = true
+```
+</Step>
+<Step>
+### Protect the server
+
+0.1 had no API authentication. Set an API key; the REST API, `/mcp` and `/ws` then require it:
+
+```bash title="terminal"
+export GOFLOW_API_KEY=$(openssl rand -hex 24)
+```
+
+Clients send `Authorization: Bearer <key>` (the JS SDK: `new GoFlowClient({ baseUrl, apiKey })`). `/health` stays public.
+</Step>
+<Step>
+### Move to the console
+
+The old dashboard in `ui/` is replaced by the [console](/docs/guide/console), built into the server at `/console/`. It is locked until you set a password:
+
+```bash title="terminal"
+export GOFLOW_CONSOLE_PASSWORD='a long passphrase'
+```
+
+`GOFLOW_CONSOLE_AUTH=off` opens it without a password. Use that only on a local machine.
+</Step>
+<Step>
+### Upgrade the JS SDK
+
+Install `@nuulab/goflow@0.2.0`. Failed requests now throw `GoFlowError` (it still extends `Error`, and `err.message` is unchanged); `connectors.detach()` without an environment detaches every environment; `triggerWorkflowWebhook` resolves to `{ ok }`. The [SDK changelog](https://github.com/nuulab/goflow/blob/main/sdk/js/CHANGELOG.md) lists every change.
+</Step>
+</Steps>
+
+## Other changes to know about
+
+| Change | What to do |
+| --- | --- |
+| The workflow engine keeps the last 1,000 finished runs in memory. | Call `engine.SetRetainedRuns(n)` to keep more, or persist runs with a store. |
+| The OpenAI client's default model is `gpt-6.2-sol` (was `gpt-4o`). | Pin a model with `openai.WithModel("gpt-4o")` to keep the old one. |
+| The server keeps state under `.goflow/` (MCP servers, custom tools, memory, traces, factory). | Add `.goflow/` to `.gitignore`; mount it as a volume in containers. Each feature has an `…=off` switch and a directory variable. |
+| `/health` returns `{"status":"ok","version":"v0.2.0"}`. | Health checks that compare the whole body should check `status` only. |

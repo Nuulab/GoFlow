@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -16,6 +18,7 @@ const baseURL = "https://api.e2b.dev"
 
 // Client provides access to E2B sandboxes.
 type Client struct {
+	baseURL    string
 	apiKey     string
 	httpClient *http.Client
 }
@@ -32,10 +35,10 @@ func New(apiKey string) *Client {
 
 // Sandbox represents an E2B sandbox instance.
 type Sandbox struct {
-	client    *Client
-	ID        string `json:"sandboxId"`
-	Template  string `json:"template"`
-	ClientID  string `json:"clientId"`
+	client   *Client
+	ID       string `json:"sandboxId"`
+	Template string `json:"template"`
+	ClientID string `json:"clientId"`
 }
 
 // CreateSandboxOptions configures sandbox creation.
@@ -136,10 +139,10 @@ func (s *Sandbox) RunBash(ctx context.Context, command string) (*ExecutionResult
 
 // FileInfo contains file metadata.
 type FileInfo struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	IsDir   bool   `json:"isDir"`
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	Size  int64  `json:"size"`
+	IsDir bool   `json:"isDir"`
 }
 
 // WriteFile writes a file to the sandbox.
@@ -153,7 +156,7 @@ func (s *Sandbox) WriteFile(ctx context.Context, path string, content []byte) er
 
 // ReadFile reads a file from the sandbox.
 func (s *Sandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
-	resp, err := s.client.get(ctx, "/sandboxes/"+s.ID+"/files?path="+path)
+	resp, err := s.client.get(ctx, "/sandboxes/"+s.ID+"/files?path="+url.QueryEscape(path))
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +172,7 @@ func (s *Sandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
 
 // ListFiles lists files in a directory.
 func (s *Sandbox) ListFiles(ctx context.Context, path string) ([]FileInfo, error) {
-	resp, err := s.client.get(ctx, "/sandboxes/"+s.ID+"/files/list?path="+path)
+	resp, err := s.client.get(ctx, "/sandboxes/"+s.ID+"/files/list?path="+url.QueryEscape(path))
 	if err != nil {
 		return nil, err
 	}
@@ -203,10 +206,24 @@ func (s *Sandbox) Kill(ctx context.Context) error {
 	return err
 }
 
+// WithBaseURL points the client at a different API endpoint (for tests,
+// proxies or self-hosted deployments).
+func (c *Client) WithBaseURL(u string) *Client {
+	c.baseURL = strings.TrimRight(u, "/")
+	return c
+}
+
+func (c *Client) base() string {
+	if c.baseURL != "" {
+		return c.baseURL
+	}
+	return baseURL
+}
+
 // ============ HTTP Helpers ============
 
 func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.base()+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +235,7 @@ func (c *Client) post(ctx context.Context, path string, body any) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", c.base()+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +244,7 @@ func (c *Client) post(ctx context.Context, path string, body any) ([]byte, error
 }
 
 func (c *Client) delete(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "DELETE", baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "DELETE", c.base()+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -263,10 +280,16 @@ type Tool struct {
 	template string
 }
 
-// NewTool creates an E2B tool.
+// NewTool creates an E2B tool. Use AsTool (or NewGoFlowTool) to get a
+// *tools.Tool an agent can register.
 func NewTool(apiKey, template string) *Tool {
+	return NewToolWithClient(New(apiKey), template)
+}
+
+// NewToolWithClient creates an E2B tool that uses an existing client.
+func NewToolWithClient(client *Client, template string) *Tool {
 	return &Tool{
-		client:   New(apiKey),
+		client:   client,
 		template: template,
 	}
 }

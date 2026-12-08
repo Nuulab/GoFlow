@@ -1,0 +1,295 @@
+---
+title: Connect
+description: Manage third-party connectors, per-subject credentials, project links, short-lived runtime tokens and signed inbound webhook triggers with pkg/connect.
+icon: Plug
+---
+
+`pkg/connect` is a small credential broker for agents and services. You register a **connector** (for example `github/acme`), store **installations** (credentials per app, user or org), **link** the connector to projects and environments, and hand code a **token** at runtime instead of a raw secret. Inbound webhooks from the provider are verified and dispatched through **triggers**.
+
+## Quick start
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nuulab/goflow/pkg/connect"
+)
+
+func main() {
+	ctx := context.Background()
+	mgr := connect.NewManager(".goflow/connect.json") // omit the path for in-memory only
+
+	conn, err := mgr.CreateConnector("github", "acme", connect.AuthOAuth2, "repo", "read:org")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Store credentials for a user
+	_ = mgr.Install(conn.Ref(), connect.Installation{
+		Subject:     connect.Subject{Type: "user", ID: "u_42"},
+		AccessToken: "gho_xxx",
+	})
+
+	// Allow project "web" in production to use it
+	_ = mgr.Attach(conn.Ref(), "web", "production")
+
+	tok, err := mgr.GetToken(ctx, "github/acme", connect.TokenRequest{
+		Subject:   connect.Subject{Type: "user", ID: "u_42"},
+		ProjectID: "web",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(tok.TokenType, tok.ExpiresAt, tok.Scopes)
+}
+```
+
+## Concepts
+
+<Mermaid
+  chart={`flowchart LR
+  CAT[Discover catalog] -.-> C[Connector provider/name]
+  C --> I[Installations, one per subject]
+  C --> L[Project links: project + environment]
+  C --> T[Triggers, max 3]
+  I --> GT[GetToken]
+  L --> GT
+  GT --> TR[TokenResponse]
+  WH[Inbound webhook] --> V[VerifyAndDispatchTrigger]
+  T --> V
+  V --> H[TriggerHandler]`}
+/>
+
+| Concept | What it is |
+| --- | --- |
+| **Connector** | A named integration, identified by its ref `provider/name`. The provider is lower-cased. `AuthType` is `oauth2` (default), `api_key` or `mcp`. |
+| **Installation** | Stored credentials (`AccessToken`, `RefreshToken`, `Scopes`, `ExpiresAt`) for one `Subject` (`app`, `user` or `org` plus an ID). |
+| **Project link** | Permission for a project ID and environment (`production`, `preview`, `development`, or `*` for any) to request tokens. |
+| **Token** | What `GetToken` returns: the installation's access token, type, effective scopes and expiry. |
+| **Trigger** | A routing rule for inbound webhooks on a connector: event name, optional HMAC signing secret. |
+
+## Discovering providers
+
+`Discover` searches a built-in catalog by provider, display name or category (case-insensitive substring). An empty query returns everything.
+
+```go
+for _, e := range mgr.Discover("messaging") {
+	fmt.Println(e.Provider, e.AuthType, e.DefaultScopes) // slack oauth2 [chat:write channels:read]
+}
+```
+
+| Provider | Category | Auth | Default scopes |
+| --- | --- | --- | --- |
+| `github` | code | oauth2 | `repo`, `read:org` |
+| `slack` | messaging | oauth2 | `chat:write`, `channels:read` |
+| `linear` | project_management | oauth2 | `read`, `write` |
+| `notion` | knowledge | oauth2 | `read_content` |
+| `stripe` | payments | api_key | `read_write` |
+| `snowflake` | data | oauth2 | `session:role-any` |
+| `salesforce` | crm | oauth2 | `api`, `refresh_token` |
+| `mcp` | tools | mcp | `tools:call` |
+
+The catalog is informational: `CreateConnector` accepts any provider name.
+
+## Installations and tokens
+
+`Install` upserts by subject: installing again for the same `Subject.Type` and `Subject.ID` replaces the record. It fills in an `inst_…` ID and `TokenType: "Bearer"` when empty. Set `ExpiresAt` for tokens that expire and `TokenType` for non-bearer credentials; `GetToken` returns both.
+
+Every method that takes a connector reference accepts the exact ref (`github/acme`), the connector ID (`conn_…`) or the bare name (`acme`). `mgr.ResolveRef(ref)` returns the canonical ref; a bare name shared by two providers is rejected with `connect.ErrAmbiguousRef`, an unknown one with `connect.ErrNotFound`.
+
+`GetToken` resolves a token in this order:
+
+<Steps>
+<Step>
+**Connector.** The reference is resolved (exact ref, ID or bare name), otherwise `connect: connector not found: "…"`.
+</Step>
+<Step>
+**Project link.** Only when `ProjectID` is set: a link for that project with the requested environment (default `production`) or `*` must exist, otherwise `connect: connector "…" is not attached to project "…" (env)`.
+</Step>
+<Step>
+**Installation.** Matched by subject type and ID. If `Subject.Type` is empty and nothing matches, the first installation is used.
+</Step>
+<Step>
+**Refresh.** If `ExpiresAt` is set and in the past, the `TokenRefresher` is called and the result is re-installed. Without a refresher you get `connect: token expired for "…" and no refresher configured`.
+</Step>
+<Step>
+**Response.** Scopes are the requested scopes, else the installation's, else the connector's defaults. `ExpiresAt` is the installation's expiry, or now + 15 minutes when unset.
+</Step>
+</Steps>
+
+<Callout type="info">
+`GetToken` returns the stored access token; it does not mint a new provider token. The 15-minute expiry is advisory for callers. Use a `TokenRefresher` to rotate OAuth tokens.
+</Callout>
+
+```go title="refresh.go"
+mgr.SetTokenRefresher(func(ctx context.Context, c *connect.Connector, inst *connect.Installation) (*connect.Installation, error) {
+	fresh, err := oauthRefresh(ctx, c.Provider, inst.RefreshToken) // your OAuth client
+	if err != nil {
+		return nil, err
+	}
+	inst.AccessToken = fresh.AccessToken
+	inst.ExpiresAt = fresh.Expiry
+	return inst, nil
+})
+```
+
+For SDKs that accept a token callback, `TokenSource` wraps `GetToken`:
+
+```go
+src := mgr.TokenSource("github/acme", connect.TokenRequest{Subject: connect.Subject{Type: "app"}})
+token, err := src(ctx)
+```
+
+`ListInstallations` returns copies with `AccessToken` and `RefreshToken` blanked (`Installation.Redacted()`), so it is safe to expose. Pass `""` to list the installations of every connector.
+
+## Project links
+
+```go
+_ = mgr.Attach("github/acme", "web", "")          // "" means production
+_ = mgr.Attach("github/acme", "web", "preview")
+_ = mgr.Attach("github/acme", "batch", "*")       // any environment
+_ = mgr.Detach("github/acme", "web", "preview")   // one environment
+_ = mgr.Detach("github/acme", "web", "")          // every environment for "web"
+links := mgr.ListLinks("github/acme")
+```
+
+`Attach` is idempotent. Links only matter when the token request carries a `ProjectID`; requests without one skip the check. `ListLinks("")` returns the links of every connector. List functions return an empty slice, never `nil`, so they encode as `[]`.
+
+## Webhook triggers
+
+Register up to three triggers per connector. An empty `Event` or `*` matches every event; the same goes for `Environment`. `Path` is the destination route you want the event delivered to: the manager does not interpret it, but passes the whole `Trigger` to your handler, which can route on it.
+
+```go title="triggers.go"
+_, err := mgr.RegisterTrigger("github/acme", connect.Trigger{
+	Event:         "push",
+	SigningSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+})
+
+mgr.SetTriggerHandler(func(ctx context.Context, t connect.Trigger, payload []byte) error {
+	log.Printf("trigger %s fired for %s (%d bytes)", t.ID, t.ConnectorRef, len(payload))
+	return nil
+})
+
+n, err := mgr.VerifyAndDispatchTrigger(ctx, "github/acme", "push", r.Header.Get("X-Hub-Signature-256"), body)
+
+// With an environment: only triggers whose Environment is "", "*" or "preview" fire.
+n, err = mgr.DispatchTrigger(ctx, connect.TriggerEvent{
+	ConnectorRef: "github/acme",
+	Event:        "push",
+	Environment:  "preview",
+	Signature:    r.Header.Get("X-Hub-Signature-256"),
+	Body:         body,
+})
+```
+
+For every trigger whose event (and, with `DispatchTrigger`, environment) matches, in registration order:
+
+- If it has a `SigningSecret`, the signature must equal the hex HMAC-SHA256 of the raw body, with an optional `sha256=` prefix. A mismatch stops dispatch and returns `connect: invalid trigger signature for "<trigger id>"`, along with the count dispatched so far.
+- The handler (if set) is called; a handler error also stops dispatch.
+
+A connector with no triggers returns `connect: no triggers registered for "…"`.
+
+Compute a valid signature on the sender side:
+
+<Tabs items={['Go', 'Shell']}>
+<Tab value="Go">
+```go title="sign.go"
+mac := hmac.New(sha256.New, []byte(secret))
+mac.Write(body)
+signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+```
+</Tab>
+<Tab value="Shell">
+```bash title="send.sh"
+BODY='{"ref":"refs/heads/main"}'
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')"
+curl -X POST http://localhost:8080/api/connect/triggers/github/acme \
+  -H "X-Connect-Event: push" -H "X-Connect-Signature: $SIG" -d "$BODY"
+```
+</Tab>
+</Tabs>
+
+<Callout type="warn">
+Triggers without a `SigningSecret` accept any payload. Set a secret on every trigger reachable from the internet. `ListTriggers` includes the secrets; return `mgr.ListTriggersRedacted(ref)` (or `trigger.Redacted()`) from your own APIs, which clears `signing_secret` and sets `has_signing_secret`. The GoFlow HTTP API already does this: secrets are write-only over HTTP.
+</Callout>
+
+## Persistence
+
+`NewManager(path)` keeps its state in the JSON file at `path`, creating parent directories as needed. The file has mode `0600` and contains connectors, installations (**including access and refresh tokens**), links and triggers (**including signing secrets**) in plain text. Keep it out of version control. Without a path the manager is in-memory only.
+
+Several processes can share one file (the `goflow` CLI and `goflow-server` both use `.goflow/connect.json`). Each change locks `connect.json.lock`, reloads the file, applies the change and replaces the file atomically, so concurrent writers do not overwrite each other; reads pick up changes made by other processes. If the file exists but is not valid JSON, the manager refuses to write it (changes return an error) and `mgr.LoadError()` explains why, instead of replacing your credentials with an empty store.
+
+<Files>
+  <Folder name=".goflow" defaultOpen>
+    <File name="connect.json" />
+    <File name="connect.json.lock" />
+  </Folder>
+</Files>
+
+The GoFlow server uses `.goflow/connect.json` in its working directory.
+
+## Use with agents
+
+A [workspace agent](/docs/guide/workspace) configured with `ConnectManager` gets a `connect_get_token` tool. It calls `GetToken` with the configured `ProjectID` and `Environment`, using subject `{type: "user", id: <principal>}`, or `{type: "app"}` when there is no principal.
+
+## Over HTTP and from JS
+
+| Endpoint | Go | JS SDK (`client.connectors`) |
+| --- | --- | --- |
+| `GET /api/connect/discover?q=` | `Discover` | `discover(query?)` |
+| `GET /api/connect/connectors` | `ListConnectors` | `list()` |
+| `POST /api/connect/connectors` | `CreateConnector` | `create({ provider, name, auth_type, scopes })` |
+| `GET /api/connect/connectors/{ref}` | `Resolve` | `get(ref)` |
+| `DELETE /api/connect/connectors/{ref}` | `ResolveRef` + `DeleteConnector` | `delete(ref)` |
+| `GET /api/connect/installations?connector=` | `ListInstallations` (redacted) | `listInstallations(connector?)` |
+| `POST /api/connect/installations` | `Install` | `install({ connector, subject, access_token, token_type, expires_at, ... })` |
+| `GET` / `POST` / `DELETE /api/connect/links` | `ListLinks` / `Attach` / `Detach` | `listLinks(connector?)`, `attach()`, `detach()` |
+| `POST /api/connect/tokens` | `GetToken` | `getToken({ connector, subject, project_id, environment, scopes })` |
+| `GET` / `POST /api/connect/triggers` | `ListTriggersRedacted` / `RegisterTrigger` (redacted) | `listTriggers(connector?)`, `registerTrigger()` |
+| `POST /api/connect/triggers/{ref}` | `DispatchTrigger` | `dispatchTrigger(ref, event, payload, signature?, environment?)` |
+| `DELETE /api/connect/triggers/{triggerId}` | `DeleteTrigger` | `deleteTrigger(id)` |
+
+Every `{ref}` accepts the exact ref, the connector ID, or a unique bare name, like the Go methods. Errors map to statuses: unknown connector 404, ambiguous reference 409, token refusal 403, invalid trigger signature 401, too many triggers 409. Omitting `connector` on the list endpoints returns entries for every connector.
+
+The dispatch endpoint reads the event from `X-Connect-Event`, the signature from `X-Connect-Signature`, and an optional environment from `X-Connect-Environment` (or `?environment=`), which limits dispatch to triggers for that environment.
+
+<Callout type="info">
+`POST /api/connect/installations` accepts `token_type` (default `Bearer`) and `expires_at` as an RFC 3339 timestamp, for example `"2026-12-07T18:15:00Z"`. After `expires_at`, token requests call your `TokenRefresher`; without one they fail with 403. Omit `expires_at` for tokens that do not expire.
+</Callout>
+
+```ts title="connect.ts"
+await client.connectors.create({ provider: 'slack', name: 'team', auth_type: 'oauth2' });
+await client.connectors.install({
+  connector: 'slack/team',
+  subject: { type: 'app' },
+  access_token: process.env.SLACK_BOT_TOKEN!,
+});
+const { token } = await client.connectors.getToken({ connector: 'slack/team', subject: { type: 'app' } });
+
+// Signed trigger: the secret is never returned, so keep your copy.
+const trig = await client.connectors.registerTrigger({
+  connector: 'slack/team',
+  event: 'message',
+  signing_secret: process.env.SLACK_SIGNING_SECRET!,
+});
+console.log(trig.has_signing_secret); // true
+```
+
+<Callout type="warn">
+Trigger signing secrets and installation access tokens are never returned by the list endpoints, but `POST /api/connect/tokens` returns live access tokens. Set an API key (`GOFLOW_API_KEY`) before exposing the server; see [Authentication](/docs/api/rest#authentication).
+</Callout>
+
+See the [REST reference](/docs/api/rest) and the [JS platform guide](/docs/sdk/platform).
+
+## Related
+
+<Cards>
+  <Card title="pkg/connect reference" href="/docs/api/connect" description="All types, methods and errors." />
+  <Card title="Workspace agents" href="/docs/guide/workspace" description="Give agents scoped tokens through connect_get_token." />
+  <Card title="Webhooks" href="/docs/guide/webhooks" description="Receive and route inbound events." />
+  <Card title="CLI: connect" href="/docs/cli/connect" description="Manage connectors from the terminal." />
+</Cards>

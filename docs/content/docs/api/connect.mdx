@@ -1,0 +1,386 @@
+---
+title: pkg/connect
+description: Reference for the GoFlow Connect package, covering connectors, installations, project links, runtime tokens, webhook triggers and JSON persistence.
+icon: Plug
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/connect"
+```
+
+A thread-safe manager for third-party connectors, per-subject credentials, project links, runtime tokens and HMAC-verified webhook triggers. For concepts see the [Connect guide](/docs/guide/connect).
+
+## Constants
+
+### AuthType
+
+```go
+type AuthType string
+
+const (
+	AuthOAuth2 AuthType = "oauth2"
+	AuthAPIKey AuthType = "api_key"
+	AuthMCP    AuthType = "mcp"
+)
+```
+
+## Constructor
+
+### NewManager
+
+```go
+func NewManager(storePath ...string) *Manager
+```
+
+Creates an empty manager. Without a path, state is in-memory only. With a non-empty `storePath`, the JSON file is the shared source of truth, safe to use from several processes at once (for example the CLI and `goflow-server` on the same `.goflow/connect.json`):
+
+- every mutation takes an exclusive `flock` on `<storePath>.lock` (no file lock on non-Unix platforms), reloads the file, applies the change and writes it atomically (temp file in the same directory, then rename);
+- reads reload the file when its modification time or size changed;
+- a file that exists but cannot be parsed is never overwritten: mutations return `connect: store … is unreadable, refusing to overwrite it`, and `LoadError()` reports the problem.
+
+```go
+func (m *Manager) LoadError() error // last failed read of the store file, or nil
+```
+
+```go
+mgr := connect.NewManager(".goflow/connect.json")
+```
+
+## Types
+
+### Connector
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Random "conn_<16 hex>". JSON "id".' },
+    Name: { type: 'string', description: 'JSON "name".' },
+    Provider: { type: 'string', description: 'Lower-cased provider. JSON "provider".' },
+    TeamID: { type: 'string', description: 'Informational owner label, not used for access control. Set with SetConnectorTeam, filter with ListConnectorsByTeam. JSON "team_id".' },
+    AuthType: { type: 'AuthType', description: 'JSON "auth_type".', default: 'AuthOAuth2' },
+    DefaultScopes: { type: '[]string', description: 'Used when neither the request nor the installation has scopes. JSON "default_scopes".' },
+    Metadata: { type: 'map[string]string', description: 'Free-form; initialized empty. JSON "metadata".' },
+    CreatedAt: { type: 'time.Time', description: 'JSON "created_at".' },
+  }}
+/>
+
+```go
+func (c *Connector) Ref() string                 // "<provider>/<name>"
+func (c Connector) MarshalJSON() ([]byte, error) // adds a read-only "ref" field
+```
+
+JSON output includes `"ref": "<provider>/<name>"`; it is ignored when decoding.
+
+### Subject
+
+```go
+type Subject struct {
+	Type string `json:"type"`         // "app", "user", "org"
+	ID   string `json:"id,omitempty"`
+}
+```
+
+### Installation
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Defaults to "inst_<16 hex>". JSON "id".' },
+    ConnectorRef: { type: 'string', description: 'Set by Install. JSON "connector_ref".' },
+    Subject: { type: 'Subject', description: 'Upsert key (Type + ID). JSON "subject".' },
+    AccessToken: { type: 'string', description: 'Returned by GetToken. JSON "access_token".' },
+    RefreshToken: { type: 'string', description: 'For your TokenRefresher. JSON "refresh_token".' },
+    TokenType: { type: 'string', description: 'JSON "token_type".', default: '"Bearer"' },
+    Scopes: { type: '[]string', description: 'JSON "scopes".' },
+    ExpiresAt: { type: 'time.Time', description: 'Zero means no expiry (omitted from JSON). After it passes, GetToken calls the TokenRefresher. JSON "expires_at".' },
+  }}
+/>
+
+```go
+func (i Installation) Redacted() Installation // copy without AccessToken and RefreshToken
+```
+
+### ProjectLink
+
+<TypeTable
+  type={{
+    ConnectorRef: { type: 'string', description: 'JSON "connector_ref".' },
+    ProjectID: { type: 'string', description: 'JSON "project_id".' },
+    Environment: { type: 'string', description: 'production, preview, development, or "*" for any. JSON "environment".' },
+    LinkedAt: { type: 'time.Time', description: 'JSON "linked_at".' },
+  }}
+/>
+
+### Trigger
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Defaults to "trig_<16 hex>". JSON "id".' },
+    ConnectorRef: { type: 'string', description: 'Set by RegisterTrigger. JSON "connector_ref".' },
+    Event: { type: 'string', description: 'Event to match; "" or "*" matches all. JSON "event".' },
+    Environment: { type: 'string', description: 'Environment filter for DispatchTrigger; "" or "*" matches all. JSON "environment".' },
+    Path: { type: 'string', description: 'Destination route for the event (for example "/api/hooks/github"). Not interpreted by the manager; passed to the TriggerHandler with the trigger. JSON "path".' },
+    SigningSecret: { type: 'string', description: 'HMAC-SHA256 secret; empty disables verification. JSON "signing_secret".' },
+    HasSigningSecret: { type: 'bool', description: 'Set only by Redacted, to show a secret is configured. JSON "has_signing_secret".' },
+  }}
+/>
+
+```go
+func (t Trigger) Redacted() Trigger // SigningSecret cleared, HasSigningSecret set
+```
+
+### TriggerEvent
+
+```go
+type TriggerEvent struct {
+	ConnectorRef string // exact ref, ID or bare name
+	Event        string // matched against Trigger.Event
+	Environment  string // when set, only triggers with Environment "", "*" or equal
+	Signature    string // "sha256=<hex>" of Body
+	Body         []byte
+}
+```
+
+### TokenRequest
+
+<TypeTable
+  type={{
+    Subject: { type: 'Subject', description: 'Selects the installation. JSON "subject".' },
+    ProjectID: { type: 'string', description: 'When set, a matching project link is required. JSON "project_id".' },
+    Environment: { type: 'string', description: 'Link environment to check. JSON "environment".', default: '"production"' },
+    Scopes: { type: '[]string', description: 'Requested scopes, echoed in the response. JSON "scopes".' },
+  }}
+/>
+
+### TokenResponse
+
+<TypeTable
+  type={{
+    Token: { type: 'string', description: 'The installation access token. JSON "token".' },
+    TokenType: { type: 'string', description: 'JSON "token_type".' },
+    ExpiresAt: { type: 'time.Time', description: 'Installation expiry, or now + 15m when unset. JSON "expires_at".' },
+    Scopes: { type: '[]string', description: 'Request scopes, else installation scopes, else connector defaults. JSON "scopes".' },
+    Connector: { type: 'string', description: 'Connector ref. JSON "connector".' },
+  }}
+/>
+
+### CatalogEntry
+
+```go
+type CatalogEntry struct {
+	Provider      string   `json:"provider"`
+	DisplayName   string   `json:"display_name"`
+	Category      string   `json:"category"`
+	AuthType      AuthType `json:"auth_type"`
+	DefaultScopes []string `json:"default_scopes"`
+}
+```
+
+### TokenRefresher
+
+```go
+type TokenRefresher func(ctx context.Context, conn *Connector, inst *Installation) (*Installation, error)
+```
+
+Receives copies of the connector and the expired installation. Return the updated installation; it is stored with `Install`.
+
+### TriggerHandler
+
+```go
+type TriggerHandler func(ctx context.Context, trigger Trigger, payload []byte) error
+```
+
+## Manager methods
+
+All methods are safe for concurrent use. Every method that takes a connector reference resolves it with `ResolveRef`, so the exact ref, the connector ID and the bare name all work.
+
+### ResolveRef / Resolve
+
+```go
+var ErrNotFound = errors.New("connect: connector not found")
+var ErrAmbiguousRef = errors.New("connect: ambiguous connector reference")
+
+func (m *Manager) ResolveRef(ref string) (string, error)  // canonical "<provider>/<name>"
+func (m *Manager) Resolve(ref string) (*Connector, error) // copy of the connector
+```
+
+Tried in order: the exact ref, the ref with a differently-cased provider (`GitHub/acme`), a connector `ID`, then a bare `Name`. A bare name shared by connectors of several providers returns an error wrapping `ErrAmbiguousRef`; no match wraps `ErrNotFound`. Use `errors.Is` to map them to HTTP 404 / 409.
+
+### SetTokenRefresher / SetTriggerHandler
+
+```go
+func (m *Manager) SetTokenRefresher(fn TokenRefresher)
+func (m *Manager) SetTriggerHandler(fn TriggerHandler)
+```
+
+```go
+mgr.SetTriggerHandler(func(ctx context.Context, t connect.Trigger, payload []byte) error {
+	log.Printf("%s %s: %d bytes", t.ConnectorRef, t.Event, len(payload))
+	return nil
+})
+```
+
+### Discover
+
+```go
+func (m *Manager) Discover(query string) []CatalogEntry
+```
+
+Case-insensitive substring search over provider, display name and category of the built-in catalog (`github`, `slack`, `linear`, `notion`, `stripe`, `snowflake`, `salesforce`, `mcp`). Empty query returns all entries; no match returns an empty, non-nil slice (JSON `[]`).
+
+### CreateConnector
+
+```go
+func (m *Manager) CreateConnector(provider, name string, authType AuthType, scopes ...string) (*Connector, error)
+```
+
+Lower-cases and trims `provider`, trims `name`, defaults `authType` to `AuthOAuth2`.
+
+Errors: `connect: provider and name are required`; `connect: provider and name must not contain '/'`; `connect: connector "<ref>" already exists`; store write errors.
+
+```go
+c, err := mgr.CreateConnector("Stripe", "billing", connect.AuthAPIKey) // ref "stripe/billing"
+```
+
+### ListConnectors / GetConnector / DeleteConnector
+
+```go
+func (m *Manager) ListConnectors() []*Connector
+func (m *Manager) ListConnectorsByTeam(teamID string) []*Connector // "" = all
+func (m *Manager) GetConnector(ref string) (*Connector, bool)
+func (m *Manager) DeleteConnector(ref string) error
+func (m *Manager) SetConnectorTeam(ref, teamID string) error
+```
+
+List functions sort by ref and return copies (never nil). `GetConnector` and `DeleteConnector` accept any form `ResolveRef` accepts; `GetConnector` reports false when the ref is unknown or ambiguous. `DeleteConnector` also removes the connector's installations, links and triggers.
+
+### Install
+
+```go
+func (m *Manager) Install(connectorRef string, inst Installation) error
+```
+
+Upserts by `Subject.Type` + `Subject.ID`. Sets `ConnectorRef` (canonical ref), a default `ID` and, when empty, `TokenType: "Bearer"`. `TokenType` and `ExpiresAt` are stored as given and returned by `GetToken`.
+
+```go
+err := mgr.Install("stripe/billing", connect.Installation{
+	Subject:     connect.Subject{Type: "app"},
+	AccessToken: "sk_live_…",
+	TokenType:   "Basic",
+	ExpiresAt:   time.Now().Add(time.Hour),
+})
+```
+
+### ListInstallations
+
+```go
+func (m *Manager) ListInstallations(connectorRef string) []Installation
+```
+
+Redacted copies (`AccessToken` and `RefreshToken` cleared) for one connector, or for every connector when `connectorRef` is empty. Never nil; an unknown ref returns an empty slice.
+
+### Attach / Detach / ListLinks
+
+```go
+func (m *Manager) Attach(connectorRef, projectID, environment string) error
+func (m *Manager) Detach(connectorRef, projectID, environment string) error
+func (m *Manager) ListLinks(connectorRef string) []ProjectLink
+```
+
+`Attach` defaults `environment` to `production` and is a no-op for an existing link. `Detach` removes the project's link for `environment`, or all of its links when `environment` is empty. Both return an error for an unknown connector. `ListLinks` returns the links of one connector, or of every connector when `connectorRef` is empty; never nil.
+
+### GetToken
+
+```go
+func (m *Manager) GetToken(ctx context.Context, connectorRef string, req TokenRequest) (*TokenResponse, error)
+```
+
+Resolves the ref, checks the project link (when `ProjectID` is set), selects the installation by subject (or the first installation when `Subject.Type` is empty and none matches), refreshes expired tokens through the `TokenRefresher`, and builds the response.
+
+| Error | Cause |
+| --- | --- |
+| `connect: connector not found: "<ref>"` (wraps `ErrNotFound`) | unknown ref |
+| `connect: ambiguous connector reference: …` (wraps `ErrAmbiguousRef`) | bare name used by several providers |
+| `connect: connector "<ref>" is not attached to project "<id>" (<env>)` | no link for project + environment or `*` |
+| `connect: no installation found for "<ref>" (subject <type>:<id>)` | no matching installation |
+| `connect: token expired for "<ref>" and no refresher configured` | `ExpiresAt` passed, no refresher |
+| `connect: token refresh failed: <err>` | refresher returned an error |
+
+```go
+tok, err := mgr.GetToken(ctx, "github/acme", connect.TokenRequest{
+	Subject:     connect.Subject{Type: "org", ID: "acme"},
+	ProjectID:   "web",
+	Environment: "preview",
+})
+```
+
+### TokenSource
+
+```go
+func (m *Manager) TokenSource(connectorRef string, req TokenRequest) func(ctx context.Context) (string, error)
+```
+
+Returns a function that calls `GetToken` and yields only the token string.
+
+### RegisterTrigger / ListTriggers
+
+```go
+func (m *Manager) RegisterTrigger(connectorRef string, trig Trigger) (*Trigger, error)
+func (m *Manager) ListTriggers(connectorRef string) []Trigger         // includes SigningSecret
+func (m *Manager) ListTriggersRedacted(connectorRef string) []Trigger // each Trigger.Redacted()
+func (m *Manager) DeleteTrigger(triggerID string) error
+```
+
+At most three triggers per connector; error `connect: maximum of 3 triggers reached for "<ref>"`. The list functions cover one connector, or every connector when `connectorRef` is empty, and never return nil. `ListTriggers` returns copies **including** `SigningSecret`; use `ListTriggersRedacted` for anything returned over an API.
+
+### DispatchTrigger / VerifyAndDispatchTrigger
+
+```go
+func (m *Manager) DispatchTrigger(ctx context.Context, ev TriggerEvent) (int, error)
+func (m *Manager) VerifyAndDispatchTrigger(ctx context.Context, connectorRef, eventName, signature string, body []byte) (int, error)
+```
+
+`VerifyAndDispatchTrigger` is `DispatchTrigger` without an environment. For each registered trigger whose `Event` is `""`, `"*"` or the event name, and (when `ev.Environment` is set) whose `Environment` is `""`, `"*"` or equal: verify `signature` against the hex HMAC-SHA256 of `body` (an optional `sha256=` prefix is stripped) when the trigger has a `SigningSecret`, then call the trigger handler. Returns the number of triggers dispatched.
+
+| Error | Cause |
+| --- | --- |
+| `connect: no triggers registered for "<ref>"` | connector has no triggers |
+| `connect: invalid trigger signature for "<trigger id>"` | missing or wrong signature; dispatch stops |
+| handler error | returned as-is; dispatch stops |
+
+```go
+n, err := mgr.VerifyAndDispatchTrigger(ctx, "github/acme", r.Header.Get("X-GitHub-Event"), r.Header.Get("X-Hub-Signature-256"), body)
+```
+
+## Persistence format
+
+The store file is indented JSON with mode `0600`:
+
+```json title=".goflow/connect.json"
+{
+  "connectors": { "github/acme": { "id": "conn_…", "name": "acme", "provider": "github", "auth_type": "oauth2", "created_at": "…" } },
+  "installations": { "github/acme": [{ "id": "inst_…", "subject": { "type": "user", "id": "u_42" }, "access_token": "…", "token_type": "Bearer" }] },
+  "links": { "github/acme": [{ "connector_ref": "github/acme", "project_id": "web", "environment": "production", "linked_at": "…" }] },
+  "triggers": { "github/acme": [{ "id": "trig_…", "event": "push", "signing_secret": "…" }] }
+}
+```
+
+Connectors also carry a `"ref"` field. Access tokens, refresh tokens and signing secrets are stored in plain text. All mutating methods return store errors.
+
+## HTTP and JS
+
+| Go | REST | JS SDK (`client.connectors`) |
+| --- | --- | --- |
+| `Discover` | `GET /api/connect/discover?q=` | `discover()` |
+| `ListConnectors`, `CreateConnector` | `GET`, `POST /api/connect/connectors` | `list()`, `create()` |
+| `GetConnector`, `DeleteConnector` | `GET`, `DELETE /api/connect/connectors/{ref}` | `get()`, `delete()` |
+| `ListInstallations`, `Install` | `GET`, `POST /api/connect/installations` | `listInstallations()`, `install()` |
+| `ListLinks`, `Attach`, `Detach` | `GET`, `POST`, `DELETE /api/connect/links` | `listLinks()`, `attach()`, `detach()` |
+| `GetToken` | `POST /api/connect/tokens` | `getToken()` |
+| `ListTriggers`, `RegisterTrigger` | `GET`, `POST /api/connect/triggers` | `listTriggers()`, `registerTrigger()` |
+| `VerifyAndDispatchTrigger` | `POST /api/connect/triggers/{ref}` (`X-Connect-Event`, `X-Connect-Signature`) | `dispatchTrigger()` |
+
+See the [REST reference](/docs/api/rest) and [JS platform guide](/docs/sdk/platform).
+
+<Cards>
+  <Card title="Connect guide" href="/docs/guide/connect" description="Workflow, token resolution and webhook signing." />
+  <Card title="pkg/workspace" href="/docs/api/workspace" description="Agents that call GetToken through connect_get_token." />
+</Cards>

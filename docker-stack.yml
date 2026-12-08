@@ -1,7 +1,8 @@
-version: "3.8"
+version: "3.8"  # required by docker stack deploy
 
 # Docker Swarm Stack for GoFlow
-# Deploy with: docker stack deploy -c docker-stack.yml goflow
+# Build and push the image first (docker build -t goflow:latest .), then:
+#   GOFLOW_API_KEY=$(openssl rand -hex 24) docker stack deploy -c docker-stack.yml goflow
 
 services:
   # API Server - handles HTTP/WebSocket requests
@@ -14,7 +15,14 @@ services:
     environment:
       - GOFLOW_MODE=api
       - GOFLOW_REDIS=dragonfly:6379
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # Required as "Authorization: Bearer <key>" on every request except /health.
+      - GOFLOW_API_KEY=${GOFLOW_API_KEY:?set GOFLOW_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      # MCP is served at /mcp in gateway mode; tune with GOFLOW_MCP_MODE,
+      # GOFLOW_MCP_READ_ONLY, GOFLOW_NO_CODE_MODE, GOFLOW_TOOLS_ALLOWED_ENV.
+      - GOFLOW_MCP_MODE=gateway
     networks:
       - goflow-net
     deploy:
@@ -45,7 +53,10 @@ services:
       - GOFLOW_MODE=worker
       - GOFLOW_REDIS=dragonfly:6379
       - GOFLOW_WORKER_CONCURRENCY=5
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # Workers run agent_task / ai_generate jobs, so they need the LLM keys.
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     networks:
       - goflow-net
     deploy:
@@ -64,14 +75,21 @@ services:
       restart_policy:
         condition: on-failure
 
-  # Scheduler - runs cron jobs (single instance)
+  # Scheduler - runs cron jobs (single instance). It uses the goflow CLI so it
+  # can read cron.jobs from goflow.yaml (mount it with the configs block below).
   scheduler:
     image: goflow:latest
     build: .
-    command: ["-mode", "scheduler"]
+    entrypoint: ["goflow", "scheduler"]
+    command: []
     environment:
-      - GOFLOW_MODE=scheduler
       - GOFLOW_REDIS=dragonfly:6379
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    # configs:
+    #   - source: goflow_config
+    #     target: /app/goflow.yaml
     networks:
       - goflow-net
     deploy:
@@ -130,3 +148,7 @@ networks:
 
 volumes:
   dragonfly_data:
+
+# configs:
+#   goflow_config:
+#     file: ./goflow.yaml

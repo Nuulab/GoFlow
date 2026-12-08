@@ -1,0 +1,72 @@
+# The model registry. Roles name a ROUTE,
+# never a model id; a route names provider/model targets. Keys live only in
+# the model gateway, outside every sandbox.
+#
+#   targets[].weight   traffic split across targets (they sum to 100)
+#   token_weights      how one token of each kind counts against a budget in
+#                      weighted tokens (input = 1.0 is the unit)
+#
+# Today: pkg/gateway serves "provider/model" specs (set a project's
+# settings.model to a route's first target). pkg/factory/modelgw (coming)
+# reads this file, checks run tokens and meters weighted tokens per route.
+schema_version: 1
+
+providers:
+  - key: anthropic
+    wire_api: anthropic_messages
+    key_env: ANTHROPIC_API_KEY
+    data_region: us
+    default_allowed: true
+  - key: openai
+    wire_api: openai_responses
+    key_env: OPENAI_API_KEY
+    data_region: us
+    default_allowed: true
+
+models:
+  - { id: claude-opus-5-5,   provider: anthropic, tier: frontier, context_window: 200000, max_output_tokens: 64000 }
+  - { id: claude-sonnet-5-5, provider: anthropic, tier: standard, context_window: 200000, max_output_tokens: 64000 }
+  - { id: claude-haiku-5-5,  provider: anthropic, tier: small,    context_window: 200000, max_output_tokens: 32000 }
+  - { id: gpt-6.2-sol,       provider: openai,    tier: frontier, context_window: 400000, max_output_tokens: 64000 }
+
+routes:
+  - id: claude-opus-5-5            # the default route
+    targets:
+      - { provider: anthropic, model: claude-opus-5-5, weight: 100 }
+    token_weights: { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 }
+    caching: explicit
+    limits: { rpm: 1000, tpm: 4000000, max_concurrent: 16 }
+
+  - id: claude-sonnet-5-5
+    targets:
+      - { provider: anthropic, model: claude-sonnet-5-5, weight: 100 }
+    token_weights: { input: 0.6, output: 3.0, cache_read: 0.06, cache_write: 0.75 }
+    caching: explicit
+
+  - id: claude-haiku-5-5
+    targets:
+      - { provider: anthropic, model: claude-haiku-5-5, weight: 100 }
+    token_weights: { input: 0.2, output: 1.0, cache_read: 0.02, cache_write: 0.25 }
+    caching: explicit
+
+  - id: openai-review              # a second vendor for the judging roles
+    targets:
+      - { provider: openai, model: gpt-6.2-sol, weight: 100 }
+    token_weights: { input: 1.0, output: 4.0, cache_read: 0.25, cache_write: 0 }
+    caching: automatic
+    strips: [cache_control, top_k]
+
+  - id: build-split                # an example A/B split while an eval qualifies a model
+    targets:
+      - { provider: anthropic, model: claude-opus-5-5,   weight: 90 }
+      - { provider: anthropic, model: claude-sonnet-5-5, weight: 10 }
+    token_weights: { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 }
+
+# Each role's route. Judging roles (validator, critic) must use a frontier
+# route; a different vendor than the builder's catches different mistakes.
+roles:
+  planner:     { route: claude-opus-5-5 }
+  implementer: { route: claude-opus-5-5, alternates: [build-split] }
+  fixer:       { route: claude-opus-5-5 }
+  validator:   { route: claude-opus-5-5, judging: true }
+  critic:      { route: openai-review,   judging: true, alternates: [claude-opus-5-5] }

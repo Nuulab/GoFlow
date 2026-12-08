@@ -1,0 +1,374 @@
+---
+title: queue
+description: Reference for pkg/queue, covering jobs, the Redis queue, workers, batch processing, DLQ, scheduling, locks, sharding and events.
+icon: ListOrdered
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/queue"
+```
+
+## Queue and Job
+
+```go
+type Queue interface {
+    Enqueue(ctx context.Context, job *Job) error
+    Dequeue(ctx context.Context, timeout time.Duration) (*Job, error) // (nil, nil) on timeout
+    Peek(ctx context.Context) (*Job, error)
+    Len(ctx context.Context) (int64, error)
+    Close() error
+}
+
+type Job struct {
+    ID         string            `json:"id"`
+    Type       string            `json:"type"`
+    Payload    json.RawMessage   `json:"payload"`
+    Priority   int               `json:"priority,omitempty"`
+    CreatedAt  time.Time         `json:"created_at"`
+    Attempts   int               `json:"attempts,omitempty"`
+    MaxRetries int               `json:"max_retries,omitempty"` // total attempts; 0 means one (Config.MaxRetries fills it on Enqueue)
+    Metadata   map[string]string `json:"metadata,omitempty"`
+    RunAt      time.Time         `json:"run_at,omitzero"`         // set by EnqueueAt / EnqueueDelayed
+}
+
+func NewJob[T any](jobType string, payload T) (*Job, error)
+func (j *Job) UnmarshalPayload(v any) error
+func (j *Job) WithPriority(p int) *Job
+func (j *Job) WithMaxRetries(n int) *Job
+func (j *Job) WithMetadata(key, value string) *Job // concurrency-safe
+```
+
+### Delayed jobs
+
+```go
+type DelayedEnqueuer interface {
+    EnqueueAt(ctx context.Context, job *Job, at time.Time) error // sets job.RunAt; past times enqueue now
+}
+type ScheduledCounter interface {
+    ScheduledLen(ctx context.Context) (int64, error) // delayed jobs not yet due (not in Len)
+}
+
+type ScheduledLister interface {
+    ListScheduled(ctx context.Context, limit int) ([]*Job, error) // soonest first; limit <= 0 means 100
+}
+
+var ErrDelayNotSupported = errors.New("queue: delayed jobs are not supported by this queue")
+
+func EnqueueAt(ctx context.Context, q Queue, job *Job, at time.Time) error
+func EnqueueDelayed(ctx context.Context, q Queue, job *Job, delay time.Duration) error
+```
+
+Implemented by `DragonflyQueue`, `AdvancedQueue`, `MemoryQueue`, `ShardedQueue` and `EventRecorder`. The package functions return `ErrDelayNotSupported` for other queues when the time is in the future.
+
+## MemoryQueue
+
+```go
+var ErrQueueClosed = errors.New("queue: closed")
+
+func NewMemoryQueue(cfg Config) *MemoryQueue // only cfg.MaxRetries is used
+func (q *MemoryQueue) Enqueue(ctx, job) error  // copies the job
+func (q *MemoryQueue) EnqueueAt(ctx, job, at time.Time) error
+func (q *MemoryQueue) EnqueueDelayed(ctx, job, delay time.Duration) error
+func (q *MemoryQueue) Dequeue(ctx, timeout) (*Job, error) // highest Priority first, FIFO within a priority
+func (q *MemoryQueue) Peek(ctx) (*Job, error)
+func (q *MemoryQueue) Len(ctx) (int64, error)          // ready jobs
+func (q *MemoryQueue) ScheduledLen(ctx) (int64, error)
+func (q *MemoryQueue) MoveToDLQ(ctx, job, reason string) error
+func (q *MemoryQueue) DLQJobs() []*Job
+func (q *MemoryQueue) Close() error // later calls return ErrQueueClosed
+```
+
+## DragonflyQueue
+
+```go
+type Config struct {
+    Address    string
+    Password   string
+    Database   int
+    QueueName  string
+    MaxRetries int // default total attempts, applied on Enqueue when job.MaxRetries is 0
+}
+func DefaultConfig() Config // localhost:6379, "goflow:jobs", MaxRetries 3
+
+func NewDragonflyQueue(cfg Config) (*DragonflyQueue, error)
+func (dq *DragonflyQueue) Enqueue(ctx, job) error           // Priority > 0: sorted set <name>:priority, else LPUSH <name>
+func (dq *DragonflyQueue) EnqueueAt(ctx, job, at time.Time) error         // sorted set <name>:scheduled
+func (dq *DragonflyQueue) EnqueueDelayed(ctx, job, delay time.Duration) error
+func (dq *DragonflyQueue) ScheduledLen(ctx) (int64, error)
+func (dq *DragonflyQueue) PromoteDue(ctx, limit int64) (int, error)       // moves due jobs to the ready queue (ZREM-claimed)
+func (dq *DragonflyQueue) Dequeue(ctx, timeout) (*Job, error) // promotes due jobs, then priority set, then BRPOP in 1s slices
+func (dq *DragonflyQueue) Peek(ctx) (*Job, error)
+func (dq *DragonflyQueue) Len(ctx) (int64, error)            // list + priority set
+func (dq *DragonflyQueue) Close() error
+func (dq *DragonflyQueue) MoveToDLQ(ctx, job, reason string) error // LPUSH <name>:dlq
+func (dq *DragonflyQueue) GetDLQJobs(ctx, count int64) ([]*Job, error)
+func (dq *DragonflyQueue) Client() *redis.Client
+```
+
+## Worker
+
+```go
+type Handler func(ctx context.Context, job *Job) error
+
+func NewWorker(queue Queue) *Worker
+func (w *Worker) WithDLQ(dlq *DLQ, workerID ...string) *Worker
+func (w *Worker) WithWorkerID(id string) *Worker
+func (w *Worker) WithMaxRetries(n int) *Worker   // default for jobs with MaxRetries 0
+func (w *Worker) OnStatus(fn StatusListener) *Worker
+func (w *Worker) Stats() WorkerStats
+func (w *Worker) Handle(jobType string, handler Handler)
+func (w *Worker) Start(ctx context.Context, concurrency int) // non-blocking
+func (w *Worker) Stop()                                       // idempotent
+
+type DLQMover interface {
+    MoveToDLQ(ctx context.Context, job *Job, reason string) error
+}
+```
+
+On a handler error (a panic is recovered and becomes an error) the worker increments `Attempts` and re-enqueues while `Attempts < MaxRetries`; otherwise, and for unknown job types, it calls `DLQ.Add` (with `WithDLQ`) or the queue's `MoveToDLQ` when the queue implements `DLQMover`.
+
+### Status events and stats
+
+```go
+type JobStatus string
+const (
+    JobStatusPending   JobStatus = "pending"   // also after a failed attempt that will be retried
+    JobStatusScheduled JobStatus = "scheduled"
+    JobStatusRunning   JobStatus = "running"
+    JobStatusCompleted JobStatus = "completed"
+    JobStatusFailed    JobStatus = "failed"    // sent to the DLQ
+)
+
+type StatusEvent struct {
+    Job       *Job          // read-only
+    Status    JobStatus
+    Retrying  bool          // failed attempt re-enqueued
+    Attempts  int
+    Error     string
+    Duration  time.Duration // handler run time
+    WorkerID  string
+    Timestamp time.Time
+}
+func (e StatusEvent) EventType() EventType // job.started, job.completed, job.retried, job.dlq, job.queued
+
+type StatusListener func(StatusEvent) // called synchronously on the worker goroutine
+
+type WorkerStats struct {
+    Workers      int       `json:"workers"`       // running goroutines
+    Active       int       `json:"active"`        // jobs being processed now
+    Processed    int64     `json:"processed"`     // finished handler runs
+    Completed    int64     `json:"completed"`
+    Failed       int64     `json:"failed"`        // sent to the DLQ
+    Retried      int64     `json:"retried"`
+    Completed24h int64     `json:"completed_24h"` // rolling, 1-minute resolution
+    Failed24h    int64     `json:"failed_24h"`
+    Throughput   float64   `json:"throughput"`    // finished runs per second over the last 60s
+    StartedAt    time.Time `json:"started_at,omitzero"`
+}
+```
+
+`PartitionedWorker` and `BatchProcessor` expose the same `OnStatus`, `Stats`, `WithDLQ` and `WithMaxRetries` methods.
+
+## Batch processing and progress
+
+```go
+type BatchHandler func(ctx context.Context, jobs []*Job) []error
+
+func NewBatchProcessor(queue Queue, client *redis.Client) *BatchProcessor
+func (bp *BatchProcessor) WithDLQ(dlq *DLQ, workerID ...string) *BatchProcessor // else the queue's MoveToDLQ
+func (bp *BatchProcessor) WithMaxRetries(n int) *BatchProcessor
+func (bp *BatchProcessor) OnStatus(fn StatusListener) *BatchProcessor
+func (bp *BatchProcessor) Stats() WorkerStats
+func (bp *BatchProcessor) HandleBatch(jobType string, batchSize int, handler BatchHandler)
+func (bp *BatchProcessor) WithTimeout(jobType string, timeout time.Duration) *BatchProcessor // default 5s
+func (bp *BatchProcessor) Start(ctx context.Context)
+
+func NewProgressTracker(client *redis.Client) *ProgressTracker // keys goflow:progress:<id>, 24h TTL
+func (pt *ProgressTracker) Start(ctx, jobID string) error
+func (pt *ProgressTracker) Update(ctx, jobID string, percent int, message string) error
+func (pt *ProgressTracker) Get(ctx, jobID string) (*Progress, error) // nil, nil if unknown
+func (pt *ProgressTracker) Complete(ctx, jobID string) error
+func (pt *ProgressTracker) Fail(ctx, jobID, errorMsg string) error
+
+type Progress struct {
+    JobID                              string
+    Percent                            int
+    Message                            string
+    StartedAt, UpdatedAt, EstimatedEnd time.Time
+}
+
+func NewProgressJob(job *Job, tracker *ProgressTracker) *ProgressJob
+func (pj *ProgressJob) UpdateProgress(ctx, percent int, message string) error
+```
+
+## Dead-letter queue
+
+```go
+func NewDLQ(client *redis.Client, name string) *DLQ // key goflow:dlq:<name>, max 10,000 entries
+func (d *DLQ) AddAlerter(alerter Alerter)
+func (d *DLQ) Add(ctx, job *Job, err error, workerID string) error
+func (d *DLQ) Get(ctx, start, stop int64) ([]DLQEntry, error) // newest first
+func (d *DLQ) Len(ctx) (int64, error)
+func (d *DLQ) Retry(ctx, queue Queue, index int64) error      // resets Attempts
+func (d *DLQ) RetryAll(ctx, queue Queue) (int, error)
+func (d *DLQ) Purge(ctx) error
+
+type DLQEntry struct {
+    Job        *Job
+    Error      string
+    FailedAt   time.Time
+    Attempts   int
+    WorkerID   string
+    StackTrace string
+}
+
+type Alerter interface {
+    Alert(ctx context.Context, entry DLQEntry) error
+}
+func NewWebhookAlerter(url string) *WebhookAlerter
+func NewSlackAlerter(webhookURL, channel string) *SlackAlerter
+func NewLogAlerter(logger func(format string, args ...any)) *LogAlerter
+type CallbackAlerter struct{ Callback func(entry DLQEntry) }
+```
+
+## Scheduling, rate limits and dependencies
+
+```go
+func NewScheduler(queue *DragonflyQueue) *Scheduler // sorted set <name>:scheduled, 1s poll
+func (s *Scheduler) ScheduleAt(ctx, job *Job, at time.Time) error      // = queue.EnqueueAt
+func (s *Scheduler) ScheduleAfter(ctx, job *Job, delay time.Duration) error
+func (s *Scheduler) Start(ctx context.Context)                         // promotes due jobs every second
+func (s *Scheduler) Stop()                                             // idempotent
+
+func NewAdvancedQueue(cfg Config) (*AdvancedQueue, error) // embeds *DragonflyQueue; starts its Scheduler
+func (aq *AdvancedQueue) Close() error                    // stops the scheduler, closes the connection
+func (aq *AdvancedQueue) Scheduler() *Scheduler
+func (aq *AdvancedQueue) RateLimiter() *RateLimiter
+func (aq *AdvancedQueue) EnqueueDelayed(ctx, job, delay time.Duration) error
+func (aq *AdvancedQueue) EnqueueAt(ctx, job, at time.Time) error
+func (aq *AdvancedQueue) EnqueueWithDependency(ctx, job, dependsOn string) error
+
+func NewRateLimiter(client *redis.Client) *RateLimiter // fixed window, keys ratelimit:<type>
+func (rl *RateLimiter) SetLimit(jobType string, maxRequests int, window time.Duration)
+func (rl *RateLimiter) Allow(ctx, jobType string) (bool, error)
+func (rl *RateLimiter) WaitForSlot(ctx, jobType string) error // polls every 100ms
+
+func NewDependencyManager(client *redis.Client) *DependencyManager
+func (dm *DependencyManager) AddWithDependency(ctx, job *Job, dependsOn string) error
+func (dm *DependencyManager) Complete(ctx, jobID string, queue Queue) error // enqueues dependents
+func (dm *DependencyManager) GetPendingDependents(ctx, jobID string) ([]*Job, error)
+```
+
+## Locks and semaphores
+
+```go
+var ErrLockNotAcquired = errors.New("lock not acquired")
+
+func NewDistributedLock(client *redis.Client) *DistributedLock // keys goflow:lock:<key>
+func (dl *DistributedLock) Acquire(ctx, key string, ttl time.Duration) (*Lock, error)
+func (dl *DistributedLock) TryAcquire(ctx, key string, ttl, maxWait time.Duration) (*Lock, error)
+func (dl *DistributedLock) WithLock(ctx, key string, ttl time.Duration, fn func() error) error
+func (l *Lock) Release(ctx) error
+func (l *Lock) Extend(ctx, ttl time.Duration) error
+func (l *Lock) IsHeld(ctx) (bool, error)
+
+func NewJobLocker(client *redis.Client) *JobLocker
+func (jl *JobLocker) LockJob(ctx, jobID string, ttl time.Duration) (*Lock, error)
+func (jl *JobLocker) IsJobLocked(ctx, jobID string) (bool, error)
+
+func NewSemaphore(client *redis.Client, key string, limit int) *Semaphore // keys goflow:sem:<key>
+func (s *Semaphore) Acquire(ctx, ttl time.Duration) (string, error)       // ErrLockNotAcquired when full
+func (s *Semaphore) Release(ctx, id string) error
+func (s *Semaphore) Available(ctx) (int, error)
+```
+
+## Sharding
+
+```go
+type ShardStrategy int
+const (
+    HashShard ShardStrategy = iota
+    RoundRobinShard
+    LeastLoadedShard
+)
+
+type ShardedConfig struct {
+    Shards   []Config
+    Strategy ShardStrategy
+}
+
+func NewShardedQueue(cfg ShardedConfig) (*ShardedQueue, error) // implements Queue and DelayedEnqueuer
+func NewShardedQueueFrom(shards []Queue, strategy ShardStrategy) (*ShardedQueue, error)
+func (sq *ShardedQueue) EnqueueAt(ctx, job, at time.Time) error // on the job's shard
+func (sq *ShardedQueue) ScheduledLen(ctx) (int64, error)
+func (sq *ShardedQueue) DequeueFromShard(ctx, shardID int, timeout time.Duration) (*Job, error)
+func (sq *ShardedQueue) LenPerShard(ctx) ([]int64, error)
+func (sq *ShardedQueue) NumShards() int
+
+func NewPartitionedWorker(queue *ShardedQueue, shardID int) *PartitionedWorker
+func (pw *PartitionedWorker) WithDLQ(dlq *DLQ, workerID ...string) *PartitionedWorker
+func (pw *PartitionedWorker) WithMaxRetries(n int) *PartitionedWorker
+func (pw *PartitionedWorker) OnStatus(fn StatusListener) *PartitionedWorker
+func (pw *PartitionedWorker) Stats() WorkerStats
+func (pw *PartitionedWorker) Handle(jobType string, handler Handler)
+func (pw *PartitionedWorker) Start(ctx, concurrency int)
+func (pw *PartitionedWorker) Stop() // idempotent
+```
+
+`PartitionedWorker` retries failed jobs on its shard and dead-letters them exactly like `Worker`.
+
+## Events
+
+```go
+type EventType string
+const (
+    EventJobCreated   EventType = "job.created"
+    EventJobQueued    EventType = "job.queued"
+    EventJobStarted   EventType = "job.started"
+    EventJobCompleted EventType = "job.completed"
+    EventJobFailed    EventType = "job.failed"
+    EventJobRetried   EventType = "job.retried"
+    EventJobDLQ       EventType = "job.dlq"
+)
+
+type Event struct {
+    ID, JobID, JobType, WorkerID, Error string
+    Type      EventType
+    Timestamp time.Time
+    Data      map[string]any
+    Duration  time.Duration
+}
+
+func NewEventStore(client *redis.Client) *EventStore // Redis streams, last 100k global, 1k per job
+func (es *EventStore) Append(ctx, event Event) error
+func (es *EventStore) GetJobEvents(ctx, jobID string) ([]Event, error)
+func (es *EventStore) GetRecentEvents(ctx, count int64) ([]Event, error)
+func (es *EventStore) GetEventsByType(ctx, t EventType, since time.Time, count int64) ([]Event, error)
+func (es *EventStore) Subscribe(ctx, handler func(Event)) error
+
+func NewEventRecorder(queue Queue, store *EventStore, workerID string) *EventRecorder // implements Queue, DelayedEnqueuer, DLQMover
+func (er *EventRecorder) EnqueueAt(ctx, job *Job, at time.Time) error   // records job.queued with run_at
+func (er *EventRecorder) MoveToDLQ(ctx, job *Job, reason string) error  // records job.dlq; needs a DLQMover inner queue
+func (er *EventRecorder) ScheduledLen(ctx) (int64, error)
+func (er *EventRecorder) RecordComplete(ctx, job *Job, d time.Duration)
+func (er *EventRecorder) RecordFailed(ctx, job *Job, err error, d time.Duration)
+```
+
+## Queue-native workflows
+
+`pkg/queue` also has a small step-list workflow engine and a DAG runner. For new code prefer [`pkg/workflow`](/docs/guide/workflows).
+
+```go
+func NewWorkflowBuilder(name string) *WorkflowBuilder // Step, StepWithRetry, StepWithTimeout, OnError, OnComplete, Build
+func NewWorkflowEngine(client *redis.Client, queue Queue) *WorkflowEngine // Register, Start, GetState, Pause, Resume
+
+func NewDAGWorkflow() *DAGWorkflow
+func (dw *DAGWorkflow) Node(name string, handler func(ctx context.Context, inputs map[string]any) (any, error)) *DAGWorkflow
+func (dw *DAGWorkflow) Edge(from, to string) *DAGWorkflow // from depends on to
+func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, error)
+```
+
+<Cards>
+  <Card title="Queues guide" href="/docs/guide/queues" description="Semantics, retries and DLQ in practice." />
+  <Card title="Scaling guide" href="/docs/guide/scaling" description="Sharding, locks, semaphores and metrics." />
+</Cards>

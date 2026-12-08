@@ -9,9 +9,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nuulab/goflow/pkg/trace"
 )
 
-// Cron manages scheduled workflow executions.
+// Cron manages scheduled workflow executions. It checks schedules once per
+// second, so a run starts within about a second of its scheduled time.
 type Cron struct {
 	engine    *Engine
 	schedules map[string]*Schedule
@@ -41,27 +44,33 @@ func NewCron(engine *Engine) *Cron {
 	}
 }
 
-// Add adds a scheduled workflow.
+// Add adds a scheduled workflow. Invalid expressions, and expressions that
+// can never match (such as "0 0 30 2 *"), are rejected.
+//
+// An "@every <duration>" schedule is anchored at the time it is added (or
+// re-enabled): it first fires one interval after Add, then every interval.
 func (c *Cron) Add(id, workflowName, expression string, input map[string]any) error {
 	parsed, err := ParseCron(expression)
 	if err != nil {
 		return fmt.Errorf("invalid cron expression: %w", err)
 	}
+	next := parsed.Next(time.Now())
+	if next.IsZero() {
+		return fmt.Errorf("invalid cron expression: %q never matches", expression)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	schedule := &Schedule{
+	c.schedules[id] = &Schedule{
 		ID:           id,
 		WorkflowName: workflowName,
 		Expression:   expression,
 		Input:        input,
 		Enabled:      true,
 		parsed:       parsed,
-		NextRun:      parsed.Next(time.Now()),
+		NextRun:      next,
 	}
-
-	c.schedules[id] = schedule
 	return nil
 }
 
@@ -72,7 +81,7 @@ func (c *Cron) Remove(id string) {
 	delete(c.schedules, id)
 }
 
-// Enable enables a schedule.
+// Enable enables a schedule. "@every" schedules are re-anchored at this time.
 func (c *Cron) Enable(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,14 +100,15 @@ func (c *Cron) Disable(id string) {
 	}
 }
 
-// List returns all schedules.
+// List returns copies of all schedules.
 func (c *Cron) List() []*Schedule {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	schedules := make([]*Schedule, 0, len(c.schedules))
 	for _, s := range c.schedules {
-		schedules = append(schedules, s)
+		cp := *s
+		schedules = append(schedules, &cp)
 	}
 	return schedules
 }
@@ -112,9 +122,10 @@ func (c *Cron) Start(ctx context.Context) {
 	}
 	c.running = true
 	c.stop = make(chan struct{})
+	stop := c.stop
 	c.mu.Unlock()
 
-	go c.run(ctx)
+	go c.run(ctx, stop)
 }
 
 // Stop stops the cron scheduler.
@@ -128,7 +139,7 @@ func (c *Cron) Stop() {
 	}
 }
 
-func (c *Cron) run(ctx context.Context) {
+func (c *Cron) run(ctx context.Context, stop chan struct{}) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -136,7 +147,7 @@ func (c *Cron) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-c.stop:
+		case <-stop:
 			return
 		case now := <-ticker.C:
 			c.checkSchedules(ctx, now)
@@ -149,53 +160,98 @@ func (c *Cron) checkSchedules(ctx context.Context, now time.Time) {
 	defer c.mu.Unlock()
 
 	for _, schedule := range c.schedules {
-		if !schedule.Enabled {
+		if !schedule.Enabled || schedule.NextRun.IsZero() {
+			// A zero NextRun means the expression never matches again: never fire.
+			continue
+		}
+		if now.Before(schedule.NextRun) {
 			continue
 		}
 
-		if now.After(schedule.NextRun) || now.Equal(schedule.NextRun) {
-			// Trigger workflow
-			go c.triggerWorkflow(ctx, schedule)
-
-			// Update schedule
-			schedule.LastRun = now
-			schedule.NextRun = schedule.parsed.Next(now)
+		inputCopy := make(map[string]any, len(schedule.Input)+2)
+		for k, v := range schedule.Input {
+			inputCopy[k] = v
 		}
+		inputCopy["_cron_schedule_id"] = schedule.ID
+		inputCopy["_cron_triggered_at"] = now
+
+		go c.triggerWorkflow(ctx, schedule.ID, schedule.WorkflowName, inputCopy)
+
+		schedule.LastRun = now
+		schedule.NextRun = schedule.advance(now)
 	}
 }
 
-func (c *Cron) triggerWorkflow(ctx context.Context, schedule *Schedule) {
-	input := make(map[string]any)
-	for k, v := range schedule.Input {
-		input[k] = v
+// advance computes the next run after a run fired at now.
+func (s *Schedule) advance(now time.Time) time.Time {
+	if every := s.parsed.Interval(); every > 0 {
+		// Stay on the grid anchored at Add/Enable; skip missed ticks.
+		missed := now.Sub(s.NextRun)/every + 1
+		return s.NextRun.Add(missed * every)
 	}
-	input["_cron_schedule_id"] = schedule.ID
-	input["_cron_triggered_at"] = time.Now()
+	return s.parsed.Next(now)
+}
 
-	_, err := c.engine.Start(ctx, schedule.WorkflowName, input)
-	if err != nil {
-		// Log error (in production, use proper logging)
-		fmt.Printf("Cron: failed to start workflow %s: %v\n", schedule.WorkflowName, err)
+// triggerWorkflow starts one scheduled run. The run's workflow span carries
+// trigger=cron and cron_schedule_id; a trigger that fails to start is
+// recorded as an error span of its own.
+func (c *Cron) triggerWorkflow(ctx context.Context, scheduleID, workflowName string, input map[string]any) {
+	if _, err := c.engine.Start(ctx, workflowName, input); err != nil {
+		if trace.Enabled(ctx) {
+			_, span := trace.Start(ctx, trace.KindInternal, "cron "+workflowName, trace.WithAttrs(map[string]any{
+				"trigger": "cron", "cron_schedule_id": scheduleID, trace.AttrWorkflow: workflowName,
+			}))
+			span.End(err)
+		}
+		fmt.Printf("Cron: failed to start workflow %s: %v\n", workflowName, err)
 	}
 }
 
 // ============ Cron Expression Parser ============
 
-// CronExpression represents a parsed cron expression.
+// CronExpression represents a parsed cron expression or "@every" interval.
 type CronExpression struct {
 	minute     []int // 0-59
 	hour       []int // 0-23
 	dayOfMonth []int // 1-31
 	month      []int // 1-12
 	dayOfWeek  []int // 0-6 (Sunday = 0)
+	every      time.Duration
 }
 
+// Interval returns the "@every" interval, or 0 for calendar expressions.
+func (c *CronExpression) Interval() time.Duration { return c.every }
+
+var monthNames = map[string]int{
+	"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+	"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+var dayNames = map[string]int{
+	"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
+}
+
+// maxDaysInMonth is the most days a month can have (February counts 29).
+var maxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
 // ParseCron parses a cron expression.
-// Supports: * */n n n-m n,m
-// Format: minute hour day-of-month month day-of-week
+//
+// Format: minute hour day-of-month month day-of-week. Each field accepts
+// "*", values, ranges "a-b", lists "a,b", and steps "*/n", "a-b/n" and "a/n"
+// (from a to the field maximum). Months accept JAN-DEC and days of week
+// SUN-SAT (case-insensitive); day-of-week 7 is Sunday.
+//
+// Standard cron day matching: when both day-of-month and day-of-week are
+// restricted (neither covers its full range), a day matches if EITHER field
+// matches. Otherwise both must match.
+//
+// Macros: @yearly, @annually, @monthly, @weekly, @daily, @midnight, @hourly,
+// and "@every <Go duration>" (at least 1s; exact interval, see Cron.Add).
+//
+// Expressions that can never match (for example "0 0 30 2 *") return an error.
 func ParseCron(expression string) (*CronExpression, error) {
-	// Handle special expressions
-	switch expression {
+	expression = strings.TrimSpace(expression)
+	switch strings.ToLower(expression) {
 	case "@yearly", "@annually":
 		expression = "0 0 1 1 *"
 	case "@monthly":
@@ -208,10 +264,8 @@ func ParseCron(expression string) (*CronExpression, error) {
 		expression = "0 * * * *"
 	}
 
-	// Handle @every expressions
-	if strings.HasPrefix(expression, "@every ") {
-		duration := strings.TrimPrefix(expression, "@every ")
-		return parseEvery(duration)
+	if strings.HasPrefix(strings.ToLower(expression), "@every ") {
+		return parseEvery(strings.TrimSpace(expression[len("@every "):]))
 	}
 
 	parts := strings.Fields(expression)
@@ -222,32 +276,61 @@ func ParseCron(expression string) (*CronExpression, error) {
 	expr := &CronExpression{}
 	var err error
 
-	expr.minute, err = parseField(parts[0], 0, 59)
-	if err != nil {
+	if expr.minute, err = parseField(parts[0], 0, 59, nil); err != nil {
 		return nil, fmt.Errorf("minute: %w", err)
 	}
-
-	expr.hour, err = parseField(parts[1], 0, 23)
-	if err != nil {
+	if expr.hour, err = parseField(parts[1], 0, 23, nil); err != nil {
 		return nil, fmt.Errorf("hour: %w", err)
 	}
-
-	expr.dayOfMonth, err = parseField(parts[2], 1, 31)
-	if err != nil {
+	if expr.dayOfMonth, err = parseField(parts[2], 1, 31, nil); err != nil {
 		return nil, fmt.Errorf("day of month: %w", err)
 	}
-
-	expr.month, err = parseField(parts[3], 1, 12)
-	if err != nil {
+	if expr.month, err = parseField(parts[3], 1, 12, monthNames); err != nil {
 		return nil, fmt.Errorf("month: %w", err)
 	}
-
-	expr.dayOfWeek, err = parseField(parts[4], 0, 6)
+	dow, err := parseField(parts[4], 0, 7, dayNames)
 	if err != nil {
 		return nil, fmt.Errorf("day of week: %w", err)
 	}
+	expr.dayOfWeek = normalizeDow(dow)
 
+	if err := expr.checkSatisfiable(); err != nil {
+		return nil, err
+	}
 	return expr, nil
+}
+
+func normalizeDow(values []int) []int {
+	seen := map[int]bool{}
+	out := make([]int, 0, len(values))
+	for _, v := range values {
+		if v == 7 {
+			v = 0
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+func (c *CronExpression) domRestricted() bool { return len(c.dayOfMonth) < 31 }
+func (c *CronExpression) dowRestricted() bool { return len(c.dayOfWeek) < 7 }
+
+// checkSatisfiable rejects expressions whose day-of-month never occurs in any
+// of the selected months (only possible when day-of-week is unrestricted).
+func (c *CronExpression) checkSatisfiable() error {
+	if !c.domRestricted() || c.dowRestricted() {
+		return nil
+	}
+	for _, m := range c.month {
+		if c.dayOfMonth[0] <= maxDaysInMonth[m] {
+			return nil
+		}
+	}
+	return fmt.Errorf("expression never matches: day of month %v never occurs in month(s) %v", c.dayOfMonth, c.month)
 }
 
 func parseEvery(duration string) (*CronExpression, error) {
@@ -255,96 +338,83 @@ func parseEvery(duration string) (*CronExpression, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid duration: %w", err)
 	}
-
-	minutes := int(d.Minutes())
-	if minutes <= 0 {
-		return nil, fmt.Errorf("duration must be at least 1 minute")
+	if d < time.Second {
+		return nil, fmt.Errorf("duration must be at least 1s")
 	}
-
-	if minutes < 60 {
-		// Every N minutes
-		mins := make([]int, 0)
-		for i := 0; i < 60; i += minutes {
-			mins = append(mins, i)
-		}
-		return &CronExpression{
-			minute:     mins,
-			hour:       makeRange(0, 23),
-			dayOfMonth: makeRange(1, 31),
-			month:      makeRange(1, 12),
-			dayOfWeek:  makeRange(0, 6),
-		}, nil
-	}
-
-	hours := minutes / 60
-	if hours < 24 {
-		// Every N hours
-		hrs := make([]int, 0)
-		for i := 0; i < 24; i += hours {
-			hrs = append(hrs, i)
-		}
-		return &CronExpression{
-			minute:     []int{0},
-			hour:       hrs,
-			dayOfMonth: makeRange(1, 31),
-			month:      makeRange(1, 12),
-			dayOfWeek:  makeRange(0, 6),
-		}, nil
-	}
-
-	return nil, fmt.Errorf("duration too long, use standard cron expression")
+	return &CronExpression{every: d}, nil
 }
 
-func parseField(field string, min, max int) ([]int, error) {
-	if field == "*" {
-		return makeRange(min, max), nil
-	}
-
-	// Handle */n (every n)
-	if strings.HasPrefix(field, "*/") {
-		step, err := strconv.Atoi(strings.TrimPrefix(field, "*/"))
-		if err != nil {
-			return nil, err
+func parseValue(s string, names map[string]int) (int, error) {
+	if names != nil {
+		if v, ok := names[strings.ToUpper(s)]; ok {
+			return v, nil
 		}
-		values := make([]int, 0)
-		for i := min; i <= max; i += step {
-			values = append(values, i)
-		}
-		return values, nil
 	}
+	return strconv.Atoi(s)
+}
 
-	// Handle ranges and lists
+func parseField(field string, min, max int, names map[string]int) ([]int, error) {
+	seen := map[int]bool{}
 	var values []int
+
 	for _, part := range strings.Split(field, ",") {
-		if strings.Contains(part, "-") {
-			rangeParts := strings.Split(part, "-")
-			if len(rangeParts) != 2 {
-				return nil, fmt.Errorf("invalid range: %s", part)
-			}
-			start, err := strconv.Atoi(rangeParts[0])
+		if part == "" {
+			return nil, fmt.Errorf("empty list element in %q", field)
+		}
+		rangePart, stepPart, hasStep := strings.Cut(part, "/")
+		step := 1
+		if hasStep {
+			n, err := strconv.Atoi(stepPart)
 			if err != nil {
 				return nil, err
 			}
-			end, err := strconv.Atoi(rangeParts[1])
+			if n <= 0 {
+				return nil, fmt.Errorf("invalid step %d: must be positive", n)
+			}
+			step = n
+		}
+
+		var start, end int
+		switch {
+		case rangePart == "*":
+			start, end = min, max
+		case strings.Contains(rangePart, "-"):
+			bounds := strings.Split(rangePart, "-")
+			if len(bounds) != 2 {
+				return nil, fmt.Errorf("invalid range: %s", rangePart)
+			}
+			var err error
+			if start, err = parseValue(bounds[0], names); err != nil {
+				return nil, err
+			}
+			if end, err = parseValue(bounds[1], names); err != nil {
+				return nil, err
+			}
+			if start > end {
+				return nil, fmt.Errorf("invalid range %s: start > end", rangePart)
+			}
+			if start < min || end > max {
+				return nil, fmt.Errorf("range %s out of bounds [%d, %d]", rangePart, min, max)
+			}
+		default:
+			v, err := parseValue(rangePart, names)
 			if err != nil {
 				return nil, err
 			}
-			for i := start; i <= end; i++ {
+			if v < min || v > max {
+				return nil, fmt.Errorf("value %d out of range [%d, %d]", v, min, max)
+			}
+			start, end = v, v
+			if hasStep {
+				end = max // "a/n" means a, a+n, ... up to the maximum
+			}
+		}
+
+		for i := start; i <= end; i += step {
+			if !seen[i] {
+				seen[i] = true
 				values = append(values, i)
 			}
-		} else {
-			val, err := strconv.Atoi(part)
-			if err != nil {
-				return nil, err
-			}
-			values = append(values, val)
-		}
-	}
-
-	// Validate
-	for _, v := range values {
-		if v < min || v > max {
-			return nil, fmt.Errorf("value %d out of range [%d, %d]", v, min, max)
 		}
 	}
 
@@ -352,46 +422,52 @@ func parseField(field string, min, max int) ([]int, error) {
 	return values, nil
 }
 
-func makeRange(min, max int) []int {
-	values := make([]int, max-min+1)
-	for i := range values {
-		values[i] = min + i
-	}
-	return values
-}
+// maxSearchDays bounds Next: nine years covers the longest gap between
+// February 29ths (eight years, around 2100).
+const maxSearchDays = 9 * 366
 
-// Next returns the next time that matches the cron expression.
+// Next returns the next time strictly after from (at minute resolution) that
+// matches the expression, in from's location, or the zero time if none
+// exists within nine years. For an "@every" expression it returns
+// from + interval.
 func (c *CronExpression) Next(from time.Time) time.Time {
-	// Start from the next minute
-	t := from.Add(time.Minute).Truncate(time.Minute)
-
-	for i := 0; i < 366*24*60; i++ { // Search up to 1 year
-		if c.matches(t) {
-			return t
-		}
-		t = t.Add(time.Minute)
+	if c.every > 0 {
+		return from.Add(c.every)
 	}
 
-	return time.Time{} // No match found
+	loc := from.Location()
+	t := time.Date(from.Year(), from.Month(), from.Day(), from.Hour(), from.Minute(), 0, 0, loc).Add(time.Minute)
+	y, m, d := t.Date()
+
+	for i := 0; i < maxSearchDays; i++ {
+		day := time.Date(y, m, d+i, 0, 0, 0, 0, loc)
+		if !contains(c.month, int(day.Month())) || !c.dayMatches(day) {
+			continue
+		}
+		for _, h := range c.hour {
+			for _, mi := range c.minute {
+				cand := time.Date(day.Year(), day.Month(), day.Day(), h, mi, 0, 0, loc)
+				if cand.Hour() != h || cand.Minute() != mi || cand.Day() != day.Day() {
+					continue // skipped by a DST transition
+				}
+				if cand.Before(t) {
+					continue
+				}
+				return cand
+			}
+		}
+	}
+
+	return time.Time{}
 }
 
-func (c *CronExpression) matches(t time.Time) bool {
-	if !contains(c.minute, t.Minute()) {
-		return false
+func (c *CronExpression) dayMatches(t time.Time) bool {
+	domMatch := contains(c.dayOfMonth, t.Day())
+	dowMatch := contains(c.dayOfWeek, int(t.Weekday()))
+	if c.domRestricted() && c.dowRestricted() {
+		return domMatch || dowMatch
 	}
-	if !contains(c.hour, t.Hour()) {
-		return false
-	}
-	if !contains(c.dayOfMonth, t.Day()) {
-		return false
-	}
-	if !contains(c.month, int(t.Month())) {
-		return false
-	}
-	if !contains(c.dayOfWeek, int(t.Weekday())) {
-		return false
-	}
-	return true
+	return domMatch && dowMatch
 }
 
 func contains(values []int, v int) bool {
@@ -405,7 +481,9 @@ func contains(values []int, v int) bool {
 
 // ============ Schedule Helpers ============
 
-// Every creates a schedule that runs every duration.
+// Every creates an "@every" schedule that runs at exactly this interval,
+// anchored at the time the schedule is added (for example
+// Every(90*time.Minute) runs every hour and a half).
 func Every(duration time.Duration) string {
 	return fmt.Sprintf("@every %s", duration)
 }

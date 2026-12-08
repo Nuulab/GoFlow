@@ -1,0 +1,72 @@
+# The tier map: path patterns to risk tiers.
+# The highest tier any changed path maps to is the change's tier. CODEOWNERS
+# must name exactly the t3 patterns below (and nothing else), so it says who
+# may approve a t3 diff. Read at the base revision, never at the head.
+schema_version = 1
+default = "t2"
+
+[[paths]]
+pattern = "docs/**"
+tier = "t0"
+
+[[paths]]
+pattern = "**/*.md"
+tier = "t0"
+
+[[paths]]
+pattern = "**/*_test.go"
+tier = "t0"
+
+[[paths]]
+pattern = "**/*.test.{ts,tsx,js}"
+tier = "t0"
+
+[[paths]]
+pattern = "tests/**"
+tier = "t0"
+
+[[paths]]
+pattern = "ui/src/components/**"
+tier = "t1"
+
+[[paths]]
+pattern = "**/*.css"
+tier = "t1"
+
+# t3: money, sign-in, access control, secrets, infrastructure, migrations,
+# the pipeline and the factory itself.
+[[paths]]
+pattern = "**/auth/**"
+tier = "t3"
+
+[[paths]]
+pattern = "**/billing/**"
+tier = "t3"
+
+[[paths]]
+pattern = "**/migrations/**"
+tier = "t3"
+
+[[paths]]
+pattern = "deploy/**"
+tier = "t3"
+
+[[paths]]
+pattern = "infra/**"
+tier = "t3"
+
+[[paths]]
+pattern = ".github/workflows/**"
+tier = "t3"
+
+[[paths]]
+pattern = "factory/**"
+tier = "t3"
+
+[[paths]]
+pattern = ".factory/**"
+tier = "t3"
+
+[[paths]]
+pattern = "Dockerfile"
+tier = "t3"

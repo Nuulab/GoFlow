@@ -1,0 +1,795 @@
+---
+title: pkg/workflow
+description: Reference for the GoFlow workflow package, covering the builder, step types, engine, signals and approvals, retries, persistence, cron scheduling and durable runs, hooks, webhooks and streams.
+icon: Workflow
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/workflow"
+```
+
+A code-first workflow engine: build workflows with a fluent builder, run them on an `Engine`, persist snapshots to Redis, schedule them with cron, and use durable runs, hooks, webhooks and step streams. Guides: [Workflows](/docs/guide/workflows) and [Durable Workflows](/docs/guide/durable-workflows).
+
+```go title="example.go"
+engine := workflow.NewEngine(nil)
+
+wf := workflow.New("onboard").
+	Step("create-account", createAccount).Retry(workflow.NewRetryPolicy()).Then().
+	AwaitSignal("wait-verify", "email.verified").Timeout(24 * time.Hour).Then().
+	Step("send-welcome", sendWelcome).Then().
+	Build()
+
+engine.Register(wf)
+run, err := engine.StartRun(context.Background(), "onboard", map[string]any{"email": "a@b.co"})
+```
+
+## Workflow and builder
+
+### New
+
+```go
+func New(name string) *Builder
+```
+
+Starts a builder for a workflow with `Name: name`, `Version: "1.0.0"` and a generated `ID` (`<name>-<unixnano>-<seq>`). The engine looks workflows up by `Name` first, so register under a stable name.
+
+### Workflow
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Generated per New call.' },
+    Name: { type: 'string', description: 'Lookup key for Engine.Start / StartRun / Resume.' },
+    Version: { type: 'string', description: 'Informational.', default: '"1.0.0"' },
+    Steps: { type: '[]Step', description: 'Top-level steps in order.' },
+    OnError: { type: 'ErrorHandler', description: 'Called when a top-level step fails. Return nil to skip to the next step, or an error to fail the run with it.' },
+    OnComplete: { type: 'CompleteHandler', description: 'Called after every run (success or failure), after compensations and the final save.' },
+  }}
+/>
+
+```go
+type ErrorHandler func(ctx context.Context, state *State, err error) error
+type CompleteHandler func(ctx context.Context, state *State)
+```
+
+### Builder methods
+
+```go
+func (b *Builder) Version(v string) *Builder
+func (b *Builder) OnError(handler ErrorHandler) *Builder
+func (b *Builder) OnComplete(handler CompleteHandler) *Builder
+func (b *Builder) WithPersistence(p *Persistence) *Builder
+func (b *Builder) Add(steps ...Step) *Builder
+func (b *Builder) Step(name string, handler ActionHandler) *ActionBuilder
+func (b *Builder) If(name string, condition Condition) *ConditionBuilder
+func (b *Builder) Loop(name string) *LoopBuilder
+func (b *Builder) Parallel(name string, steps ...Step) *ParallelBuilder
+func (b *Builder) AwaitSignal(name, signalName string) *AwaitBuilder
+func (b *Builder) AwaitApproval(name string, approvers []string) *AwaitBuilder
+func (b *Builder) Sleep(name string, duration time.Duration) *Builder
+func (b *Builder) SubWorkflow(name string, workflow *Workflow) *SubWorkflowBuilder
+func (b *Builder) Checkpoint(name string) *Builder
+func (b *Builder) Build() *Workflow
+```
+
+`WithPersistence` gives the workflow's runs their own persistence, which takes precedence over the engine's (`Workflow.Persistence()` returns it). `Add` appends any `Step`, for example one built with the constructors below. Sub-builders return to the `Builder` with `Then()` or `End()`.
+
+### Step interface
+
+```go
+type Step interface {
+	Execute(ctx context.Context, state *State) error
+	Name() string
+	Type() StepType
+}
+```
+
+`If`, `Loop` and `Parallel` take `Step` values. Build them with the step constructors, which return the concrete step types with the same chainable options as the builders:
+
+```go
+func Action(name string, handler ActionHandler) *ActionStep
+func (s *ActionStep) Retry(policy *RetryPolicy) *ActionStep
+func (s *ActionStep) Compensate(handler func(ctx context.Context, state *State) error) *ActionStep
+func (s *ActionStep) Timeout(d time.Duration) *ActionStep
+
+func If(name string, condition Condition) *ConditionStep
+func (s *ConditionStep) Then(steps ...Step) *ConditionStep
+func (s *ConditionStep) ElseIf(condition Condition, steps ...Step) *ConditionStep
+func (s *ConditionStep) Else(steps ...Step) *ConditionStep
+
+func Loop(name string) *LoopStep
+func (s *LoopStep) ForEach(key string) *LoopStep
+func (s *LoopStep) While(condition Condition) *LoopStep
+func (s *LoopStep) MaxIterations(n int) *LoopStep
+func (s *LoopStep) BreakWhen(condition Condition) *LoopStep
+func (s *LoopStep) Do(steps ...Step) *LoopStep
+
+func Parallel(name string, steps ...Step) *ParallelStep
+func (s *ParallelStep) WaitFor(strategy WaitStrategy) *ParallelStep
+func (s *ParallelStep) WaitForCount(n int) *ParallelStep
+
+func AwaitSignal(name, signalName string) *AwaitStep
+func AwaitApproval(name string, approvers []string) *AwaitStep
+func (s *AwaitStep) Timeout(d time.Duration) *AwaitStep
+func (s *AwaitStep) OnTimeout(action string) *AwaitStep
+
+func Sleep(name string, duration time.Duration) *SleepStep
+func Checkpoint(name string) *CheckpointStep
+func SubWorkflow(name string, wf *Workflow) *SubWorkflowStep
+func (s *SubWorkflowStep) WithInput(input map[string]any) *SubWorkflowStep
+func (s *SubWorkflowStep) ChildRunID(parentRunID string) string
+```
+
+```go
+workflow.New("enrich").
+	If("vip", func(st *workflow.State) bool { return st.Value("tier") == "vip" }).
+		Then(workflow.Action("concierge", assign).Retry(workflow.NewRetryPolicy())).
+	End().
+	Add(workflow.Parallel("fetch",
+		workflow.Action("profile", fetchProfile).Timeout(5*time.Second),
+		workflow.Action("orders", fetchOrders),
+	)).
+	Build()
+```
+
+Your own types implementing `Step` work too.
+
+### StepType
+
+```go
+type StepType string
+
+const (
+	StepTypeAction      StepType = "action"
+	StepTypeCondition   StepType = "condition"
+	StepTypeLoop        StepType = "loop"
+	StepTypeParallel    StepType = "parallel"
+	StepTypeAwait       StepType = "await"
+	StepTypeSleep       StepType = "sleep"
+	StepTypeSubWorkflow StepType = "subworkflow"
+	StepTypeCheckpoint  StepType = "checkpoint"
+)
+```
+
+## Step types
+
+### Action
+
+```go
+type ActionHandler func(ctx context.Context, state *State) (any, error)
+
+func (ab *ActionBuilder) Retry(policy *RetryPolicy) *ActionBuilder
+func (ab *ActionBuilder) Compensate(handler func(ctx context.Context, state *State) error) *ActionBuilder
+func (ab *ActionBuilder) Timeout(d time.Duration) *ActionBuilder
+func (ab *ActionBuilder) Then() *Builder
+```
+
+On success the result is stored in `StepResults[name]` and the compensation (if any) is registered. `Timeout` wraps the context for all attempts combined, not per attempt.
+
+```go
+workflow.New("charge").
+	Step("charge-card", charge).
+		Retry(workflow.NewRetryPolicy().Attempts(5)).
+		Compensate(refund).
+		Timeout(30 * time.Second).
+		Then().
+	Build()
+```
+
+### Condition
+
+```go
+type Condition func(state *State) bool
+
+func (cb *ConditionBuilder) Then(steps ...Step) *ConditionBuilder
+func (cb *ConditionBuilder) ElseIf(condition Condition, steps ...Step) *ConditionBuilder
+func (cb *ConditionBuilder) Else(steps ...Step) *ConditionBuilder
+func (cb *ConditionBuilder) End() *Builder
+```
+
+Runs the first matching branch's steps in order; stops at the first error.
+
+```go
+If("big-order", func(st *workflow.State) bool { return st.Value("total").(float64) > 1000 }).
+	Then(workflow.Action("manual-review", review)).
+	Else(workflow.Action("auto-approve", approve)).
+	End()
+```
+
+### Loop
+
+```go
+func (lb *LoopBuilder) ForEach(key string) *LoopBuilder
+func (lb *LoopBuilder) While(condition Condition) *LoopBuilder
+func (lb *LoopBuilder) MaxIterations(n int) *LoopBuilder
+func (lb *LoopBuilder) BreakWhen(condition Condition) *LoopBuilder
+func (lb *LoopBuilder) Do(steps ...Step) *LoopBuilder
+func (lb *LoopBuilder) End() *Builder
+```
+
+- **ForEach**: `Data[key]` must be a `[]any` (as produced by JSON decoding), otherwise `forEach key '<key>' is not an array`. Each iteration sets `Data["_index"]` and `Data["_item"]`.
+- **While**: checked before each iteration; sets `Data["_iteration"]`.
+- `MaxIterations` caps either form; `BreakWhen` is checked after each iteration. A loop with no `While`, `MaxIterations` or `BreakWhen` never ends.
+
+```go
+Loop("notify-all").ForEach("users").Do(workflow.Action("notify", notify)).MaxIterations(500).End()
+```
+
+### Parallel
+
+```go
+type WaitStrategy int
+
+const (
+	WaitAll WaitStrategy = iota
+	WaitAny
+	WaitCount
+)
+
+func (pb *ParallelBuilder) WaitFor(strategy WaitStrategy) *ParallelBuilder
+func (pb *ParallelBuilder) WaitForCount(n int) *ParallelBuilder
+func (pb *ParallelBuilder) Then() *Builder
+```
+
+All steps start in goroutines on the same `State`. `WaitAll` waits for every step and returns the first error (`branch '<name>': <err>`). `WaitAny` returns nil on the first success. `WaitForCount(n)` returns nil after `n` successes (`n` ≤ 0 behaves like `WaitAll`). When the strategy is satisfied early, the remaining branches' context is cancelled, and the step still waits for every branch goroutine to return, so no branch writes to the state after the step ends.
+
+Branches share the run's `State`: use its [concurrency-safe accessors](#state) (`Set`, `Get`, `Update`, `SetResult`) rather than indexing `Data` or `StepResults` directly. The built-in steps use them, so parallel runs are race-free under `go test -race`.
+
+### Await signal and approval
+
+```go
+type AwaitType int
+
+const (
+	AwaitTypeSignal AwaitType = iota
+	AwaitTypeApproval
+)
+
+func (ab *AwaitBuilder) Timeout(d time.Duration) *AwaitBuilder
+func (ab *AwaitBuilder) OnTimeout(action string) *AwaitBuilder
+func (ab *AwaitBuilder) Then() *Builder
+```
+
+- **AwaitSignal(name, signalName)** sets status `awaiting_signal` and `Data["_awaiting_signal"]`, waits for a signal for this run (`Engine.SendSignalTo(ctx, runID, signalName, data)`, which may have been buffered before the step started) or a broadcast (`Engine.SendSignal`), stores the payload in `StepResults[name]` and sets status back to `running`.
+- **AwaitApproval(name, approvers)** sets status `awaiting_approval` and `Data["_awaiting_approvers"]`, registers an approval keyed by the run ID, and continues when every listed approver has called `Engine.Approve`. `Engine.Reject` fails the step with a `FatalError` (`approval rejected`).
+- On timeout the step returns `context.DeadlineExceeded`; `OnTimeout(action)` stores `action` in `Data["_timeout_action"]` first. A timed-out approval request is withdrawn.
+
+See [Signals and approvals](#signals-and-approvals) for delivery semantics.
+
+### Sleep, sub-workflow and checkpoint
+
+```go
+func (sb *SubWorkflowBuilder) WithInput(input map[string]any) *SubWorkflowBuilder
+func (sb *SubWorkflowBuilder) Then() *Builder
+```
+
+- **Sleep** waits for the duration or context cancellation.
+- **SubWorkflow** runs the child on the parent run's engine (a fresh `NewEngine(nil)` only when the state has no engine), with a copy of `WithInput` as its data, and stores a copy of the child's `StepResults` in `StepResults[name]`. The child run ID is `<parent run ID>-<step name>` (`ChildRunID`). While it runs, `SendSignalTo`, `Approve`, `Pause` and hooks reach it through the parent engine.
+- **Checkpoint(name)** records `Checkpoints[name] = CurrentStep` for [`ResumeFromCheckpoint`](#resume-and-checkpoints).
+
+## State
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Run ID. JSON "id".' },
+    WorkflowID: { type: 'string', description: 'JSON "workflow_id".' },
+    WorkflowName: { type: 'string', description: 'JSON "workflow_name".' },
+    CurrentStep: { type: 'int', description: 'Index of the top-level step being executed. JSON "current_step".' },
+    Status: { type: 'Status', description: 'JSON "status".' },
+    Data: { type: 'map[string]any', description: 'Run input and scratch data. JSON "data".' },
+    StepResults: { type: 'map[string]any', description: 'Results keyed by step name. JSON "step_results".' },
+    Checkpoints: { type: 'map[string]int', description: 'Checkpoint name to step index. JSON "checkpoints".' },
+    Errors: { type: '[]string', description: 'Failure and compensation errors. JSON "errors".' },
+    StartedAt: { type: 'time.Time', description: 'JSON "started_at".' },
+    CompletedAt: { type: 'time.Time', description: 'JSON "completed_at".' },
+    Compensations: { type: '[]Compensation', description: 'Registered by successful steps with Compensate. JSON "compensations" (step names only).' },
+  }}
+/>
+
+The exported maps are plain maps. While a run may have parallel branches, and from outside the run, use the accessors, which take the state's lock:
+
+```go
+func (s *State) Get(key string) (any, bool)
+func (s *State) Value(key string) any                  // Get without the bool
+func (s *State) Set(key string, value any)
+func (s *State) Delete(key string)
+func (s *State) Update(fn func(data map[string]any))   // atomic read-modify-write of Data; fn must not call State methods
+func (s *State) GetResult(step string) (any, bool)
+func (s *State) SetResult(step string, value any)
+func (s *State) DataCopy() map[string]any
+func (s *State) ResultsCopy() map[string]any
+func (s *State) GetStatus() Status
+func (s *State) AddError(msg string)
+func (s *State) Snapshot() StateSnapshot
+```
+
+`Snapshot` returns a race-free copy with the same fields (maps and slices are shallow-copied). The setters create nil maps on first use.
+
+### Status
+
+```go
+type Status string
+
+const (
+	StatusPending          Status = "pending"
+	StatusRunning          Status = "running"
+	StatusPaused           Status = "paused"
+	StatusAwaitingSignal   Status = "awaiting_signal"
+	StatusAwaitingApproval Status = "awaiting_approval"
+	StatusCompleted        Status = "completed"
+	StatusFailed           Status = "failed"
+	StatusCompensating     Status = "compensating" // transient
+	StatusCompensated      Status = "compensated"
+)
+
+func (s Status) IsTerminal() bool // completed, failed or compensated
+```
+
+<Mermaid
+  chart={`stateDiagram-v2
+  [*] --> running
+  running --> awaiting_signal: AwaitSignal
+  awaiting_signal --> running: signal received
+  running --> awaiting_approval: AwaitApproval
+  awaiting_approval --> running: all approved
+  running --> paused: Pause (between steps)
+  paused --> running: Unpause / Resume
+  running --> completed: all steps ok
+  running --> failed: step error, no compensations
+  running --> compensating: step error with compensations
+  compensating --> compensated: all compensations ok
+  compensating --> failed: a compensation failed
+  compensated --> [*]
+  completed --> [*]
+  failed --> [*]`}
+/>
+
+Compensations run in reverse order. Compensation errors are appended to `Errors` as `compensation '<step>' failed: <err>`, and the run ends as `failed`; otherwise it ends as `compensated`.
+
+### Compensation
+
+```go
+type Compensation struct {
+	StepName string                                        `json:"step_name"`
+	Handler  func(ctx context.Context, state *State) error `json:"-"`
+}
+```
+
+Only `StepName` is persisted. When a run is executed (including after `Resume`), missing handlers are rebuilt from the workflow definition: the `Compensate` handler of the action step with that name, searched through nested `If`, `Loop` and `Parallel` steps. A handler that cannot be found counts as a failed compensation.
+
+## Engine
+
+### NewEngine
+
+```go
+func NewEngine(persistence *Persistence) *Engine
+```
+
+`persistence` may be nil; workflows built `WithPersistence` use their own. The engine owns signal, approval and hook managers plus the step stream hub.
+
+```go
+var (
+	ErrRunNotFound       error // no live, finished or persisted run with that ID
+	ErrRunNotActive      error // the run exists but is not executing in this engine
+	ErrRunAlreadyRunning error // Resume / ResumeFromCheckpoint on a live run
+	ErrRunFinished       error // Resume on a completed or compensated run
+	ErrSignalBufferFull  error // SendSignalTo: MaxBufferedSignals reached
+	ErrPersistence       error // wraps save / encode failures
+	ErrStateNotFound     error // StateStore.Load: no snapshot for the ID
+	ErrHookNotFound      error // unknown or already resumed hook token
+	ErrHookValidation    error // hook payload failed decoding or validation
+)
+```
+
+All returned errors wrap these sentinels; test with `errors.Is`.
+
+### Running workflows
+
+```go
+func (e *Engine) Register(workflow *Workflow)
+func (e *Engine) Start(ctx context.Context, workflowName string, input map[string]any) (string, error)
+func (e *Engine) StartRun(ctx context.Context, workflowName string, input map[string]any) (*RunHandle, error)
+func (e *Engine) GetRun(runID string) *RunHandle
+func (e *Engine) LookupRun(ctx context.Context, runID string) (*RunHandle, error)
+func (e *Engine) RunExists(ctx context.Context, runID string) bool
+func (e *Engine) IsLive(runID string) bool
+func (e *Engine) Execute(ctx context.Context, workflow *Workflow, input map[string]any) (*State, error)
+func (e *Engine) ExecuteWithState(ctx context.Context, workflow *Workflow, state *State) (*State, error)
+func (e *Engine) GetState(stateID string) (*State, bool)
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Register` | Indexes the workflow by `Name` and `ID`; re-registering replaces it. |
+| `StartRun` | Asynchronous. Error `workflow not found: <name>`. The run uses `ctx` for its whole lifetime. |
+| `Start` | `StartRun`, returning only the ID. |
+| `GetRun` | Handle for any run ID, without checking it exists; see [RunHandle](#runhandle). |
+| `LookupRun` | Like `GetRun`, but returns an error wrapping `ErrRunNotFound` for unknown runs. |
+| `RunExists` | True for runs that are live or finished in this engine, or that have a snapshot in the engine's persistence or any registered workflow's. |
+| `IsLive` | True while the run executes in this engine. |
+| `Execute` | Synchronous run of an unregistered or registered workflow. Returns the final state and the step error. |
+| `ExecuteWithState` | Synchronous run from `state.CurrentStep`. Saves a snapshot before each top-level step, when pausing and at the end (when persistence is set), runs compensations on failure, then calls `OnComplete`. A failed checkpoint save is appended to `Errors`; a failed final save is joined to the returned error (wrapping `ErrPersistence`). |
+| `GetState` | Live state for **running** runs only. |
+
+A failing step returns `step '<name>' failed: <err>` (unless `OnError` handles it).
+
+```go
+state, err := engine.Execute(ctx, wf, map[string]any{"user_id": "u1"})
+fmt.Println(state.Status, state.StepResults)
+```
+
+### Signals and approvals
+
+```go
+const MaxBufferedSignals = 64
+
+func (e *Engine) SendSignalTo(ctx context.Context, runID, signalName string, data any) error
+func (e *Engine) SendSignal(ctx context.Context, signalName string, data any)
+func (e *Engine) Approve(ctx context.Context, stateID string, approver string) error
+func (e *Engine) Reject(ctx context.Context, stateID string, approver, reason string) error
+```
+
+- **SendSignalTo** delivers to one live run. If the run is waiting on `signalName`, the await step resumes with `data`; otherwise the signal is buffered (FIFO, up to `MaxBufferedSignals` per run and name) and consumed by the run's next await on that name. Buffered signals are dropped when the run ends. Errors wrap `ErrRunNotFound` (unknown run), `ErrRunNotActive` (finished, or persisted but not resumed in this engine) or `ErrSignalBufferFull`.
+- **SendSignal** is the broadcast form, kept for compatibility: it delivers to every await step, in any run, that is waiting on `signalName` at that moment, and buffers nothing.
+- `Approve` and `Reject` return `no pending approval for <stateID>` when the run is not waiting on an approval step.
+
+```go
+if err := engine.SendSignalTo(ctx, runID, "email.verified", map[string]any{"user_id": "u1"}); errors.Is(err, workflow.ErrRunNotFound) {
+	// 404
+}
+_ = engine.Approve(ctx, runID, "admin")
+```
+
+### Pause
+
+```go
+func (e *Engine) Pause(runID string) error
+func (e *Engine) Unpause(runID string) error
+func (e *Engine) IsPaused(runID string) bool
+```
+
+Cooperative pause of a live run. `Pause` sets a flag that the engine checks before each top-level step: the current step (including an await) finishes, then the status becomes `paused` and the snapshot is saved. `Unpause` (or `Resume`) lets it continue. Both are idempotent and return errors wrapping `ErrRunNotFound` or `ErrRunNotActive` for runs not executing in this engine. If the run's context ends while paused, the run fails with the context error.
+
+### Resume and checkpoints
+
+```go
+func (e *Engine) Resume(ctx context.Context, stateID string) error
+func (e *Engine) ResumeRun(ctx context.Context, stateID string) (*RunHandle, error)
+func (e *Engine) ResumeFromCheckpoint(ctx context.Context, stateID, checkpoint string) error
+```
+
+`Resume` on a live paused run unpauses it; on a live running run it returns `ErrRunAlreadyRunning`. Otherwise both load the snapshot from the engine's persistence or any registered workflow's (`ErrRunNotFound` if none has it), find the workflow by `WorkflowName` then `WorkflowID` (`workflow not found: <id>`), rebuild compensation handlers, set status `running` and continue asynchronously from `CurrentStep` (or the checkpoint's index; `checkpoint not found: <name>`). `Resume` returns `ErrRunFinished` for `completed` and `compensated` runs and retries `failed` runs from the failed step. Resumed runs get a `Done()` channel, so `GetRun(id).Wait` blocks until they finish. `ResumeRun` returns the handle directly.
+
+### SignalManager
+
+```go
+func NewSignalManager() *SignalManager
+func (sm *SignalManager) Wait(ctx context.Context, signalName string) (any, error)              // broadcast waiter
+func (sm *SignalManager) WaitRun(ctx context.Context, runID, signalName string) (any, error)    // run-scoped, consumes buffered signals
+func (sm *SignalManager) Send(signalName string, data any)                                     // broadcast to Wait and WaitRun waiters
+func (sm *SignalManager) SendTo(runID, signalName string, data any) error                       // run-scoped, buffered
+func (sm *SignalManager) ClearRun(runID string)                                                // drop buffered signals
+```
+
+### ApprovalManager
+
+```go
+func NewApprovalManager() *ApprovalManager
+func (am *ApprovalManager) RequestApproval(stateID string, approvers []string) chan bool
+func (am *ApprovalManager) Approve(stateID, approver string) error
+func (am *ApprovalManager) Reject(stateID, approver, reason string) error
+func (am *ApprovalManager) Cancel(stateID string, ch chan bool)
+func (am *ApprovalManager) GetPending() []*ApprovalRequest
+```
+
+<TypeTable
+  type={{
+    StateID: { type: 'string', description: 'Run ID.' },
+    Approvers: { type: '[]string', description: 'All must approve. An empty list is satisfied by the first Approve call.' },
+    Approved: { type: 'map[string]bool', description: 'Approvals received.' },
+    Rejected: { type: 'bool', description: 'Set by Reject.' },
+    Reason: { type: 'string', description: 'Rejection reason.' },
+    ResponseCh: { type: 'chan bool', description: 'Receives true when all approve, false on reject.' },
+  }}
+/>
+
+## Retries and errors
+
+### RetryPolicy
+
+<TypeTable
+  type={{
+    MaxAttempts: { type: 'int', description: 'Total attempts including the first. Values ≤ 0 mean one attempt.', default: '3' },
+    InitialDelay: { type: 'time.Duration', description: 'Delay before the second attempt.', default: '1s' },
+    MaxDelay: { type: 'time.Duration', description: 'Backoff cap (0 means no cap).', default: '30s' },
+    Multiplier: { type: 'float64', description: 'Backoff factor. Values ≤ 0 mean a constant delay.', default: '2.0' },
+    RetryOn: { type: 'func(error) bool', description: 'Return false to stop retrying an error.' },
+  }}
+/>
+
+```go
+func NewRetryPolicy() *RetryPolicy
+func (p *RetryPolicy) Exponential(initial, max time.Duration) *RetryPolicy
+func (p *RetryPolicy) Attempts(n int) *RetryPolicy
+func (p *RetryPolicy) OnError(filter func(error) bool) *RetryPolicy
+func (p *RetryPolicy) Execute(ctx context.Context, fn func() (any, error)) (any, error)
+```
+
+`Execute` stops immediately on a `FatalError` or when `RetryOn` returns false (returning the error unchanged), waits `RetryAfter` for a `RetryableError`, otherwise the current backoff delay, and finally returns `max retries exceeded after <n> attempt(s): <last error>`, wrapping the last error. Context cancellation during a wait returns `retry aborted after <n> attempt(s): <ctx err> (last error: <err>)`, wrapping both.
+
+### FatalError and RetryableError
+
+```go
+type FatalError struct{ Err error }
+type RetryableError struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func NewFatalError(msg string) error
+func WrapFatal(err error) error                                  // nil stays nil
+func IsFatal(err error) bool                                     // errors.As
+func NewRetryableError(msg string, retryAfter time.Duration) error
+func WrapRetryable(err error, retryAfter time.Duration) error    // nil stays nil
+func IsRetryable(err error) (*RetryableError, bool)              // errors.As
+```
+
+Both types implement `Error()` and `Unwrap()`.
+
+## Persistence
+
+```go
+func NewPersistence(client *redis.Client) *Persistence // github.com/redis/go-redis/v9
+func NewPersistenceWithStore(store StateStore) *Persistence
+func NewMemoryPersistence() *Persistence
+func (p *Persistence) Save(ctx context.Context, state *State) error
+func (p *Persistence) Load(ctx context.Context, id string) (*State, error)
+func (p *Persistence) Exists(ctx context.Context, id string) (bool, error)
+func (p *Persistence) Delete(ctx context.Context, id string) error
+
+type StateStore interface {
+	Save(ctx context.Context, id string, data []byte) error
+	Load(ctx context.Context, id string) ([]byte, error) // error wrapping ErrStateNotFound when missing
+	Delete(ctx context.Context, id string) error
+}
+
+func NewMemoryStore() *MemoryStore // in-process StateStore
+const DefaultPersistenceTTL = 7 * 24 * time.Hour
+```
+
+The Redis store keeps snapshots as JSON under `goflow:workflow:<run id>` with `DefaultPersistenceTTL`. `Save` errors wrap `ErrPersistence`; `Load` returns an error wrapping `ErrStateNotFound` when the snapshot is missing.
+
+```go
+rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+engine := workflow.NewEngine(workflow.NewPersistence(rdb))
+```
+
+<Callout type="info">
+Everything in `Data` and `StepResults` must be JSON-encodable. Compensations are saved as step names and rebuilt on resume. Step functions, hook tokens, buffered signals, approvals, pause flags and streams are never persisted.
+</Callout>
+
+## Durable runs
+
+### RunHandle
+
+```go
+type RunHandle struct {
+	ID string
+}
+
+func (rh *RunHandle) Status(ctx context.Context) (Status, error)
+func (rh *RunHandle) Snapshot(ctx context.Context) (*StateSnapshot, error)
+func (rh *RunHandle) Done() <-chan struct{}
+func (rh *RunHandle) Wait(ctx context.Context) (*StateSnapshot, error)
+func (rh *RunHandle) Readable() <-chan StreamChunk
+func (rh *RunHandle) ReadableContext(ctx context.Context) <-chan StreamChunk
+```
+
+`Snapshot` checks the running state, then finished runs in memory, then persistence (the engine's or any registered workflow's); otherwise it returns an error wrapping `ErrRunNotFound`. `Done` is nil when the run was not started or resumed by this engine, in which case `Wait` returns the current snapshot immediately.
+
+```go
+run := engine.GetRun(runID)
+snap, err := run.Wait(ctx)
+```
+
+### StateSnapshot
+
+Same fields and JSON tags as [`State`](#state).
+
+### Step streams
+
+```go
+type StreamChunk struct {
+	RunID     string    `json:"run_id"`
+	StepName  string    `json:"step_name,omitempty"`
+	Data      any       `json:"data"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+func GetWritable(state *State) *StreamWriter
+func (sw *StreamWriter) Write(stepName string, data any)
+```
+
+```go
+const (
+	DefaultStreamHistoryLimit = 1024 // chunks kept per run
+	DefaultStreamRetainedRuns = 256  // finished runs whose history is kept
+)
+
+func (e *Engine) SetStreamLimits(historyPerRun, retainedRuns int) // values ≤ 0 keep the current setting
+```
+
+`Write` appends to the run's history without blocking the step. `Readable` and `ReadableContext` replay the retained history in order, then deliver live chunks, and close the channel when the run ends; for an unknown run (or one whose history was evicted) the channel is closed immediately. `ReadableContext` also removes the subscription and closes the channel when `ctx` ends; with `Readable`, read until the channel closes. History keeps the last `DefaultStreamHistoryLimit` chunks per run (a subscriber further behind skips the dropped chunks) and the histories of the last `DefaultStreamRetainedRuns` finished runs. A `StreamWriter` from a state with no engine is a no-op.
+
+```go
+workflow.GetWritable(st).Write("import", map[string]any{"rows": 1200})
+```
+
+### Hooks
+
+```go
+func NewHookManager() *HookManager
+func (hm *HookManager) Create(customToken ...string) (string, <-chan any)
+func (hm *HookManager) Resume(token string, payload any) error
+func (hm *HookManager) Exists(token string) bool
+func (hm *HookManager) Cancel(token string)
+
+func DefineHook[T any](name string, validator ...func(T) error) *HookDef[T]
+func (d *HookDef[T]) Create(engine *Engine, customToken ...string) *HookHandle[T]
+func (d *HookDef[T]) Resume(engine *Engine, token string, payload T) error
+func (h *HookHandle[T]) Await(ctx context.Context) (T, error)
+
+func (e *Engine) ResumeHook(token string, payload any) error
+func (e *Engine) ResumeHookJSON(token string, body []byte) error
+func (e *Engine) HookExists(token string) bool
+```
+
+<TypeTable
+  type={{
+    'HookDef.Name': { type: 'string', description: 'Descriptive name.' },
+    'HookDef.Validate': { type: 'func(T) error', description: 'Run on every resume path (HookDef.Resume, Engine.ResumeHook, Engine.ResumeHookJSON); failure returns "workflow: hook validation failed: <err>".' },
+    'HookHandle.Token': { type: 'string', description: '32 hex characters, or the custom token passed to Create.' },
+  }}
+/>
+
+A token created by `HookDef.Create` remembers its definition. `Engine.ResumeHook` converts the payload to `T` (directly, or by a JSON round trip) and `Engine.ResumeHookJSON` decodes the raw body into `T`; both then run the validator. Decoding and validation failures return an error wrapping `ErrHookValidation` and leave the token open. Unknown or used tokens return an error wrapping `ErrHookNotFound` (`workflow: hook token not found or already resumed: "<token>"`). A standalone `HookManager` token accepts any payload (a `json.RawMessage` is decoded into `any`). `Await` returns the payload directly when it is already a `T`, otherwise JSON round-trips it (`workflow: failed to encode hook payload` / `failed to decode hook payload`), and cancels the token when `ctx` ends.
+
+```go
+hook := approvalHook.Create(engine)
+decision, err := hook.Await(ctx)
+```
+
+### Webhooks
+
+```go
+func (e *Engine) CreateWebhook(baseURL ...string) *WebhookHandle
+func (wh *WebhookHandle) Await(ctx context.Context) (*WebhookRequest, error)
+func (e *Engine) ResumeWebhook(token string, req *WebhookRequest) error
+func (e *Engine) WebhookHTTPHandler() http.Handler
+func (wr *WebhookRequest) JSON(target any) error
+```
+
+<TypeTable
+  type={{
+    'WebhookHandle.Token': { type: 'string', description: 'Hook token.' },
+    'WebhookHandle.URL': { type: 'string', description: 'baseURL + "/.well-known/workflow/v1/webhook/" + Token.' },
+    'WebhookRequest.Method': { type: 'string', description: 'JSON "method".' },
+    'WebhookRequest.Headers': { type: 'map[string][]string', description: 'JSON "headers".' },
+    'WebhookRequest.Query': { type: 'url.Values', description: 'JSON "query".' },
+    'WebhookRequest.Body': { type: '[]byte', description: 'Raw body. JSON "body".' },
+  }}
+/>
+
+`WebhookHTTPHandler` serves `/.well-known/workflow/v1/webhook/{token}` for any method: 200 `{"ok":true}`, 400 on a missing token, 404 on an unknown token. Webhook tokens only accept a `*WebhookRequest`: `ResumeHook` with any other payload returns `ErrHookValidation`.
+
+```go
+wh := engine.CreateWebhook("https://api.example.com")
+req, err := wh.Await(ctx)
+```
+
+## Cron
+
+### Cron scheduler
+
+```go
+func NewCron(engine *Engine) *Cron
+func (c *Cron) Add(id, workflowName, expression string, input map[string]any) error
+func (c *Cron) Remove(id string)
+func (c *Cron) Enable(id string)
+func (c *Cron) Disable(id string)
+func (c *Cron) List() []*Schedule
+func (c *Cron) Start(ctx context.Context)
+func (c *Cron) Stop()
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Add` | Parses the expression (`invalid cron expression: <err>`; expressions that never match are rejected), computes `NextRun`, enables the schedule. `@every` schedules are anchored at this moment. An existing `id` is replaced. |
+| `Enable` / `Disable` | Toggle; `Enable` recomputes `NextRun` from now (re-anchoring `@every`). Unknown IDs are ignored. |
+| `List` | Copies of the schedules, unordered. |
+| `Start` | Starts a goroutine that checks schedules every second until `Stop` or `ctx` ends. No-op if already running. |
+| `Stop` | Stops the goroutine; `Start` can be called again. |
+
+Due schedules start `engine.Start(ctx, workflowName, input)` with a copy of `Input` plus `_cron_schedule_id` and `_cron_triggered_at` (a `time.Time`). Start errors are printed to stdout. Times use the local time zone. A schedule whose `NextRun` is the zero time never fires.
+
+```go
+cron := workflow.NewCron(engine)
+_ = cron.Add("nightly-report", "report", workflow.At(2, 30), map[string]any{"team": "core"})
+_ = cron.Add("sync", "sync-crm", workflow.Every(15*time.Minute), nil)
+cron.Start(ctx)
+defer cron.Stop()
+```
+
+### Schedule
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Schedule ID.' },
+    WorkflowName: { type: 'string', description: 'Registered workflow name.' },
+    Expression: { type: 'string', description: 'Original expression.' },
+    Input: { type: 'map[string]any', description: 'Base input for each run.' },
+    Enabled: { type: 'bool', description: 'Whether the schedule fires.' },
+    LastRun: { type: 'time.Time', description: 'Last trigger time.' },
+    NextRun: { type: 'time.Time', description: 'Next trigger time.' },
+  }}
+/>
+
+### Expressions
+
+```go
+func ParseCron(expression string) (*CronExpression, error)
+func (c *CronExpression) Next(from time.Time) time.Time
+func (c *CronExpression) Interval() time.Duration // @every interval, 0 for calendar expressions
+```
+
+Five fields: `minute hour day-of-month month day-of-week` (0–59, 0–23, 1–31, 1–12, 0–7 with Sunday = 0 or 7). Each field accepts `*`, `n`, `a-b`, steps `*/n`, `a-b/n` and `a/n` (from `a` to the field maximum), and comma lists of these. Months accept `JAN`–`DEC` and days of week `SUN`–`SAT`, case-insensitively. `?`, `L`, `W`, `#` and seconds are not supported.
+
+Day matching follows standard cron: when both day-of-month and day-of-week are restricted (neither covers its full range), a day matches if **either** matches; otherwise both must match. `0 9 1 * MON` runs on the 1st of every month and on every Monday. Expressions that can never match, such as `0 0 30 2 *`, are rejected with `expression never matches: ...`.
+
+| Macro | Equivalent |
+| --- | --- |
+| `@yearly`, `@annually` | `0 0 1 1 *` |
+| `@monthly` | `0 0 1 * *` |
+| `@weekly` | `0 0 * * 0` |
+| `@daily`, `@midnight` | `0 0 * * *` |
+| `@hourly` | `0 * * * *` |
+| `@every <duration>` | see below |
+
+`@every` takes any Go duration of at least `1s` and is an exact interval: `Cron` anchors it at the time the schedule is added or enabled and fires every interval after that (missed ticks are skipped, keeping the same grid). `@every 90m` runs every 90 minutes.
+
+`Next` returns the first matching minute after `from`, in `from`'s location (searching up to nine years, enough for `0 0 29 2 *`), or the zero time if none. Times skipped by a daylight-saving change are not matched. For `@every`, `Next(from)` is `from + interval`.
+
+### Helpers
+
+```go
+func Every(duration time.Duration) string // "@every " + duration.String(); exact interval
+func At(hour, minute int) string          // "<minute> <hour> * * *"
+func Daily() string                       // "@daily"
+func Hourly() string                      // "@hourly"
+func Weekly() string                      // "@weekly"
+func Monthly() string                     // "@monthly"
+func Weekdays(hour, minute int) string    // "<minute> <hour> * * 1-5"
+func Weekends(hour, minute int) string    // "<minute> <hour> * * 0,6"
+```
+
+## HTTP and JS
+
+The API server takes an engine through `api.Config{Engine: engine}`:
+
+| Go | REST | JS SDK |
+| --- | --- | --- |
+| `Engine.Start` | `POST /api/workflows/{name}/start` | `client.workflow(name).start(input)` |
+| run record | `GET /api/workflows`, `GET /api/workflows/{runId}` | `client.listWorkflows()`, `client.workflow(runId).status()` |
+| `Engine.Pause` | `POST /api/workflows/{runId}/pause` | |
+| `Engine.Resume` (unpauses live runs) | `POST /api/workflows/{runId}/resume` | `client.workflow(runId).resume()` |
+| `Engine.SendSignalTo` | `POST /api/workflows/{runId}/signal` | `client.workflow(runId).signal(name, data)` |
+| `RunHandle.ReadableContext` | `GET /api/workflows/{runId}/stream` (SSE) | `client.workflow(runId).stream()` |
+| `Engine.ResumeHookJSON` | `POST /api/workflows/hooks/{token}` | `client.resumeWorkflowHook(token, payload)` |
+| `WebhookHTTPHandler` | `/.well-known/workflow/v1/webhook/{token}` | `client.triggerWorkflowWebhook(token, payload, headers?)` |
+
+See the [REST reference](/docs/api/rest) and the [JS SDK workflows guide](/docs/sdk/workflows).
+
+<Cards>
+  <Card title="Workflows guide" href="/docs/guide/workflows" description="Build multi-step workflows." />
+  <Card title="Durable Workflows" href="/docs/guide/durable-workflows" description="Run handles, hooks, webhooks and streams." />
+  <Card title="Cron playground" href="/docs/playground/cron" description="Try cron expressions interactively." />
+</Cards>

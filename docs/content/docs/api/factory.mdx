@@ -1,0 +1,278 @@
+---
+title: Factory API
+description: REST endpoints, server-sent events, objects and the Go API of GoFlow Factory (pkg/factory).
+icon: Factory
+---
+
+GoFlow Factory is served under `/api/factory`. Every request and response body is JSON; errors are `{"error": "...", "code": "..."}`; times are RFC 3339; ids are strings. See the [Factory guide](/docs/guide/factory) for the concepts.
+
+## Endpoints
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| `GET` | `/v1/projects` | | `{"projects": [Project]}` |
+| `POST` | `/v1/projects` | `{key, name, description, repo, settings}` | `201` Project |
+| `GET` | `/v1/projects/{id}` | | Project |
+| `PATCH` | `/v1/projects/{id}` | `{name?, description?, repo?, settings?: {checks?, auto_merge_tiers?, shell_allow?, model?, simulated?}}` | Project |
+| `DELETE` | `/v1/projects/{id}` | | `204`; `409` while a mission is not merged or cancelled |
+| `GET` | `/v1/projects/{id}/work-orders?status=&q=` | | `{"work_orders": [WorkOrder]}` |
+| `POST` | `/v1/projects/{id}/work-orders` | `{title, description, acceptance_criteria, risk_tier, priority, labels, status, assignee, created_by}` | `201` WorkOrder |
+| `GET` | `/v1/work-orders/{id}` | | WorkOrder |
+| `PATCH` | `/v1/work-orders/{id}` | any WorkOrder field, plus `status` and `blocked_reason` | WorkOrder |
+| `POST` | `/v1/work-orders/{id}/start` | | `201 {"mission": Mission}` |
+| `GET` | `/v1/missions?project_id=&status=&work_order_id=` | | `{"missions": [Mission]}`, newest first |
+| `GET` | `/v1/missions/{id}` | | Mission |
+| `POST` | `/v1/missions/{id}/cancel` | `{reason?}` | Mission |
+| `POST` | `/v1/missions/{id}/retry` | | Mission |
+| `GET` | `/v1/receipts/{id}` | | Receipt |
+| `POST` | `/v1/receipts/verify` | `{receipt, head_sha?}` | `{"valid": bool, "reason": string}` |
+| `GET` | `/v1/keys` | | `{public_key, key_id, algorithm, public_key_pem}` |
+| `GET` | `/v1/approvals?status=pending` | | `{"approvals": [Approval]}` |
+| `GET` | `/v1/approvals/{id}` | | Approval |
+| `POST` | `/v1/approvals/{id}/approve` | `{comment, decided_by}` | Approval |
+| `POST` | `/v1/approvals/{id}/reject` | `{comment, decided_by}` | Approval |
+| `GET` | `/v1/stats` | | Stats |
+| `GET` | `/v1/events?project_id=&mission_id=&work_order_id=` | | server-sent events |
+
+`status` filters accept several values separated by commas (`?status=blocked,awaiting_review`); `q` matches a work order's key, title, description and labels.
+
+### Status codes
+
+| Code | `code` | When |
+| --- | --- | --- |
+| `400` | `invalid_request` | Malformed JSON, a missing or invalid field (a key, a tier, a check), `blocked` without a reason, an approval without `decided_by` |
+| `403` | `forbidden` | A move the state table reserves for the system, or an approval by something that is not a person (`agent:…`, `system`, `…[bot]`) |
+| `404` | `not_found` | Unknown id or route |
+| `409` | `invalid_transition` | A move outside the state table, starting a work order that is not `approved` or `ready`, cancelling a merged mission, retrying one that is not `blocked` or `changes_requested` |
+| `409` | `not_assigned_to_factory`, `provider_unavailable`, `receipt_not_pass`, `receipt_stale`, `receipt_unverified`, `conflict` | Starting work assigned to a person or with no model, approving a receipt that did not pass or is not the mission's current one, editing a work order a mission holds, a taken project key |
+
+## Objects
+
+### Project
+
+```json
+{
+  "id": "01a2…", "key": "GF", "name": "GoFlow", "description": "",
+  "repo": { "provider": "local", "path": "/src/goflow", "default_branch": "main" },
+  "settings": {
+    "checks": [{ "name": "test", "command": "go test ./...", "timeout_seconds": 600 }],
+    "auto_merge_tiers": ["t0", "t1", "t2"],
+    "shell_allow": ["go"],
+    "model": "anthropic/claude-opus-5-5",
+    "simulated": false
+  },
+  "created_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-07T10:00:00Z"
+}
+```
+
+`repo.provider` is `github` (with `owner` and `name`) or `local` (with `path`, which must be a git repository). `key` is 2–10 capital letters or digits; it never changes. `auto_merge_tiers` may not contain `t3`.
+
+### WorkOrder
+
+```json
+{
+  "id": "01a2…", "key": "GF-12", "project_id": "01a2…",
+  "title": "Add a status page", "description": "…",
+  "acceptance_criteria": ["The page shows the build status"],
+  "risk_tier": "t1", "priority": "normal", "labels": ["ui"],
+  "status": "in_mission", "blocked_reason": "", "blocked_from_status": "",
+  "assignee": { "type": "agent", "id": "factory" },
+  "mission_ids": ["01a2…"], "created_by": "pat",
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+`risk_tier` is `t0`–`t3` (default `t2`); `priority` is `critical`, `high`, `normal` (default) or `low`; `assignee.type` is `agent` (the factory; the default) or `person`. `status`: `new`, `approved`, `ready`, `planning`, `in_mission`, `in_review`, `done`, `blocked`, `cancelled`. A person may move `new` ↔ `approved` ↔ `ready`, block (with `blocked_reason`) and unblock (back to `blocked_from_status`), cancel and reopen; `planning`, `in_mission`, `in_review` and `done` are the mission's moves. Title, description, criteria, tier, labels and assignee are fixed while a mission holds the work order.
+
+### Mission
+
+```json
+{
+  "id": "01a2…", "key": "GF-M3", "project_id": "01a2…", "work_order_id": "01a2…",
+  "status": "awaiting_review", "blocked_reason": "", "risk_tier": "t3",
+  "attempt": 1, "qa_failures": 0,
+  "branch": "factory/GF-12-1", "base_sha": "…", "head_sha": "8d41…",
+  "pr": { "number": 42, "url": "https://github.com/acme/app/pull/42" },
+  "stages": [
+    { "name": "plan", "status": "passed", "attempts": 1, "role": "sa",
+      "started_at": "…", "finished_at": "…", "summary": "…", "error": "",
+      "trace_id": "4bf9…", "span_id": "00f0…" }
+  ],
+  "receipt_id": "01a2…",
+  "merge_decision": { "tier": "t3", "decision": "needs_approval", "reason": "t3 work needs one person's review of the receipt and the diff", "mismatches": [], "decided_at": "…" },
+  "merge_sha": "", "run_id": "factory.mission-…", "trace_id": "4bf9…",
+  "usage": { "tokens_in": 18230, "tokens_out": 2104 },
+  "plan": { "summary": "…", "steps": ["…"], "files": ["…"] },
+  "workspace": "/srv/goflow/.goflow/factory/workspaces/GF/gf-m3",
+  "created_at": "…", "updated_at": "…", "finished_at": null
+}
+```
+
+| Field | Values |
+| --- | --- |
+| `status` | `draft`, `planning`, `in_progress`, `awaiting_review`, `changes_requested`, `merge_queued`, `merged`, `blocked`, `cancelled` |
+| `stages[].name` | `plan`, `implement`, `validate`, `critic`, `qa`, `merge`, in that order |
+| `stages[].status` | `pending`, `running`, `passed`, `failed`, `error`, `skipped`, `waiting`, `cancelled` |
+| `stages[].role` | `sa`, `dev` or `fixer`, `acceptance`, `critic`, `gate`, `system` |
+| `merge_decision.decision` | `auto_merge`, `needs_approval`, `blocked` |
+| `merge_decision.mismatches` | `receipt_missing`, `receipt_not_pass`, `receipt_stale`, `receipt_unverified`, `tier_above_max`, `review_rejected`, `tier_invalid` |
+| `blocked_reason` | starts with `qa_retries_exhausted`, `stage_error`, `merge_denied`, `merge_failed`, `main_conflict`, `worker_restarted` or `worker_stopped` |
+
+`attempt` counts runs of the mission (a retry adds one); `qa_failures` counts failed build attempts in the current run.
+
+### Receipt
+
+```json
+{
+  "id": "01a2…", "mission_id": "01a2…", "repo": "acme/app", "branch": "factory/GF-12-1",
+  "head_sha": "8d41e07c2b9a6f5e4d3c2b1a0f9e8d7c6b5a4f3e",
+  "checks": [{ "name": "test", "status": "pass", "duration_ms": 1520, "output_tail": "…" }],
+  "verdict": "pass", "created_at": "2026-12-07T10:00:00Z",
+  "key_id": "goflow-qa:5d0c3f2e1b4a6978", "signature": "base64…"
+}
+```
+
+`checks[].status` is `pass`, `fail`, `error` or `skipped`; `verdict` is `pass` or `fail`. The signature is Ed25519 (standard base64) over `goflow-qa-receipt-v1\n` + the canonical JSON of every field but `signature`. Verification checks, in order: required fields; the key id (recomputed from the public key); the signature; then, when a head is given or the mission is known, that `head_sha` is exactly that head. Failure reasons start with `receipt_malformed`, `receipt_unknown_key`, `receipt_signature_invalid` or `receipt_stale`.
+
+### Approval
+
+```json
+{
+  "id": "01a2…", "mission_id": "01a2…", "project_id": "01a2…", "work_order_id": "01a2…",
+  "kind": "merge_t3", "status": "pending", "requested_at": "…",
+  "decided_by": "", "decided_at": null, "comment": "",
+  "receipt_id": "01a2…", "head_sha": "8d41…"
+}
+```
+
+`status` is `pending`, `approved`, `rejected`, or `cancelled` (the mission was cancelled or retried; nobody decided it). An approval is accepted only while the mission is `awaiting_review` and the approval's receipt is the mission's current, passing, verified receipt at the current head. Rejecting moves the mission to `changes_requested`.
+
+### Stats
+
+```json
+{
+  "work_orders": { "approved": 3, "in_mission": 1, "done": 12 },
+  "missions": { "in_progress": 1, "awaiting_review": 1, "merged": 12, "blocked": 2 },
+  "pending_approvals": 1,
+  "merged_last_24h": 2, "merged_last_7d": 9, "throughput_per_day_7d": 1.29,
+  "generated_at": "…"
+}
+```
+
+### Events
+
+`GET /v1/events` is a server-sent event stream. Each message is unnamed (so `EventSource.onmessage` receives all of them), has the event's sequence number as `id`, and its `data` is:
+
+```json
+{ "seq": 41, "type": "mission.updated", "at": "…", "project_id": "…", "work_order_id": "…", "mission_id": "…", "data": { } }
+```
+
+| `type` | `data` |
+| --- | --- |
+| `project.created`, `project.updated` | Project |
+| `project.deleted` | `{id, key}` |
+| `work_order.created`, `work_order.updated` | WorkOrder |
+| `mission.created`, `mission.updated` | Mission (every status and stage change) |
+| `receipt.issued` | Receipt |
+| `merge.decided` | the mission's `merge_decision` |
+| `approval.requested`, `approval.decided` | Approval |
+
+A comment line (`: ping`) is sent every 15 seconds. A client that falls more than 256 events behind loses events; re-read state over REST after reconnecting.
+
+## Go API
+
+```go
+import "github.com/nuulab/goflow/pkg/factory"
+
+f, err := factory.New(factory.Config{Store: store, Engine: engine, Gateway: gw})
+err = f.Start(ctx)          // reconciles missions left by a previous process
+defer f.Close()             // stops running missions, closes subscriptions
+
+h := factory.Handler(f)     // mount at /api/factory (with or without StripPrefix)
+```
+
+### Factory methods
+
+```go
+// Projects
+func (f *Factory) CreateProject(ctx context.Context, in ProjectInput) (*Project, error)
+func (f *Factory) GetProject(ctx context.Context, id string) (*Project, error)
+func (f *Factory) ListProjects(ctx context.Context) ([]*Project, error)
+func (f *Factory) UpdateProject(ctx context.Context, id string, patch ProjectPatch) (*Project, error)
+func (f *Factory) DeleteProject(ctx context.Context, id string) error
+
+// Work orders
+func (f *Factory) CreateWorkOrder(ctx context.Context, projectID string, in WorkOrderInput) (*WorkOrder, error)
+func (f *Factory) GetWorkOrder(ctx context.Context, id string) (*WorkOrder, error)
+func (f *Factory) ListWorkOrders(ctx context.Context, projectID string, filter WorkOrderFilter) ([]*WorkOrder, error)
+func (f *Factory) UpdateWorkOrder(ctx context.Context, id string, patch WorkOrderPatch) (*WorkOrder, error)
+func (f *Factory) StartWorkOrder(ctx context.Context, workOrderID string) (*Mission, error)
+
+// Missions
+func (f *Factory) GetMission(ctx context.Context, id string) (*Mission, error)
+func (f *Factory) ListMissions(ctx context.Context, filter MissionFilter) ([]*Mission, error)
+func (f *Factory) CancelMission(ctx context.Context, id, reason string) (*Mission, error)
+func (f *Factory) RetryMission(ctx context.Context, id string) (*Mission, error)
+func (f *Factory) Wait(ctx context.Context, missionID string) error // until the current run ends
+
+// Receipts, keys, approvals, stats, events
+func (f *Factory) GetReceipt(ctx context.Context, id string) (*Receipt, error)
+func (f *Factory) VerifyReceipt(ctx context.Context, r *Receipt, headSHA string) VerifyResult
+func (f *Factory) PublicKey() KeyInfo
+func (f *Factory) ListApprovals(ctx context.Context, status string) ([]*Approval, error)
+func (f *Factory) GetApproval(ctx context.Context, id string) (*Approval, error)
+func (f *Factory) ApproveApproval(ctx context.Context, id string, d ApprovalDecision) (*Approval, error)
+func (f *Factory) RejectApproval(ctx context.Context, id string, d ApprovalDecision) (*Approval, error)
+func (f *Factory) Stats(ctx context.Context) (*Stats, error)
+func (f *Factory) Subscribe(filter EventFilter) (<-chan Event, func())
+```
+
+Errors wrap `ErrNotFound`, `ErrValidation`, `ErrForbidden`, `ErrInvalidTransition` or `ErrConflict`; test with `errors.Is`.
+
+### Building blocks
+
+```go
+// Stores
+func NewMemoryStore() Store
+func NewFileStore(dir string) (Store, error)
+
+// Receipts
+func LoadOrCreateSigner(path string) (*Signer, error)
+func NewSigner(priv ed25519.PrivateKey) *Signer
+func (s *Signer) Sign(r *Receipt) error
+func (s *Signer) Verify(r *Receipt) error                  // signature and key
+func (s *Signer) VerifyFor(r *Receipt, headSHA string) error // and the exact head
+func VerifyReceipt(r *Receipt, pub ed25519.PublicKey) error  // offline
+func ReceiptStatement(r *Receipt) ([]byte, error)            // the signed bytes
+func CanonicalJSON(v any) ([]byte, error)
+func KeyIDFor(pub ed25519.PublicKey) string
+
+// The merge decision (pure)
+func DecideMerge(in MergeInput) MergeVerdict
+
+// State machines
+func CheckWorkOrderTransition(from, to WorkOrderStatus, actor ActorKind) error
+func CheckMissionTransition(from, to MissionStatus, actor ActorKind) error
+
+// GitHub
+type GitHubClient struct{ BaseURL string; Token func(context.Context) (string, error); HTTP *http.Client }
+func (c *GitHubClient) EnsurePullRequest(ctx context.Context, owner, name, head, base, title, body string) (*PullRequest, error)
+func (c *GitHubClient) SetStatus(ctx context.Context, owner, name, sha, state, description, targetURL string) error
+func (c *GitHubClient) Comment(ctx context.Context, owner, name string, number int, body string) error
+func (c *GitHubClient) Merge(ctx context.Context, owner, name string, number int, sha, title, message string) (string, error)
+
+// Simulated mode
+type SimLLM struct{ /* … */ } // core.ToolLLM; Factory.SimulatedModel() returns the factory's
+```
+
+<TypeTable
+  type={{
+    'MergeInput.Tier': { type: 'RiskTier', description: 'The mission tier (the work order\'s).' },
+    'MergeInput.AutoMergeTiers': { type: '[]RiskTier', description: 'The project\'s auto-merge tiers; nil means t0–t2.' },
+    'MergeInput.HeadSHA': { type: 'string', description: 'The branch head now.' },
+    'MergeInput.Receipt': { type: '*Receipt', description: 'The current receipt, nil when none.' },
+    'MergeInput.ReceiptErr': { type: 'error', description: 'The result of verifying the receipt\'s signature.' },
+    'MergeInput.Approval': { type: '*Approval', description: 'The t3 approval for this receipt, if any.' },
+    'MergeVerdict.Permit': { type: 'bool', description: 'True only for auto_merge, or needs_approval with one person\'s approval of this exact receipt and head.' },
+  }}
+/>

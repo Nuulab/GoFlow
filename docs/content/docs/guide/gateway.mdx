@@ -1,0 +1,246 @@
+---
+title: AI Gateway
+description: Route "provider/model" specs across OpenAI, Anthropic, Gemini and the Vercel AI Gateway with ordered failover, cooldowns and live provider stats.
+icon: Route
+---
+
+`pkg/gateway` turns a model spec such as `openai/gpt-4o` into a `core.LLM` that picks a provider, fails over to the next candidate on error and records latency, token and cost stats. The routed model also implements `core.ToolLLM`, `core.ToolStreamer` and `core.Embedder`, so it works with everything in [`pkg/ai`](/docs/guide/ai-sdk), agents and workflows.
+
+## Quick start
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nuulab/goflow/pkg/ai"
+	"github.com/nuulab/goflow/pkg/gateway"
+)
+
+func main() {
+	gw := gateway.NewFromEnv() // registers every provider with an API key in the environment
+
+	model := gw.Model("openai/gpt-4o", gateway.RoutingOptions{
+		Fallbacks: []string{"anthropic/claude-sonnet-5-5", "google/gemini-3-flash-preview"},
+	})
+
+	res, err := ai.GenerateText(context.Background(), ai.GenerateTextRequest{
+		Model:  model,
+		Prompt: "Summarize the CAP theorem in two sentences.",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(res.Text)
+
+	for name, st := range gw.Stats() {
+		fmt.Printf("%s: %d ok / %d failed, %.0fms avg\n", name, st.Successes, st.Failures, st.AvgLatencyMs)
+	}
+}
+```
+
+<GatewaySimulator />
+
+## How a request is routed
+
+<Mermaid
+  chart={`flowchart TD
+  S["Model('openai/gpt-4o') + Fallbacks"] --> P[ParseModelID per spec]
+  P --> C[Build candidates]
+  C --> B{BYOKKey set?}
+  B -->|yes| K1[BYOK key, then platform key if AllowBYOKFallback]
+  B -->|no| K2[platform APIKey]
+  K1 --> V[+ vercel proxy candidate if registered]
+  K2 --> V
+  V --> O[Order, else Sort, else Priority + name]
+  O --> CD[Providers in cooldown moved last]
+  CD --> T[Try each candidate in turn]
+  T -->|success| R[Record stats, return]
+  T -->|error| N[Record failure, start cooldown, next]
+  N --> T`}
+/>
+
+1. **Specs.** The primary spec plus `Fallbacks`, in that order. `ParseModelID` splits on the first `/`; provider names are lower-cased and `gemini` is normalized to `google`.
+2. **Candidates.** For a `provider/model` spec, a candidate is added only if that provider is registered and allowed by `Only`. A provider with a `BYOKKey` contributes its BYOK key first and, when `AllowBYOKFallback` is on, its platform `APIKey` second. If a provider named `vercel` is registered, the full spec (for example `openai/gpt-4o`) is also added as a Vercel AI Gateway candidate after the direct provider.
+3. **Default model.** `""`, `"default"` or `"<provider>/default"` resolve to each provider's default model (see below); the literal string `default` is never sent upstream. A bare `"default"` produces one candidate per provider that has a default.
+4. **Bare model names** (no `/`). Names from a known family go to the provider that owns it (`claude-*` → `anthropic`, `gpt-*`, `o1…o9*`, `text-embedding-*` → `openai`, `gemini-*` → `google`) plus the Vercel candidate. Names a provider declares in `DefaultModels` (for example `"fast"`) go to those providers, mapped to their concrete model. Any other bare name produces one candidate per registered provider.
+5. **Ordering.** Candidates are ordered within each spec, so fallbacks always come after the primary spec. `Order` ranks providers by name (unlisted providers after the listed ones), then `Sort`: `cost` (lowest `CostPer1K`), `latency` (lowest average latency; untried providers count as 0ms) or `uptime` (highest success ratio; untried providers count as 100%). Ties, and every bare or default spec, fall back to `Priority` (higher first) and then provider name, so the order is deterministic. For a `provider/model` spec without `Order` or `Sort`, the named provider stays ahead of the Vercel candidate.
+6. **Cooldowns.** Candidates whose provider is cooling down are tried last, not skipped.
+7. **Failover.** Each candidate gets a fresh client from its `Factory`. The first success wins; if all fail you get `gateway: all providers failed for "<spec>": …` with every error joined.
+
+<Callout type="info">
+Failover happens when a call returns an error. For `Stream`, `StreamChat` and `StreamWithTools` that means only errors while opening the stream; a stream that breaks midway is not retried on another provider.
+</Callout>
+
+## Configuring providers
+
+Build a gateway explicitly with `gateway.New`:
+
+```go title="gateway.go"
+gw := gateway.New(gateway.Config{
+	Providers: []gateway.ProviderConfig{
+		{Name: "openai", APIKey: os.Getenv("OPENAI_API_KEY"), CostPer1K: 0.005},
+		{Name: "anthropic", APIKey: os.Getenv("ANTHROPIC_API_KEY"), CostPer1K: 0.008},
+		{Name: "google", APIKey: os.Getenv("GEMINI_API_KEY"), CostPer1K: 0.001},
+	},
+	Routing: gateway.RoutingOptions{
+		Sort:      gateway.SortCost,
+		Fallbacks: []string{"anthropic/claude-sonnet-5-5"},
+	},
+	CooldownDuration: 30 * time.Second,
+})
+```
+
+Providers named `openai`, `vercel`, `anthropic`, `google` or `gemini` get a default `Factory` that builds the matching client with the requested model and the optional `BaseURL`, and `openai`, `vercel` and `google` also get a default `EmbedderFactory`. Any other name needs its own `Factory`, otherwise the candidate is skipped:
+
+```go title="custom.go"
+gw.RegisterProvider(gateway.ProviderConfig{
+	Name:      "groq",
+	APIKey:    os.Getenv("GROQ_API_KEY"),
+	CostPer1K: 0.0006,
+	Factory: func(model, key string) core.LLM {
+		return openai.New(key,
+			openai.WithBaseURL("https://api.groq.com/openai/v1"),
+			openai.WithModel(model))
+	},
+})
+
+model := gw.Model("groq/llama-3.3-70b-versatile")
+```
+
+`RegisterProvider` replaces an existing provider with the same normalized name and keeps its stats.
+
+`gateway.New` also registers a `vercel` provider when `Config.GatewayAPIKey` is set (unless `Providers` already has one), using `Config.GatewayURL` or `DefaultVercelGatewayURL`. It gets `Priority: -10`, so direct providers are preferred for bare and default specs.
+
+### Default models and aliases
+
+`DefaultModels` maps aliases to concrete models per provider. The key `"default"` sets the chat model used for `""` / `"default"`, `"embedding"` sets the default embedding model, and any other key maps a bare model name:
+
+```go
+gw.RegisterProvider(gateway.ProviderConfig{
+	Name:     "openai",
+	APIKey:   key,
+	Priority: 10, // tried first for bare and default specs
+	DefaultModels: map[string]string{
+		"default":   "gpt-4o",
+		"embedding": "text-embedding-3-large",
+		"fast":      "gpt-4o-mini",
+	},
+})
+
+gw.Model("")      // openai/gpt-4o, then other providers' defaults by priority
+gw.Model("fast")  // openai/gpt-4o-mini
+```
+
+Without an entry, `"default"` uses the provider package defaults: `openai.DefaultModel`, `anthropic.DefaultModel` (`claude-sonnet-5-5`), `gemini.DefaultModel`, and `openai/<openai default>` for `vercel`. Helpers:
+
+| Call | Returns |
+| --- | --- |
+| `gateway.IsDefaultModel(spec)` | true for `""`, `"default"` and `"<provider>/default"` |
+| `gw.DefaultModel(provider)` | the provider's default chat model |
+| `gw.DefaultEmbeddingModel(provider)` | the provider's default embedding model, `""` if it has none |
+| `gw.ResolveModel(spec)` | the first `(provider, model)` the gateway would try |
+| `gw.Model(spec).Candidates()` | every `(provider, model, byok)` attempt in order |
+
+### Bring your own key
+
+Set `BYOKKey` to try a customer's key before your platform key:
+
+```go
+gw.RegisterProvider(gateway.ProviderConfig{
+	Name:    "openai",
+	APIKey:  platformKey,  // used second, only with AllowBYOKFallback
+	BYOKKey: customerKey,  // tried first
+})
+model := gw.Model("openai/gpt-4o", gateway.RoutingOptions{AllowBYOKFallback: true})
+```
+
+### Per-call routing overrides
+
+`Model(spec, overrides...)` starts from the gateway's default `Routing` and replaces only the fields you set: non-empty `Order`, `Only`, `Sort`, `Fallbacks`, and `AllowBYOKFallback` when true (an override cannot turn it off).
+
+```go
+// Only Anthropic or Google, cheapest first
+model := gw.Model("anthropic/claude-sonnet-5-5", gateway.RoutingOptions{
+	Only:      []string{"anthropic", "google"},
+	Sort:      gateway.SortCost,
+	Fallbacks: []string{"google/gemini-3-flash-preview"},
+})
+```
+
+## Embeddings
+
+`gw.EmbeddingModel(spec, overrides...)` returns a `*RoutedModel` that implements `core.Embedder` and `core.UsageEmbedder` with the same routing, failover and stats as chat calls. Providers without embedding support (Anthropic) are skipped without counting as failures.
+
+```go
+emb := gw.EmbeddingModel("openai/text-embedding-3-small") // or "" for each provider's default
+res, err := ai.EmbedMany(ctx, ai.EmbedManyRequest{Model: emb, Values: docs})
+fmt.Println(res.Provider, res.Model, res.Usage.TotalTokens)
+```
+
+A chat model from `gw.Model(...)` can embed too: it uses each provider's default embedding model unless the model spec itself names an embedding model.
+
+## Stats and cooldowns
+
+Every attempt updates the provider's `ProviderStats`:
+
+- `Requests`, `Successes`, `Failures`, `LastError`, `LastUpdated`.
+- `AvgLatencyMs`: the first success sets it, later successes use an exponential moving average (`0.8 × old + 0.2 × new`).
+- `TotalTokens` and `EstimatedCostUSD` (`tokens / 1000 × CostPer1K`), for every call whose provider reports usage: `Generate` and `GenerateChat` go through `GenerateWithTools` when the client supports it, streams add their tokens when the final event arrives, and embeddings add the usage OpenAI returns (Gemini embeddings report none).
+- On failure with `CooldownDuration > 0`, `CooldownUntil` is set to now plus the cooldown. A success clears it.
+
+`gw.Stats()` returns a snapshot map keyed by provider. `gw.Providers()` returns `[]ProviderSummary` in default routing order (priority, then name), with `HasBYOK` instead of the key itself plus `DefaultModel` and `DefaultEmbeddingModel`.
+
+## Environment variables
+
+`gateway.NewFromEnv()` registers providers from these variables. It enables `AllowBYOKFallback` and leaves `CooldownDuration` at 0 (no cooldowns).
+
+| Variable | Provider registered | `CostPer1K` |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | `openai` | 0.005 |
+| `ANTHROPIC_API_KEY` | `anthropic` | 0.008 |
+| `GEMINI_API_KEY`, else `GOOGLE_API_KEY` | `google` | 0.001 |
+| `AI_GATEWAY_API_KEY` | `vercel` (OpenAI-compatible client at `AI_GATEWAY_URL`, priority -10) | 0.003 |
+| `AI_GATEWAY_URL` | base URL for `vercel` | `https://ai-gateway.vercel.sh/v1` |
+
+With `AI_GATEWAY_API_KEY` set, every `provider/model` request also gets a Vercel AI Gateway candidate after the direct provider, so a direct-provider outage falls through to the hosted gateway.
+
+## Over HTTP and from JS
+
+The GoFlow server always creates a gateway with `gateway.NewFromEnv()`.
+
+| Endpoint | Go | JS SDK |
+| --- | --- | --- |
+| `GET /api/gateway/providers` | `gw.Providers()` | `client.gateway.providers()` |
+| `GET /api/gateway/stats` | `gw.Stats()` | `client.gateway.stats()` |
+| `POST /api/gateway/generate` | `ai.GenerateText` with `gw.Model(...)` | `client.gateway.generate()` |
+| `POST /api/ai/generate`, `/api/ai/stream` | same, when `model` or routing is set | `client.ai.generateText()`, `client.ai.streamText()` |
+
+Routing is passed as `gateway` (or `routing`) with snake_case fields: `order`, `only`, `sort`, `fallbacks`, `allow_byok_fallback`.
+
+```ts title="gateway.ts"
+const res = await client.gateway.generate({
+  model: 'openai/gpt-4o',
+  prompt: 'Ping',
+  routing: { fallbacks: ['anthropic/claude-sonnet-5-5'], sort: 'latency' },
+});
+
+const providers = await client.gateway.providers();
+console.table(providers.map((p) => ({ name: p.name, ok: p.stats.successes, fail: p.stats.failures })));
+```
+
+<ApiPlayground endpoint="gateway.providers" />
+
+See the [REST reference](/docs/api/rest) and the [JS platform guide](/docs/sdk/platform).
+
+## Related
+
+<Cards>
+  <Card title="pkg/gateway reference" href="/docs/api/gateway" description="Types, options and method signatures." />
+  <Card title="AI SDK" href="/docs/guide/ai-sdk" description="Generate, stream and run tool loops on a routed model." />
+  <Card title="LLM providers" href="/docs/guide/llms" description="Provider clients the gateway builds on." />
+  <Card title="Gateway simulator" href="/docs/playground/gateway-simulator" description="Explore routing and failover interactively." />
+</Cards>

@@ -1,0 +1,212 @@
+---
+title: Deployment
+description: Deploy goflow-server or your own GoFlow binaries with Docker Compose, Docker Swarm or Kubernetes, behind a TLS-terminating proxy.
+icon: Ship
+---
+
+Everything below runs either the stock image built from the repository, or your own image built as in [Microservice architecture](/docs/guide/microservice). The stock image builds with `golang:1.26-alpine`, runs as the non-root `goflow` user and contains two binaries: `/usr/local/bin/goflow-server` (the entrypoint, configured with flags and env) and `/usr/local/bin/goflow` (the CLI, which can also run `goflow server|worker|scheduler` with a `goflow.yaml`). Workers handle the built-in job types `agent_task`, `ai_generate` and `workflow_start`; build your own image when you need custom handlers or workflows. No prebuilt image is published.
+
+Every deployment should set `GOFLOW_API_KEY`: the API then requires `Authorization: Bearer <key>` (or `X-API-Key`) on every request except `/health`, CORS preflights and the workflow webhook route. The CLI, the JavaScript SDK and `goflow mcp serve` send it for you.
+
+## Choose a target
+
+<Tabs items={['Docker Compose', 'Docker Swarm', 'Kubernetes']}>
+  <Tab value="Docker Compose">
+    Single host, one `goflow-server` in `all` mode plus DragonflyDB:
+
+    ```bash
+    export GOFLOW_API_KEY=$(openssl rand -hex 24)
+    export OPENAI_API_KEY=sk-...
+    docker compose up -d --build
+    curl http://localhost:8080/health
+    ```
+
+    The repository `docker-compose.yml` sets `GOFLOW_PORT=8080` and `GOFLOW_REDIS=dragonfly:6379`, requires `GOFLOW_API_KEY` (`${GOFLOW_API_KEY:?}` fails fast when it's unset), passes `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and `GOFLOW_TOOLS_ALLOWED_ENV` through, restarts on failure and health-checks `/health`. GoFlow state (`.goflow/connect.json`, `mcp.json`, `tools.json`) lives in the `goflow_data` volume, and DragonflyDB data in `dragonfly_data` (published on `127.0.0.1:6379` only).
+  </Tab>
+  <Tab value="Docker Swarm">
+    `docker-stack.yml` runs the server in separate roles:
+
+    | Service | Command | Replicas | Notes |
+    | --- | --- | --- | --- |
+    | `api` | `-mode api -port 8080` | 2 | Published on 8080, Traefik label `Host(goflow.local)`; gets `GOFLOW_API_KEY` (required) and the LLM keys; serves MCP at `/mcp` |
+    | `worker` | `-mode worker -concurrency 5` | 3 | 1 CPU / 512 MB limit; gets the LLM keys for `agent_task` and `ai_generate` jobs |
+    | `scheduler` | `goflow scheduler` | 1 | Pinned to a manager node; runs `cron.jobs` from a `goflow.yaml` mounted with the commented-out swarm `configs` block |
+    | `dragonfly` | `--cluster_mode=emulated` | 1 | 2 CPU / 2 GB limit, pinned to a manager |
+    | `traefik` | v2.10 | global | Ports 80 and 8081 (dashboard, insecure) |
+
+    `docker stack deploy` ignores `build:`, so build and push the image first, then point the stack at it:
+
+    ```bash
+    docker build -t registry.example.com/goflow:1.0 .
+    docker push registry.example.com/goflow:1.0
+    # set image: registry.example.com/goflow:1.0 in docker-stack.yml
+
+    docker swarm init
+    export GOFLOW_API_KEY=$(openssl rand -hex 24) OPENAI_API_KEY=sk-...
+    docker stack deploy -c docker-stack.yml goflow
+    docker service scale goflow_worker=10
+    ```
+
+    <Callout type="warn">
+      Two `api` replicas each keep their own in-memory agents and workflow runs (see [Microservice architecture](/docs/guide/microservice#things-to-know-before-scaling-the-api)). Reduce `api` to one replica or enable sticky sessions in Traefik. Disable `--api.insecure` on Traefik in production.
+    </Callout>
+  </Tab>
+  <Tab value="Kubernetes">
+    No manifests ship with the repository. A minimal starting point using the stock image in separate roles:
+
+    ```yaml title="goflow-k8s.yaml"
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: goflow-api }
+    spec:
+      replicas: 1 # see the in-memory state caveat before raising
+      selector: { matchLabels: { app: goflow-api } }
+      template:
+        metadata: { labels: { app: goflow-api } }
+        spec:
+          containers:
+            - name: api
+              image: registry.example.com/goflow:1.0
+              args: ["-mode", "api", "-port", "8080"]
+              ports: [{ containerPort: 8080 }]
+              env:
+                - { name: GOFLOW_REDIS, value: "dragonfly:6379" }
+                - name: GOFLOW_API_KEY
+                  valueFrom: { secretKeyRef: { name: goflow, key: api-key } }
+                - name: OPENAI_API_KEY
+                  valueFrom: { secretKeyRef: { name: llm-keys, key: openai } }
+              readinessProbe: { httpGet: { path: /health, port: 8080 } }
+              livenessProbe: { httpGet: { path: /health, port: 8080 } }
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: goflow-worker }
+    spec:
+      replicas: 5
+      selector: { matchLabels: { app: goflow-worker } }
+      template:
+        metadata: { labels: { app: goflow-worker } }
+        spec:
+          containers:
+            - name: worker
+              image: registry.example.com/goflow:1.0
+              args: ["-mode", "worker"]
+              env:
+                - { name: GOFLOW_REDIS, value: "dragonfly:6379" }
+                - { name: GOFLOW_WORKER_CONCURRENCY, value: "10" }
+                - name: OPENAI_API_KEY
+                  valueFrom: { secretKeyRef: { name: llm-keys, key: openai } }
+              resources: { limits: { cpu: "1", memory: 512Mi } }
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: { name: goflow-scheduler }
+    spec:
+      replicas: 1
+      strategy: { type: Recreate } # never two schedulers at once
+      selector: { matchLabels: { app: goflow-scheduler } }
+      template:
+        metadata: { labels: { app: goflow-scheduler } }
+        spec:
+          containers:
+            - name: scheduler
+              image: registry.example.com/goflow:1.0
+              command: ["goflow", "scheduler", "--config", "/etc/goflow/goflow.yaml"]
+              env:
+                - { name: GOFLOW_REDIS, value: "dragonfly:6379" }
+                - { name: TZ, value: "UTC" }
+              volumeMounts: [{ name: config, mountPath: /etc/goflow }]
+          volumes:
+            - name: config
+              configMap: { name: goflow-config } # goflow.yaml with cron.jobs
+    ```
+
+    Run DragonflyDB with its operator or Helm chart, or use a managed Redis, and expose it as the `dragonfly` service. Scale workers with an HPA on CPU or on the `goflow_queue_depth` metric if you export it (see [Metrics](/docs/guide/scaling#metrics)).
+  </Tab>
+</Tabs>
+
+## Configuration
+
+`goflow-server` reads flags and environment variables: `GOFLOW_MODE`, `GOFLOW_PORT`, `GOFLOW_REDIS` (plus `GOFLOW_REDIS_PASSWORD`, `GOFLOW_REDIS_DATABASE`), `GOFLOW_WORKER_CONCURRENCY`, `GOFLOW_VERBOSE`, `GOFLOW_API_KEY`, `GOFLOW_LLM_PROVIDER`, `GOFLOW_LLM_MODEL`, `OPENAI_BASE_URL` and the provider API keys. It does not read a YAML file; `goflow server`/`worker`/`scheduler` in the same image do (`--config`). See [Installation](/docs/guide/installation#server-configuration) for the full table. Your own binaries read whatever you define.
+
+MCP is on by default at `/mcp` in gateway mode. Tune it per deployment:
+
+| Flag | Environment variable | Effect |
+| --- | --- | --- |
+| `-mcp-mode` | `GOFLOW_MCP_MODE` | `gateway` (default) or `direct` |
+| `-mcp-read-only` | `GOFLOW_MCP_READ_ONLY` | Hide state-changing GoFlow tools from MCP clients |
+| `-mcp-manage-tools` | `GOFLOW_MCP_MANAGE_TOOLS` | Let models create, update and delete custom tools |
+| `-mcp-allow-script-tools` | `GOFLOW_MCP_ALLOW_SCRIPT_TOOLS` | Let models create script tools (needs manage tools) |
+| `-no-code-mode` | `GOFLOW_NO_CODE_MODE` | Disable `run_code`, `/api/tools/run` and script tools |
+| `-no-mcp` | `GOFLOW_NO_MCP` | Disable `/mcp`, `/api/tools` and `/api/mcp` |
+| `-tools-allowed-env` | `GOFLOW_TOOLS_ALLOWED_ENV` | Env vars custom HTTP tools may read |
+| `-tools-allow-private-network` | `GOFLOW_TOOLS_ALLOW_PRIVATE_NETWORK` | Let custom HTTP tools reach private addresses |
+
+MCP state (`.goflow/mcp.json`, `.goflow/tools.json`) and the Connect store (`.goflow/connect.json`) are files under the working directory (`/app` in the image); mount a volume on `/app/.goflow` to keep them.
+
+## Health checks
+
+`GET /health` returns `200 {"status":"ok"}` whenever the HTTP server is running, and needs no API key. It does not check Redis or the LLM provider, and there is no separate readiness endpoint. Workers and schedulers expose no HTTP endpoint; add one (or a metrics endpoint) if your orchestrator needs probes. All modes shut down gracefully on `SIGTERM`: the HTTP server drains, workers stop taking jobs, and cron stops.
+
+## Reverse proxy and TLS
+
+The server speaks plain HTTP. Terminate TLS at a proxy or ingress and forward WebSocket upgrades for `/ws` (WebSocket clients that can't set headers pass the key as `?token=<key>`). Remote MCP clients such as the OpenAI Responses API need this public HTTPS URL for `/mcp`:
+
+```nginx title="nginx.conf"
+upstream goflow { server 127.0.0.1:8080; }
+
+server {
+    listen 443 ssl;
+    server_name goflow.example.com;
+    ssl_certificate     /etc/ssl/goflow.crt;
+    ssl_certificate_key /etc/ssl/goflow.key;
+
+    location / {
+        proxy_pass http://goflow;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 300s; # agent runs can take minutes
+    }
+
+    location /ws {
+        proxy_pass http://goflow;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+<Callout type="error" title="Always set an API key">
+  Without `GOFLOW_API_KEY` the API, `/mcp` and `/api/tools` accept anyone who can reach the port, and `PUT /api/settings` can change CORS origins and limits. Set the key, keep it in a secret store, and add network controls (private network, OAuth2 proxy or mTLS) for defense in depth.
+</Callout>
+
+## Logging
+
+All binaries log plain text to stdout with Go's standard `log` package; there is no log-level or JSON setting. Collect container stdout with your platform's log driver.
+
+## Data and backups
+
+DragonflyDB/Redis holds queued jobs, scheduled jobs, the DLQ, event streams, workflow snapshots (7-day TTL) and progress records. Back it up with the server's snapshotting (`BGSAVE`, or Redis RDB/AOF) on the mounted data volume. Cron schedules and API-server records live in process memory and are not persisted.
+
+## Production checklist
+
+- Build with Go 1.26+ (the Dockerfile's `golang:1.26-alpine`) and pin image tags.
+- Set the LLM model explicitly (`GOFLOW_LLM_MODEL`), especially for Anthropic.
+- One scheduler; one API replica unless you handle in-memory state.
+- `GOFLOW_API_KEY` set on every API process, and TLS in front of it.
+- `-mcp-read-only` or `-no-code-mode` if MCP clients shouldn't change state or run scripts.
+- A volume on `/app/.goflow` for Connect, MCP server and custom tool state.
+- `WithDLQ` and alerting on every worker; `WithMaxRetries` on every job.
+- Idempotent job handlers and workflow steps (at-most-once queue delivery, re-run on resume).
+- `TZ` set where cron schedules run.
+
+## Next
+
+<Cards>
+  <Card title="Microservice architecture" href="/docs/guide/microservice" description="Build your own API, worker and scheduler binaries." />
+  <Card title="Scaling" href="/docs/guide/scaling" description="Sharding, locks and metrics." />
+  <Card title="Installation" href="/docs/guide/installation" description="Flags and environment variables." />
+  <Card title="REST API" href="/docs/api/rest" description="Endpoints exposed by goflow-server." />
+</Cards>

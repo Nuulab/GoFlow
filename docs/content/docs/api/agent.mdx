@@ -1,0 +1,333 @@
+---
+title: agent
+description: Reference for pkg/agent, covering the agent, options, results, hooks, memory, loops and multi-agent coordinators.
+icon: Bot
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/agent"
+```
+
+## Agent
+
+```go
+func New(llm core.LLM, registry *tools.Registry, opts ...Option) *Agent
+
+func (a *Agent) Run(ctx context.Context, task string) (*RunResult, error)
+func (a *Agent) RunWithEvents(ctx context.Context, task string, onEvent func(RunEvent)) (*RunResult, error)
+func (a *Agent) Stream(ctx context.Context, task string) <-chan RunEvent // closed after the done/error event
+func (a *Agent) Cancel() bool                                 // cancels the run in progress; false if none
+func (a *Agent) Step(ctx context.Context) (StepResult, error) // one think/act cycle on the current conversation
+func (a *Agent) GetMessages() []core.Message
+func (a *Agent) Memory() Memory
+func (a *Agent) Reset()                                       // clears conversation and memory
+func (a *Agent) Name() string                                 // derived from "You are a/an X." prompts, else "agent"
+```
+
+`Run`, `RunWithEvents` and `Stream` on one `*Agent` are serialized (a second call waits). Each run starts from the system prompt, the `SummaryMemory` summary (if any), the messages in `Memory`, then the task; the task, replies and observations are added to `Memory`. Cancelling `ctx` or calling `Cancel` stops the run before the next step, or immediately during a tool call even if the tool ignores `ctx`; the run then returns `ctx.Err()`.
+
+### Events
+
+```go
+type RunEventType string
+
+const (
+    EventStart      RunEventType = "start"       // Content = task
+    EventToken      RunEventType = "token"       // Content = chunk (Config.StreamTokens only)
+    EventThought    RunEventType = "thought"     // Content
+    EventToolCall   RunEventType = "tool_call"   // Tool, Input
+    EventToolResult RunEventType = "tool_result" // Tool, Output, Error
+    EventStep       RunEventType = "step"        // Step, Content = observation
+    EventDone       RunEventType = "done"        // Content = output, Result (last event)
+    EventError      RunEventType = "error"       // Error, Err, Result (last event)
+)
+
+type RunEvent struct {
+    Type      RunEventType `json:"type"`
+    Iteration int          `json:"iteration,omitempty"`
+    Content   string       `json:"content,omitempty"`
+    Tool      string       `json:"tool,omitempty"`
+    Input     string       `json:"input,omitempty"`
+    Output    string       `json:"output,omitempty"`
+    Error     string       `json:"error,omitempty"`
+    Time      time.Time    `json:"time"`
+    Step      *StepResult  `json:"-"`
+    Result    *RunResult   `json:"-"`
+    Err       error        `json:"-"`
+}
+```
+
+The callback runs synchronously on the run goroutine. Hooks fire as well.
+
+### Options and Config
+
+```go
+type Option func(*Agent)
+
+func WithMaxIterations(n int) Option
+func WithSystemPrompt(prompt string) Option // replaces the default prompt, including the JSON protocol
+func WithVerbose(v bool) Option
+func WithStreamTokens(on bool) Option // RunWithEvents/Stream use StreamChat and emit token events
+func WithMemory(mem Memory) Option
+func WithHooks(hooks Hooks) Option
+func WithConfig(cfg Config) Option
+
+type Config struct {
+    MaxIterations int    // default 10
+    SystemPrompt  string // default: JSON action protocol prompt
+    Verbose       bool
+    StopOnError   bool   // return on the first LLM error
+    StreamTokens  bool   // see WithStreamTokens; plain Run never streams
+}
+
+func DefaultConfig() Config
+```
+
+### Results
+
+```go
+type RunResult struct {
+    Output     string
+    Steps      []StepResult
+    Iterations int
+    Error      error
+    ToolCalls  []ToolCallRecord
+}
+
+type StepResult struct {
+    Action      AgentAction
+    Observation string
+    Error       error
+    IsFinal     bool
+}
+
+type AgentAction struct {
+    Action      string          `json:"action"`
+    ActionInput json.RawMessage `json:"action_input"`
+    Thought     string          // text before the JSON object
+    RawResponse string
+}
+
+type ToolCallRecord struct{ Name, Input, Output string }
+```
+
+## Hooks
+
+```go
+type Hooks struct {
+    OnStart      func(ctx context.Context, task string)
+    OnBeforeStep func(ctx context.Context, iteration int)
+    OnAfterStep  func(ctx context.Context, step StepResult)
+    OnToolCall   func(ctx context.Context, toolName string, input string)
+    OnToolResult func(ctx context.Context, toolName string, result string, err error)
+    OnThought    func(ctx context.Context, thought string)
+    OnError      func(ctx context.Context, err error)
+    OnComplete   func(ctx context.Context, result *RunResult)
+}
+
+func NewHooks() *HookBuilder // fluent: OnStart(...).OnToolCall(...)....Build() Hooks
+func LoggingHooks(logFn func(string, ...any)) Hooks
+func DebugHooks() Hooks
+func MetricsHooks() (*Hooks, *AgentMetrics) // pass *hooks to WithHooks
+
+type AgentMetrics struct {
+    StartTime, EndTime time.Time
+    Duration           time.Duration
+    TotalSteps         int
+    ToolCalls          int
+    ToolUsage          map[string]int
+    Errors             int
+    Success            bool
+}
+```
+
+## Memory
+
+```go
+type Memory interface {
+    Add(message core.Message)
+    Get() []core.Message
+    GetContext() string
+    Clear()
+}
+
+func NewBufferMemory(maxSize int) *BufferMemory              // last N messages
+func NewWindowMemory(windowSize int) *WindowMemory           // evicts from the middle, keeps system messages
+func NewSummaryMemory(llm core.LLM, bufferSize int) *SummaryMemory // background LLM summaries; GetSummary()
+```
+
+Each run replays the memory's messages before the task, so later runs see earlier ones; `Reset` clears it. See [Agents: memory](/docs/guide/agents#memory).
+
+## Loops
+
+```go
+func NewReActLoop(agent *Agent, maxIter int) *ReActLoop // Execute == agent.Run; OnStep is not called
+func NewStreamingLoop(agent *Agent) *StreamingLoop // wraps RunWithEvents
+func (s *StreamingLoop) OnThought(fn func(string)) *StreamingLoop
+func (s *StreamingLoop) OnAction(fn func(AgentAction)) *StreamingLoop
+func (s *StreamingLoop) OnResult(fn func(string)) *StreamingLoop
+func (s *StreamingLoop) Execute(ctx context.Context, task string) (*RunResult, error)
+
+func NewPlanExecuteLoop(llm core.LLM, registry *tools.Registry) *PlanExecuteLoop
+func (p *PlanExecuteLoop) Execute(ctx context.Context, task string) (*PlanExecuteResult, error)
+
+type PlanExecuteResult struct {
+    Plan        Plan // Goal, Steps []string
+    StepResults []PlanStepResult
+    FinalOutput string
+    Error       error
+}
+```
+
+## Supervisor and routers
+
+```go
+func NewSupervisor(llm core.LLM, router Router) *Supervisor
+func (s *Supervisor) AddAgent(name string, agent *Agent) *Supervisor
+func (s *Supervisor) CreateAgent(name string, registry *tools.Registry, opts ...Option) *Supervisor
+func (s *Supervisor) Run(ctx context.Context, task string) (*SupervisorResult, error)
+
+type SupervisorResult struct {
+    Output      string
+    Delegations []Delegation // Agent, Task, Result *RunResult, Error
+    Error       error
+}
+
+type Router interface {
+    Route(ctx context.Context, task string, available []string) (string, error)
+}
+func NewLLMRouter(llm core.LLM) *LLMRouter
+func NewKeywordRouter() *KeywordRouter
+func (r *KeywordRouter) AddKeywords(agent string, words ...string) *KeywordRouter
+```
+
+## Team, Pipeline, Ensemble
+
+```go
+func NewTeam(llm core.LLM) *Team
+func (t *Team) AddAgent(name string, agent *Agent) *Team
+func (t *Team) RunAll(ctx context.Context, task string) map[string]*RunResult
+func (t *Team) RunSelected(ctx context.Context, task string, names ...string) map[string]*RunResult
+
+func NewPipeline() *Pipeline
+func (p *Pipeline) Add(agent *Agent) *Pipeline
+func (p *Pipeline) Run(ctx context.Context, task string) (*RunResult, error)
+
+func NewEnsemble() *Ensemble
+func (e *Ensemble) Add(agent *Agent) *Ensemble
+func (e *Ensemble) WithCombiner(fn func([]string) string) *Ensemble
+func (e *Ensemble) Run(ctx context.Context, task string) (string, error)
+```
+
+## Consensus and Debate
+
+```go
+type ConsensusStrategy int
+const (
+    MajorityVote ConsensusStrategy = iota
+    UnanimousVote
+    PluralityVote
+    WeightedVote
+    LLMJudge
+)
+
+func NewConsensus(llm core.LLM) *Consensus
+func (c *Consensus) WithVoters(agents ...*Agent) *Consensus
+func (c *Consensus) WithWeightedVoter(agent *Agent, weight float64) *Consensus
+func (c *Consensus) WithStrategy(strategy ConsensusStrategy) *Consensus
+func (c *Consensus) WithJudge(judge core.LLM) *Consensus
+func (c *Consensus) Decide(ctx context.Context, question string) (*ConsensusResult, error)
+
+type ConsensusResult struct {
+    Decision   string
+    Votes      []Vote // Agent, Response, Weight
+    Agreement  float64
+    Unanimous  bool
+    VoteCounts map[string]int
+}
+
+func NewDebate(llm core.LLM) *Debate
+func (d *Debate) WithDebaters(agents ...*Agent) *Debate
+func (d *Debate) WithRounds(rounds int) *Debate // default 3
+func (d *Debate) WithModerator(moderator core.LLM) *Debate
+func (d *Debate) Run(ctx context.Context, topic string) (*DebateResult, error) // Topic, Rounds, Conclusion
+```
+
+## Hierarchical supervisor
+
+```go
+func NewHierarchicalSupervisor(llm core.LLM, registry *tools.Registry) *HierarchicalSupervisor
+func (hs *HierarchicalSupervisor) WithSpawnLimit(limit int) *HierarchicalSupervisor // default 10 concurrent
+func (hs *HierarchicalSupervisor) WithDepth(depth int) *HierarchicalSupervisor      // default 3
+func (hs *HierarchicalSupervisor) Run(ctx context.Context, task string) (*HierarchicalResult, error)
+
+type HierarchicalResult struct {
+    *RunResult
+    TotalAgents int
+    AgentTree   *AgentNode // ID, Children
+}
+```
+
+Every agent in the tree gets a `spawn_agent` tool (`subtask`, `reason`) that runs a child agent on the subtask and returns `Sub-agent completed: <output>`.
+
+## Channels
+
+```go
+func NewChannelHub() *ChannelHub
+func (h *ChannelHub) GetChannel(name string) *Channel
+func (h *ChannelHub) Broadcast(topic, from string, payload any)
+
+func NewChannel(name string) *Channel
+func (c *Channel) Subscribe(topic string) <-chan Message // "*" for all topics
+func (c *Channel) Unsubscribe(topic string, ch <-chan Message)
+func (c *Channel) Publish(topic, from string, payload any)
+func (c *Channel) Request(ctx context.Context, topic, from string, payload any) (Message, error)
+func (c *Channel) History(topic string, limit int) []Message
+
+type Message struct {
+    Topic     string
+    From      string
+    Payload   any
+    Timestamp time.Time
+}
+
+func NewChannelAgent(agent *Agent, id string, channel *Channel) *ChannelAgent
+func (ca *ChannelAgent) Send(topic string, payload any)
+func (ca *ChannelAgent) Listen(topic string) <-chan Message
+func (ca *ChannelAgent) Ask(ctx context.Context, topic string, payload any) (Message, error)
+```
+
+## State machine
+
+```go
+func NewStateMachine(llm core.LLM, registry *tools.Registry) *StateMachine
+func (sm *StateMachine) State(name string) *StateBuilder
+func (sb *StateBuilder) Description(desc string) *StateBuilder
+func (sb *StateBuilder) WithAgent(agent *Agent) *StateBuilder // default: New(llm, registry)
+func (sb *StateBuilder) OnEnter(fn func(ctx context.Context, data map[string]any) error) *StateBuilder
+func (sb *StateBuilder) OnExit(fn func(ctx context.Context, data map[string]any) error) *StateBuilder
+func (sb *StateBuilder) OnComplete(nextState string) *StateBuilder
+func (sb *StateBuilder) OnEvent(event, nextState string) *StateBuilder // "error" is fired by Run on failure
+func (sb *StateBuilder) Build() *StateMachine
+func (sm *StateMachine) SetInitialState(name string) *StateMachine
+func (sm *StateMachine) SetContext(key string, value any)
+func (sm *StateMachine) GetContext(key string) any
+func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMachineResult, error)
+func (sm *StateMachine) Trigger(event string) error // changes the current state only
+func (sm *StateMachine) CurrentState() string
+
+func NewWorkflow(llm core.LLM, registry *tools.Registry) *WorkflowBuilder // Step(name, agent)...Build()
+```
+
+## Subpackages
+
+| Package | Contents |
+| --- | --- |
+| `pkg/agent/network` | `New[T](Config[T])`, `Network[T].Run`, `CodeRouter`, `SequentialRouter`, `HybridRouter`, `NetworkHooks`; `RoutingContext.Context` carries the run context |
+| `pkg/agent/state` | `State[T]` with typed data, key-value store, history and snapshots |
+| `pkg/agent/prompt` | `NewBuilder(base)` with conditional sections; `AssistantPrompt`, `ResearcherPrompt`, `CoderPrompt` presets |
+
+<Cards>
+  <Card title="Agents guide" href="/docs/guide/agents" description="How the loop, hooks and memory behave." />
+  <Card title="Multi-agent guide" href="/docs/guide/multi-agent" description="Choosing and combining coordinators." />
+</Cards>

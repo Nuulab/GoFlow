@@ -1,6 +1,6 @@
 {
   "name": "@nuulab/goflow",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "JavaScript/TypeScript SDK for GoFlow AI orchestration framework",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -14,6 +14,16 @@
       "require": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
+      }
+    },
+    "./ui": {
+      "import": {
+        "types": "./dist/ui.d.mts",
+        "default": "./dist/ui.mjs"
+      },
+      "require": {
+        "types": "./dist/ui.d.ts",
+        "default": "./dist/ui.js"
       }
     }
   },

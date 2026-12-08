@@ -1,0 +1,114 @@
+---
+title: cache
+description: Reference for pkg/cache, a byte cache with DragonflyDB/Redis and in-memory backends plus a typed JSON wrapper.
+icon: Database
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/cache"
+```
+
+## Cache
+
+```go
+type Cache interface {
+    Get(ctx context.Context, key string) ([]byte, error) // ErrCacheMiss if absent
+    Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+    Delete(ctx context.Context, key string) error
+    Exists(ctx context.Context, key string) (bool, error)
+    Clear(ctx context.Context) error
+    Close() error
+}
+
+var ErrCacheMiss = fmt.Errorf("cache: key not found")
+```
+
+Both implementations replace a `ttl` of `0` with `Config.DefaultTTL`; a key only lives forever when both are zero.
+
+## Config
+
+<TypeTable
+  type={{
+    Address: { type: 'string', description: 'host:port of DragonflyDB or Redis (DragonflyCache only).' },
+    Password: { type: 'string', description: 'AUTH password.' },
+    Database: { type: 'int', description: 'Redis database number.', default: '0' },
+    PoolSize: { type: 'int', description: 'Maximum connections (go-redis default when 0).' },
+    Prefix: { type: 'string', description: 'Prepended to every key as "prefix:key". Required for DragonflyCache.Clear.' },
+    DefaultTTL: { type: 'time.Duration', description: 'TTL used when Set is called with 0.' },
+  }}
+/>
+
+```go
+func DefaultConfig() Config // localhost:6379, DB 0, PoolSize 10, DefaultTTL 5m
+```
+
+## DragonflyCache
+
+```go
+func NewDragonflyCache(cfg Config) (*DragonflyCache, error) // pings with a 5s timeout
+
+func (dc *DragonflyCache) Get(ctx, key) ([]byte, error)
+func (dc *DragonflyCache) Set(ctx, key, value, ttl) error
+func (dc *DragonflyCache) Delete(ctx, key) error
+func (dc *DragonflyCache) Exists(ctx, key) (bool, error)
+func (dc *DragonflyCache) Clear(ctx) error        // SCAN + DEL of "prefix:*"; error if Prefix is empty
+func (dc *DragonflyCache) Close() error
+func (dc *DragonflyCache) Stats(ctx) (CacheStats, error)
+func (dc *DragonflyCache) SetNX(ctx, key, value, ttl) (bool, error)
+func (dc *DragonflyCache) Incr(ctx, key) (int64, error)
+func (dc *DragonflyCache) Expire(ctx, key, ttl) error
+func (dc *DragonflyCache) Client() *redis.Client  // share with queue, workflow persistence, locks
+```
+
+## MemoryCache
+
+```go
+func NewMemoryCache(cfg Config) *MemoryCache
+```
+
+Implements `Cache` and `StatsProvider` with a map. A background goroutine removes expired entries every minute; call `Close` to stop it. Use it in tests and single-process development.
+
+## TypedCache
+
+```go
+func NewTypedCache[T any](c Cache) *TypedCache[T]
+func (tc *TypedCache[T]) Get(ctx context.Context, key string) (T, error)
+func (tc *TypedCache[T]) Set(ctx context.Context, key string, value T, ttl time.Duration) error
+```
+
+Values are JSON-encoded.
+
+```go
+type Profile struct {
+    Name string `json:"name"`
+}
+
+c, err := cache.NewDragonflyCache(cache.Config{Address: "localhost:6379", Prefix: "myapp", DefaultTTL: time.Hour})
+if err != nil {
+    log.Fatal(err)
+}
+profiles := cache.NewTypedCache[Profile](c)
+
+_ = profiles.Set(ctx, "user:42", Profile{Name: "Ada"}, 0) // uses DefaultTTL
+p, err := profiles.Get(ctx, "user:42")
+if errors.Is(err, cache.ErrCacheMiss) {
+    // load from the source of truth
+}
+```
+
+## Stats
+
+```go
+type StatsProvider interface {
+    Stats(ctx context.Context) (CacheStats, error)
+}
+
+type CacheStats struct {
+    Hits, Misses, KeyCount, MemoryUsed int64
+}
+```
+
+<Cards>
+  <Card title="Queues" href="/docs/guide/queues" description="Jobs on the same DragonflyDB instance." />
+  <Card title="Scaling" href="/docs/guide/scaling" description="Locks and semaphores on Redis." />
+</Cards>

@@ -1,0 +1,129 @@
+---
+title: goflow job
+description: Enqueue, list, inspect, and retry jobs on a running GoFlow API server.
+icon: ListTodo
+---
+
+`goflow job` manages queued jobs through the API server at `api.url` (default `http://localhost:8080`), sending the API key when one is set. Start a server first with [`goflow server`](/docs/cli/service). Every subcommand exits with status 1 on failure.
+
+```bash title="Usage"
+goflow job <command> [flags]
+```
+
+| Command | Endpoint |
+| --- | --- |
+| `goflow job enqueue` | `POST /api/queue/enqueue` |
+| `goflow job list` | `GET /api/queue/jobs` |
+| `goflow job status <job-id>` | `GET /api/queue/jobs/:id` |
+| `goflow job retry <job-id>` | `POST /api/queue/jobs/:id/retry` |
+
+## job enqueue
+
+Add a job to the queue.
+
+```bash title="Usage"
+goflow job enqueue --type <type> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--type` | `-t` | | Job type. Required. Sent as `name`. |
+| `--payload` | `-d` | `{}` | Job payload as a JSON string. Validated locally before sending. |
+| `--priority` | `-p` | `0` | Job priority. |
+
+`goflow server` and `goflow worker` handle these job types out of the box (see [Built-in jobs](/docs/cli/service#built-in-jobs-and-workflows)):
+
+| Type | Payload |
+| --- | --- |
+| `agent_task` | `{"task": "...", "tools": ["web"], "max_iterations": 5, "system_prompt": "...", "model": "openai/..."}` |
+| `ai_generate` | `{"prompt": "...", "system": "...", "model": "...", "temperature": 0.2, "max_tokens": 500}` |
+| `workflow_start` | `{"workflow": "agent_task", "input": {...}}` |
+
+Queued `agent_task` jobs may only use the `web`, `data` and `math` toolkits (and `calculator`). Other types need a handler registered on the worker ([hooks](/docs/cli/service#registration-hooks)); jobs without one go to the DLQ.
+
+```bash title="Examples"
+goflow job enqueue -t agent_task -d '{"task":"Summarize https://example.com","tools":["web"]}'
+goflow job enqueue -t ai_generate -d '{"prompt":"Write a haiku about queues"}' -p 5
+goflow job enqueue -t workflow_start -d '{"workflow":"ai_generate","input":{"prompt":"hi"}}'
+```
+
+```text title="Output"
+✓ Job enqueued: agent_task (9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60)
+```
+
+`max_retries` and `metadata` cannot be set from the CLI; the server defaults `max_retries` to 3. Use the [REST API](/docs/api/rest#post-apiqueueenqueue) or SDK for those.
+
+## job list
+
+List jobs the server has recorded, newest first.
+
+```bash title="Usage"
+goflow job list [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--status` | `-s` | `""` | Filter by status: `pending`, `running`, `completed`, `failed`, or `all`. |
+| `--limit` | `-n` | `20` | Maximum jobs to show. |
+
+```bash title="Examples"
+goflow job list
+goflow job list -s failed -n 50
+```
+
+```text title="Output"
+📋 Jobs in Queue
+
+ID                                TYPE        STATUS   PRIORITY  CREATED
+---                               ----        ------   --------  -------
+9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60  agent_task  pending  5         10:15:00
+```
+
+<Callout type="info">
+The job list reflects jobs enqueued through this API server. Workers running in the same process (`goflow server` in mode `all`, or any mode with an in-memory queue) update these records. Workers in other processes don't, so use [`goflow events`](/docs/cli/ops#events) or [`goflow queue stats`](/docs/cli/ops#queue-stats) for their activity.
+</Callout>
+
+## job status
+
+Show one job.
+
+```bash title="Usage"
+goflow job status <job-id>
+```
+
+```bash title="Example"
+goflow job status 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60
+```
+
+```text title="Output"
+📋 Job Status
+
+ID:        9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60
+Type:      agent_task
+Status:    pending
+Attempts:  0
+Created:   2026-12-07T10:15:00Z
+```
+
+`Error:` and a pretty-printed `Result:` block are added when the job has them.
+
+## job retry
+
+Reset a job to `pending` and re-enqueue it. Also removes it from the in-memory dead-letter list.
+
+```bash title="Usage"
+goflow job retry <job-id>
+```
+
+```bash title="Example"
+goflow job retry 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60
+```
+
+```text title="Output"
+✓ Job 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60 queued for retry
+```
+
+## Related
+
+- [Operations](/docs/cli/ops): DLQ, queue stats, and the event log
+- [Queues guide](/docs/guide/queues)

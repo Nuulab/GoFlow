@@ -1,0 +1,297 @@
+---
+title: AI and Gateway
+description: Generate text and typed objects, stream tokens, compute embeddings, and route requests across providers with client.ai and client.gateway.
+icon: Sparkles
+---
+
+`client.ai` exposes GoFlow's provider-agnostic AI primitives: text, structured output, streaming, and embeddings. `client.gateway` exposes multi-provider routing, fallbacks, and per-provider telemetry. Every call runs on the GoFlow server, so provider keys never leave it.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `ai.generateText(request)` | `POST /api/ai/generate` | `Promise<AIGenerateResult>` |
+| `ai.generateObject<T>(request)` | `POST /api/ai/generate` | `Promise<AIGenerateObjectResult<T>>` |
+| `ai.streamText(request, { signal })` | `POST /api/ai/stream` (SSE) | `AsyncGenerator<AIStreamPart>` |
+| `ai.embed(value)` | `POST /api/ai/embed` | `Promise<AIEmbedResult>` |
+| `ai.embedMany(values)` | `POST /api/ai/embed` | `Promise<AIEmbedManyResult>` |
+| `ai.cosineSimilarity(a, b)` | none (local) | `number` |
+| `gateway.stats()` | `GET /api/gateway/stats` | `Promise<Record<string, GatewayProviderStats>>` |
+| `gateway.providers()` | `GET /api/gateway/providers` | `Promise<GatewayProviderSummary[]>` |
+| `gateway.generate(request)` | `POST /api/gateway/generate` | `Promise<AIGenerateResult>` |
+
+Full endpoint details are in the [REST reference](/docs/api/rest). For server-side setup see the [AI SDK guide](/docs/guide/ai-sdk) and the [Gateway guide](/docs/guide/gateway).
+
+## generateText
+
+```ts title="generate.ts"
+const result = await client.ai.generateText({
+  model: 'openai/gpt-4o',
+  instructions: 'You are concise. Answer in one paragraph.',
+  prompt: 'What is a dead-letter queue?',
+  gateway: { sort: 'latency', fallbacks: ['anthropic/claude-sonnet-4-5'] },
+});
+
+console.log(result.text);
+console.log(result.usage); // { input_tokens, output_tokens, total_tokens }
+```
+
+Pass `messages` instead of `prompt` for multi-turn conversations:
+
+```ts
+const result = await client.ai.generateText({
+  system: 'You are a SQL assistant.',
+  messages: [
+    { role: 'user', content: 'Count orders per day.' },
+    { role: 'assistant', content: 'SELECT date(created_at), count(*) FROM orders GROUP BY 1;' },
+    { role: 'user', content: 'Only for the last 7 days.' },
+  ],
+});
+```
+
+The server requires either `prompt` or a non-empty `messages` array and rejects the request with `prompt or messages is required` otherwise.
+
+### Tools and multi-step runs
+
+`tools` takes the **names** of tools registered on the server's tool registry (see [Tools](/docs/guide/tools)). Unknown names are skipped silently. Tool execution happens on the server. The result carries the trace:
+
+```ts
+const res = await client.ai.generateText({
+  prompt: 'What is 17% of 2,340? Then fetch https://example.com and report its title.',
+  tools: ['calculator', 'http_get'],
+  tool_choice: { type: 'auto' },
+  max_steps: 5,
+});
+
+console.log(res.steps?.length, res.tool_calls, res.finish_reason, res.stopped_by);
+```
+
+### Request
+
+<Accordions>
+<Accordion title="AIGenerateRequest">
+
+<TypeTable
+  type={{
+    model: { type: 'string', description: "Model spec such as 'openai/gpt-4o'. Routed through the server's AI Gateway when one is configured. Without a gateway, the server's default LLM is used and this field is ignored." },
+    system: { type: 'string', description: 'System prompt.' },
+    instructions: { type: 'string', description: 'Additional instructions layered on the system prompt.' },
+    prompt: { type: 'string', description: 'Single user prompt. Required unless messages is set.' },
+    messages: { type: 'ChatMessage[]', description: "Conversation history: { role: 'system' | 'user' | 'assistant' | 'tool', content?, tool_calls?, tool_call_id?, tool_name? }." },
+    tools: { type: 'string[]', description: 'Names of server-registered tools to expose to the model.' },
+    tool_choice: { type: 'ToolChoice', description: "{ type: 'auto' | 'none' | 'required' | 'tool', tool_name? }. Use type 'tool' with tool_name to force a specific tool." },
+    output: { type: 'AIOutputSpec', description: 'Structured output spec. See the next table.' },
+    max_steps: { type: 'number', description: 'Maximum model/tool round-trips.' },
+    gateway: { type: 'GatewayRoutingOptions', description: 'Per-request routing overrides. See the Gateway section.' },
+  }}
+/>
+
+</Accordion>
+<Accordion title="AIOutputSpec">
+
+<TypeTable
+  type={{
+    kind: { type: "'text' | 'object' | 'array' | 'choice' | 'json'", description: "Output mode. If omitted, the server infers 'choice' when choices is set, 'object' when schema is set, and 'json' otherwise." },
+    name: { type: 'string', description: 'Schema name passed to the provider.', default: "'output'" },
+    schema: { type: 'Record<string, any>', description: 'JSON Schema for object and array outputs.' },
+    choices: { type: 'string[]', description: "Allowed values for kind 'choice'." },
+    strict: { type: 'boolean', description: 'Ask the provider for strict schema adherence where supported.' },
+  }}
+/>
+
+</Accordion>
+<Accordion title="AIGenerateResult">
+
+<TypeTable
+  type={{
+    text: { type: 'string', description: 'Final assistant text.', required: true },
+    output: { type: 'any', description: 'Parsed structured output when an output spec was used. Falls back to parsing raw_json.' },
+    raw_json: { type: 'any', description: 'Raw JSON returned by the model for structured outputs.' },
+    steps: { type: 'any[]', description: 'Per-step trace of model calls and tool executions.' },
+    tool_calls: { type: 'ToolCall[]', description: '{ id, name, arguments } for every tool call made.' },
+    tool_results: { type: 'any[]', description: 'Results of executed tool calls.' },
+    usage: { type: 'Usage', description: '{ input_tokens, output_tokens, total_tokens }.' },
+    finish_reason: { type: 'string', description: 'Provider finish reason.' },
+    stopped_by: { type: 'string', description: 'Why the step loop stopped.' },
+    pending_approvals: { type: 'any[]', description: 'Tool calls awaiting approval, if any.' },
+    model: { type: 'string', description: 'Echo of the requested model spec. Not the provider that actually served the call.' },
+  }}
+/>
+
+</Accordion>
+</Accordions>
+
+<ApiPlayground endpoint="ai.generate" />
+
+## generateObject
+
+`generateObject<T>` asks for JSON that matches a JSON Schema and returns it as `object`. Internally it calls `generateText` with `output: { kind: 'object', name: schemaName ?? 'output', schema, strict: true }`.
+
+```ts title="classify.ts"
+interface Triage {
+  priority: 'low' | 'medium' | 'high';
+  tags: string[];
+}
+
+const { object, usage } = await client.ai.generateObject<Triage>({
+  model: 'openai/gpt-4o',
+  prompt: 'Classify: "Checkout fails with 502 for EU customers."',
+  schemaName: 'triage',
+  schema: {
+    type: 'object',
+    properties: {
+      priority: { type: 'string', enum: ['low', 'medium', 'high'] },
+      tags: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['priority', 'tags'],
+    additionalProperties: false,
+  },
+});
+
+object.priority; // typed as Triage['priority']
+```
+
+<TypeTable
+  type={{
+    schema: { type: 'Record<string, any>', description: 'JSON Schema describing the object.', required: true },
+    schemaName: { type: 'string', description: 'Name sent to the provider.', default: "'output'" },
+    model: { type: 'string', description: 'Model spec.' },
+    system: { type: 'string', description: 'System prompt.' },
+    instructions: { type: 'string', description: 'Extra instructions.' },
+    prompt: { type: 'string', description: 'User prompt (or use messages).' },
+    messages: { type: 'ChatMessage[]', description: 'Conversation history.' },
+    tools: { type: 'string[]', description: 'Registered tool names the model may call before producing the object.' },
+    tool_choice: { type: 'ToolChoice', description: 'Tool selection policy.' },
+    max_steps: { type: 'number', description: 'Maximum model/tool steps.' },
+    gateway: { type: 'GatewayRoutingOptions', description: 'Routing overrides.' },
+  }}
+/>
+
+Returns `{ object: T, text: string, raw_json?: any, usage?: Usage }`.
+
+<Callout type="warn">
+  `T` is a compile-time cast. The SDK does not validate the response against your schema. If the server returns no parsed `output`, the SDK falls back to `JSON.parse(text)`, which throws a `SyntaxError` on non-JSON text. Validate untrusted results with a runtime validator such as Zod.
+</Callout>
+
+## streamText
+
+`streamText` accepts the same request as `generateText` and yields `AIStreamPart` objects as they arrive over SSE:
+
+```ts
+for await (const part of client.ai.streamText({ prompt: 'Explain backpressure.' })) {
+  if (part.type === 'text-delta' && part.text) process.stdout.write(part.text);
+  if (part.type === 'result') console.log('\nusage', part.usage);
+}
+```
+
+Part types, cancellation, and UI patterns are covered in [Streaming](/docs/sdk/streaming#aistreamtext).
+
+## Embeddings
+
+```ts title="search.ts"
+import { cosineSimilarity } from '@nuulab/goflow';
+
+const docs = ['Reset your password from Settings.', 'Invoices are emailed monthly.', 'Two-factor auth uses TOTP.'];
+const { embeddings } = await client.ai.embedMany(docs);
+const { embedding: query } = await client.ai.embed('How do I change my password?');
+
+const ranked = docs
+  .map((text, i) => ({ text, score: cosineSimilarity(query, embeddings[i]) }))
+  .sort((a, b) => b.score - a.score);
+```
+
+| Method | Body sent | Result |
+| --- | --- | --- |
+| `embed(value: string)` | `{ value }` | `{ value: string; embedding: number[] }` |
+| `embedMany(values: string[])` | `{ values }` | `{ values: string[]; embeddings: number[][] }` |
+
+`cosineSimilarity(a, b)` is available both as `client.ai.cosineSimilarity` and as a named export. It returns a value in `[-1, 1]`, and returns `0` for empty vectors, vectors of different lengths, or zero-magnitude vectors.
+
+<Callout type="info">
+  Embeddings use the server's default LLM, not the AI Gateway. If that LLM does not implement embeddings, the server responds `501 configured LLM does not implement embeddings`. `embedMany([])` is rejected with `value or values is required`.
+</Callout>
+
+## Gateway
+
+The AI Gateway routes a model spec across providers by order, cost, latency, or uptime, with fallbacks and bring-your-own-key support. Pass routing per request through `gateway` on any `client.ai` call, or use `client.gateway` directly.
+
+### GatewayRoutingOptions
+
+<TypeTable
+  type={{
+    order: { type: 'string[]', description: 'Preferred provider order, for example ["anthropic", "openai"].' },
+    only: { type: 'string[]', description: 'Restrict routing to these providers.' },
+    sort: { type: "'default' | 'latency' | 'cost' | 'uptime'", description: 'Ranking strategy for candidate providers.' },
+    fallbacks: { type: 'string[]', description: 'Model specs to try if the primary fails.' },
+    allow_byok_fallback: { type: 'boolean', description: 'Allow falling back to bring-your-own-key providers.' },
+  }}
+/>
+
+Fields you omit keep the server's default routing.
+
+### generate
+
+`gateway.generate` takes a `GatewayGenerateRequest`, which is an `AIGenerateRequest` with `model` required and an extra `routing` field. It fails with `503 AI Gateway not configured` when the server has no gateway.
+
+```ts
+const res = await client.gateway.generate({
+  model: 'openai/gpt-4o',
+  prompt: 'Hello via the gateway',
+  routing: { order: ['anthropic', 'openai'], allow_byok_fallback: true },
+});
+```
+
+<Callout type="info">
+  The server reads `gateway` first and uses `routing` only when `gateway` is absent. Set one of them, not both.
+</Callout>
+
+<ApiPlayground endpoint="gateway.generate" />
+
+### providers and stats
+
+```ts
+const providers = await client.gateway.providers();
+for (const p of providers) {
+  console.log(p.name, p.priority, p.cost_per_1k, p.has_byok, p.stats.avg_latency_ms);
+}
+
+const stats = await client.gateway.stats(); // keyed by provider name
+const openai = stats['openai'];
+console.log(openai?.successes, openai?.failures, openai?.estimated_cost_usd);
+```
+
+<Accordions>
+<Accordion title="GatewayProviderSummary">
+
+<TypeTable
+  type={{
+    name: { type: 'string', description: 'Provider name.', required: true },
+    base_url: { type: 'string', description: 'Custom endpoint, if any.' },
+    cost_per_1k: { type: 'number', description: 'Configured cost per 1K tokens (USD).', required: true },
+    priority: { type: 'number', description: 'Default routing priority.', required: true },
+    has_byok: { type: 'boolean', description: 'Whether a bring-your-own key is configured. The key itself is never returned.', required: true },
+    stats: { type: 'GatewayProviderStats', description: 'Live counters. See the next table.', required: true },
+  }}
+/>
+
+</Accordion>
+<Accordion title="GatewayProviderStats">
+
+<TypeTable
+  type={{
+    requests: { type: 'number', description: 'Total requests.', required: true },
+    successes: { type: 'number', description: 'Successful requests.', required: true },
+    failures: { type: 'number', description: 'Failed requests.', required: true },
+    avg_latency_ms: { type: 'number', description: 'Average latency in milliseconds.', required: true },
+    total_tokens: { type: 'number', description: 'Tokens consumed.', required: true },
+    estimated_cost_usd: { type: 'number', description: 'Estimated spend.', required: true },
+    cooldown_until: { type: 'string', description: 'ISO timestamp until which the provider is skipped after failures.' },
+    last_error: { type: 'string', description: 'Most recent error message.' },
+    last_updated: { type: 'string', description: 'ISO timestamp of the last update.' },
+  }}
+/>
+
+</Accordion>
+</Accordions>
+
+Without a gateway, `stats()` resolves to `{}` and `providers()` to `[]`.
+
+<ApiPlayground endpoint="gateway.providers" />

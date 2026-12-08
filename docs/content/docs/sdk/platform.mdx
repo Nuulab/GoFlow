@@ -1,0 +1,569 @@
+---
+title: Platform
+description: Control server-side agents, manage Connect integrations, run Workspace sessions, and use the tool hub, MCP servers, long-term memory, traces, and the software factory.
+icon: Boxes
+---
+
+This page covers the stateful platform services: **Agents** (`client.agent(id)`), **Connect** (`client.connectors`), **Workspace** (`client.workspace`), **Tools** (`client.tools`), **MCP servers** (`client.mcp`), **Memory** (`client.memory`), **Traces** (`client.traces`), and the **Factory** (`client.factory`).
+
+## Agents
+
+Agents are ReAct-style workers hosted by the GoFlow server and identified by an ID. They are created on demand, keep their own memory between runs, and emit step events over the WebSocket. See the [Agents guide](/docs/guide/agents).
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `client.listAgents()` | `GET /api/agents` | `Promise<AgentInfo[]>` |
+| `client.createAgent(id?)` | `POST /api/agents` | `Promise<AgentInfo>` |
+| `agent(id).run(task, timeout?)` | `POST /api/agents/:id/run` | `Promise<RunResult>` |
+| `agent(id).runStream(task, { signal })` | `POST /api/agents/:id/stream` (SSE) | `AsyncGenerator<string>` |
+| `agent(id).status()` | `GET /api/agents/:id` | `Promise<AgentInfo>` |
+| `agent(id).stop()` | `POST /api/agents/:id/stop` | `Promise<void>` |
+| `agent(id).reset()` | `POST /api/agents/:id/reset` | `Promise<void>` |
+| `agent(id).delete()` | `DELETE /api/agents/:id` | `Promise<void>` |
+| `agent(id).onStep(handler)` | WebSocket `agent.step` | `() => void` |
+| `agent(id).onToolCall(handler)` | WebSocket `agent.tool_call` | `() => void` |
+| `agent(id).onComplete(handler)` | WebSocket `agent.completed` | `() => void` |
+
+### Running tasks
+
+```ts title="agent.ts"
+const support = client.agent('support'); // created on the server at first run
+
+const result = await support.run('Find the refund policy and summarize it', 120); // timeout in seconds
+if (result.success) {
+  console.log(result.output, `(${result.iterations} iterations)`);
+} else {
+  console.error('agent failed:', result.error);
+}
+```
+
+<Callout type="warn">
+  `run()` resolves even when the agent fails. The server responds `200` with `success: false` and an `error` message (including timeouts). Check `success`. The promise rejects only for transport or validation errors, for example `task is required` (400) or `agent is already running` (409).
+</Callout>
+
+- `timeout` is in **seconds**. If you omit it, the server's `default_timeout` setting applies (5 minutes by default).
+- An agent runs one task at a time. Concurrent `run`/`runStream` calls on the same ID get `409`.
+- `run()` and `runStream()` auto-create unknown agents. Use `createAgent()` to reserve an ID up front. It rejects with `agent already exists` (409) if the ID is taken and generates an ID when you omit it.
+
+<ApiPlayground endpoint="agents.run" />
+
+### Lifecycle
+
+```ts
+const agents = await client.listAgents();          // [{ id, status, created_at, last_run_at }]
+const info = await client.agent('support').status();
+
+await client.agent('support').stop();   // cancels the in-flight run; status → 'stopped'
+await client.agent('support').reset();  // clears the agent's memory and state; status → 'idle'
+await client.agent('support').delete(); // removes it from the server
+```
+
+`status()`, `stop()`, and `reset()` reject with `agent not found` for unknown IDs. `delete()` succeeds even if the ID does not exist, and it does not cancel a run in progress, so call `stop()` first.
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Agent ID.', required: true },
+    status: { type: "'idle' | 'running' | 'stopped'", description: 'Current state.', required: true },
+    created_at: { type: 'string', description: 'ISO timestamp.', required: true },
+    last_run_at: { type: 'string', description: "ISO timestamp of the last run. Agents that never ran report Go's zero time, '0001-01-01T00:00:00Z'." },
+  }}
+/>
+
+`RunResult` is `{ output: string; iterations: number; success: boolean; error?: string }`.
+
+### Live step events
+
+The `on*` helpers subscribe to the `agent:<id>` topic and filter the client's events by type. They need an open WebSocket. With `autoConnect` (the default) the client connects on construction. Otherwise call `await client.connect()` first.
+
+```ts title="trace.ts"
+await client.connect();
+const agent = client.agent('researcher');
+
+const offStep = agent.onStep(({ action, observation, is_final }) => {
+  console.log(`→ ${action}`, is_final ? '(final)' : '', observation.slice(0, 80));
+});
+const offTool = agent.onToolCall(({ tool, input }) => console.log(`tool ${tool}(${input})`));
+const offDone = agent.onComplete(({ output, iterations }) => console.log('done in', iterations));
+
+await agent.run('What changed in the last release?');
+offStep(); offTool(); offDone();
+```
+
+| Helper | Event | Payload |
+| --- | --- | --- |
+| `onStep` | `agent.step` | `StepEvent`: `{ action: string; observation: string; is_final: boolean }` |
+| `onToolCall` | `agent.tool_call` | `{ tool: string; input: string }` |
+| `onComplete` | `agent.completed` | `{ output: string; iterations: number }` |
+
+The server also emits `agent.started` with `{ task }`. Listen with `client.on('agent:<id>', ...)` and check `event.type`. The returned function removes the handler but leaves the topic subscription in place.
+
+For streamed output, see [`runStream`](/docs/sdk/streaming#agentidrunstream).
+
+## Connect
+
+Connect manages third-party integrations: a catalog of providers, configured **connectors**, per-subject credential **installations**, project/environment **links**, short-lived **tokens**, and signed inbound **triggers**. See the [Connect guide](/docs/guide/connect).
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `discover(query?)` | `GET /api/connect/discover?q=` | `Promise<CatalogEntry[]>` |
+| `list()` | `GET /api/connect/connectors` | `Promise<Connector[]>` |
+| `create(request)` | `POST /api/connect/connectors` | `Promise<Connector>` |
+| `get(ref)` | `GET /api/connect/connectors/:ref` | `Promise<Connector>` |
+| `delete(ref)` | `DELETE /api/connect/connectors/:ref` | `Promise<void>` |
+| `install(request)` | `POST /api/connect/installations` | `Promise<{ status: string }>` |
+| `listInstallations(connector?)` | `GET /api/connect/installations[?connector=]` | `Promise<Installation[]>` |
+| `attach(connector, projectId, environment?)` | `POST /api/connect/links` | `Promise<{ status: string }>` |
+| `detach(connector, projectId, environment?)` | `DELETE /api/connect/links?…` | `Promise<{ status: string }>` |
+| `listLinks(connector?)` | `GET /api/connect/links[?connector=]` | `Promise<ProjectLink[]>` |
+| `getToken(request)` | `POST /api/connect/tokens` | `Promise<TokenResponse>` |
+| `listTriggers(connector)` | `GET /api/connect/triggers?connector=` | `Promise<Trigger[]>` |
+| `registerTrigger(request)` | `POST /api/connect/triggers` | `Promise<Trigger>` |
+| `dispatchTrigger(ref, event, payload, signature?)` | `POST /api/connect/triggers/:ref` | `Promise<{ dispatched: number }>` |
+
+### Connector refs
+
+Connectors are addressed by a **ref** of the form `<provider>/<name>`, where the provider is lowercased. `create({ provider: 'GitHub', name: 'acme' })` produces the ref `github/acme`, returned as `Connector.ref`.
+
+`get()` also accepts a connector `id` or bare `name`. Every other method needs the exact ref.
+
+### End-to-end
+
+```ts title="connect.ts"
+// 1. Browse the catalog
+const catalog = await client.connectors.discover('git'); // [{ provider, display_name, category, auth_type, default_scopes }]
+
+// 2. Configure a connector
+const conn = await client.connectors.create({ provider: 'github', name: 'acme', auth_type: 'oauth2', scopes: ['repo'] });
+const ref = conn.ref; // 'github/acme'
+
+// 3. Store credentials for a subject (after your OAuth callback)
+await client.connectors.install({
+  connector: ref,
+  subject: { type: 'user', id: 'user-42' },
+  access_token: oauth.access_token,
+  refresh_token: oauth.refresh_token,
+  scopes: ['repo'],
+});
+
+// 4. Allow a project/environment to use it
+await client.connectors.attach(ref, 'proj-web', 'production');
+
+// 5. Mint a runtime token (server-side only)
+const token = await client.connectors.getToken({
+  connector: ref,
+  subject: { type: 'user', id: 'user-42' },
+  project_id: 'proj-web',
+  environment: 'production',
+});
+// → { token, token_type: 'Bearer', expires_at, scopes, connector: 'github/acme' }
+```
+
+Behavior worth knowing:
+
+- `create` rejects with `connector "<ref>" already exists` for a duplicate ref. If `auth_type` is empty, the server uses `'oauth2'`.
+- `install` upserts per subject (`type` + `id`). The token type defaults to `Bearer`.
+- `listInstallations` and `listLinks` filter by exact ref when you pass `connector`, and list every connector when you omit it. Installations come back with tokens redacted.
+- `attach` is idempotent and defaults `environment` to `'production'`. `detach` removes only the given `environment`. Omit it to detach the project from every environment.
+
+<Callout type="info">
+  `Connector.ref` and unfiltered `listInstallations()` / `listLinks()` need a server that supports them. On older servers `ref` is missing (build it as `` `${c.provider}/${c.name}` ``) and the unfiltered listings return `[]`.
+</Callout>
+- `getToken` enforces the link when `project_id` is set: it rejects if the connector is not attached to that project and environment (`'*'` matches any environment). It picks the installation matching `subject`. If `subject.type` is empty, it falls back to the first installation. Expired installations are refreshed only if the server has a refresher configured. Failures reject with the reason (HTTP 403).
+- `delete` also removes the connector's installations, links, and triggers.
+
+<Callout type="error">
+  `getToken` returns the stored provider access token. Call it only from trusted server code. The GoFlow server does not authenticate requests itself, so never expose `/api/connect/*` to browsers or untrusted networks without an authenticating proxy.
+</Callout>
+
+### Triggers (inbound webhooks)
+
+Register up to **3** triggers per connector. A trigger with an empty `event` or `'*'` matches every event.
+
+```ts title="triggers.ts"
+await client.connectors.registerTrigger({
+  connector: 'github/acme',
+  event: 'push',
+  environment: 'production',
+  signing_secret: process.env.GITHUB_WEBHOOK_SECRET,
+});
+
+const triggers = await client.connectors.listTriggers('github/acme'); // connector is required
+```
+
+Forward a provider webhook into GoFlow with `dispatchTrigger`. When a matching trigger has a `signing_secret`, the server verifies an HMAC-SHA256 hex digest of the **raw body**, with an optional `sha256=` prefix. Pass the body as a string so the bytes you sign are the bytes sent:
+
+```ts title="forward-webhook.ts"
+import { createHmac } from 'node:crypto';
+
+const body = JSON.stringify({ ref: 'refs/heads/main', commits: 3 });
+const signature = 'sha256=' + createHmac('sha256', process.env.GITHUB_WEBHOOK_SECRET!).update(body).digest('hex');
+
+const { dispatched } = await client.connectors.dispatchTrigger('github/acme', 'push', body, signature);
+```
+
+`payload` strings are sent as-is, and other values are `JSON.stringify`-ed. The event and signature travel in `X-Connect-Event` and `X-Connect-Signature`. Because those headers are not in the server's CORS allow-list, dispatch from server code only. Invalid signatures, or a connector with no triggers, reject with HTTP 401.
+
+### Types
+
+<Accordions>
+<Accordion title="Connector">
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: "Generated ID ('conn_…').", required: true },
+    ref: { type: 'string', description: "Canonical ref, '<provider>/<name>'. Pass it to every other Connect method.", required: true },
+    name: { type: 'string', description: 'Connector name.', required: true },
+    provider: { type: 'string', description: 'Lowercased provider.', required: true },
+    team_id: { type: 'string', description: 'Owning team, if set.' },
+    auth_type: { type: "'oauth2' | 'api_key' | 'mcp'", description: 'Credential type.', required: true },
+    default_scopes: { type: 'string[]', description: 'Scopes used when a token request specifies none.' },
+    metadata: { type: 'Record<string, string>', description: 'Free-form metadata.' },
+    created_at: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+</Accordion>
+<Accordion title="CatalogEntry">
+
+<TypeTable
+  type={{
+    provider: { type: 'string', description: 'Provider key.', required: true },
+    display_name: { type: 'string', description: 'Human-readable name.', required: true },
+    category: { type: 'string', description: 'Catalog category.', required: true },
+    auth_type: { type: 'ConnectAuthType', description: 'Credential type.', required: true },
+    default_scopes: { type: 'string[]', description: 'Suggested scopes.', required: true },
+  }}
+/>
+
+</Accordion>
+<Accordion title="Installation">
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: "Generated ID ('inst_…').", required: true },
+    connector_ref: { type: 'string', description: 'Connector ref.', required: true },
+    subject: { type: "{ type: 'app' | 'user' | 'org' | string; id?: string }", description: 'Who the credential belongs to.', required: true },
+    token_type: { type: 'string', description: "Defaults to 'Bearer'." },
+    scopes: { type: 'string[]', description: 'Granted scopes.' },
+    expires_at: { type: 'string', description: 'ISO timestamp. Zero time if no expiry.' },
+  }}
+/>
+
+</Accordion>
+<Accordion title="ProjectLink, Trigger, TokenRequest, TokenResponse">
+
+<TypeTable
+  type={{
+    'ProjectLink': { type: '{ connector_ref; project_id; environment; linked_at }', description: 'A connector attached to a project environment.' },
+    'Trigger': { type: '{ id; connector_ref; event; environment?; path?; signing_secret? }', description: 'Inbound webhook registration. signing_secret is returned to callers.' },
+    'TokenRequest': { type: '{ connector; subject; project_id?; environment?; scopes? }', description: 'Input to getToken().' },
+    'TokenResponse': { type: '{ token; token_type; expires_at; scopes?; connector }', description: 'expires_at is the installation expiry, or now + 15 minutes when none is set.' },
+  }}
+/>
+
+</Accordion>
+</Accordions>
+
+## Workspace
+
+Workspace runs a durable, filesystem-first agent. Sessions persist their history and turns across requests and restarts. Skills come from `agent/skills/*.md`, and memory slots can be scoped per principal (user or tenant). See the [Workspace guide](/docs/guide/workspace).
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `run({ session_id?, principal?, message })` | `POST /api/workspace/run` | `Promise<WorkspaceRunResult>` |
+| `listSessions()` | `GET /api/workspace/sessions` | `Promise<string[]>` |
+| `getSession(sessionId)` | `GET /api/workspace/sessions/:id` | `Promise<WorkspaceSession>` |
+| `listSkills()` | `GET /api/workspace/skills` | `Promise<Record<string, string>>` |
+| `recallMemory(slot?, principal?, query?)` | `GET /api/workspace/memory` | `Promise<WorkspaceMemoryEntry[]>` |
+| `saveMemory({ slot?, principal?, key, value })` | `POST /api/workspace/memory` | `Promise<{ status: string; key: string }>` |
+| `removeMemory(key, slot?, principal?)` | `DELETE /api/workspace/memory` | `Promise<{ status: string; key: string }>` |
+
+### Sessions and turns
+
+```ts title="workspace.ts"
+// First turn: the server creates a session ID
+const first = await client.workspace.run({ principal: 'user-42', message: 'Set up a staging deploy checklist.' });
+const sessionId = first.session_id; // 'sess-…'
+console.log(first.turn.assistant);
+
+// Later turns: pass the ID to continue with full history
+const next = await client.workspace.run({ session_id: sessionId, principal: 'user-42', message: 'Add a smoke-test step.' });
+console.log(next.turn.index, next.turn.usage);
+
+const session = await client.workspace.getSession(sessionId);
+console.log(session.turns.length, session.summary);
+```
+
+`run` is a single request/response with no streaming, and it rejects with `message is required` for an empty message. On servers without a workspace runtime, `run`, `getSession`, and the memory methods reject with `workspace agent runtime not configured` (503). `listSessions` returns `[]` and `listSkills` returns `{}` in that case.
+
+For a chat UI, `client.createChat({ mode: 'workspace' })` wraps `run` and tracks `sessionId` for you. See [UI stores](/docs/sdk/ui#modes).
+
+<ApiPlayground endpoint="workspace.run" />
+
+### Skills
+
+```ts
+const skills = await client.workspace.listSkills(); // { 'deploy': '# Deploy\n…', ... }
+```
+
+Keys are skill names (file names under `agent/skills/`). Values are the skill documents' Markdown content.
+
+### Memory
+
+Memory is key/value storage in named **slots**. The stock server defines a `default` slot scoped by principal, so each `principal` sees only its own entries.
+
+```ts title="memory.ts"
+await client.workspace.saveMemory({ principal: 'user-42', key: 'deploy.strategy', value: 'canary' });
+
+const all = await client.workspace.recallMemory('default', 'user-42');
+const matches = await client.workspace.recallMemory('default', 'user-42', 'deploy'); // q filter
+
+await client.workspace.removeMemory('deploy.strategy', 'default', 'user-42');
+```
+
+`slot` defaults to `'default'` everywhere. Note the different argument orders: `recallMemory(slot, principal, query)` and `removeMemory(key, slot, principal)`. `saveMemory` rejects with `key is required` for an empty key.
+
+### Types
+
+<Accordions>
+<Accordion title="WorkspaceRunResult and WorkspaceTurn">
+
+<TypeTable
+  type={{
+    session_id: { type: 'string', description: 'Session the turn belongs to (generated if not provided).', required: true },
+    'turn.index': { type: 'number', description: 'One-based turn number within the session.', required: true },
+    'turn.principal': { type: 'string', description: 'Principal for the turn.' },
+    'turn.user_message': { type: 'string', description: 'The message you sent.', required: true },
+    'turn.assistant': { type: 'string', description: 'Assistant reply.', required: true },
+    'turn.steps': { type: 'any[]', description: 'Tool/model steps taken.' },
+    'turn.usage': { type: 'Usage', description: 'Token usage.' },
+    'turn.started_at': { type: 'string', description: 'ISO timestamp.', required: true },
+    'turn.completed_at': { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+</Accordion>
+<Accordion title="WorkspaceSession">
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Session ID.', required: true },
+    principal: { type: 'string', description: 'Owning principal.' },
+    summary: { type: 'string', description: 'Rolling summary of older history.' },
+    history: { type: 'ChatMessage[]', description: 'Model-visible message history.', required: true },
+    turns: { type: 'WorkspaceTurn[]', description: 'All turns.', required: true },
+    state: { type: 'Record<string, any>', description: 'Arbitrary session state.' },
+    created_at: { type: 'string', description: 'ISO timestamp.', required: true },
+    updated_at: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+</Accordion>
+<Accordion title="WorkspaceMemoryEntry">
+
+<TypeTable
+  type={{
+    key: { type: 'string', description: 'Entry key.', required: true },
+    value: { type: 'string', description: 'Entry value.', required: true },
+    updated_at: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+</Accordion>
+</Accordions>
+
+## Tools
+
+`client.tools` is the server's tool hub: every tool from the server registry, upstream MCP servers, custom tools, and GoFlow's own tools, under qualified names `<source>.<tool>`. It needs a server with the MCP/tool platform enabled (`MCPConfig`); otherwise these routes answer `404`.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `list({ q?, limit? })` | `GET /api/tools?q=&limit=` | `Promise<ToolSummary[]>` |
+| `search(query, limit?)` | `GET /api/tools?q=&limit=` | `Promise<ToolSummary[]>` |
+| `get(name)` | `GET /api/tools/:name` | `Promise<ToolInfo>` |
+| `call(name, args?)` | `POST /api/tools/:name/call` | `Promise<T>` (the tool's `output`) |
+| `batch(request)` | `POST /api/tools/batch` | `Promise<ToolBatchResult>` |
+| `run(code, options?)` | `POST /api/tools/run` | `Promise<ToolRunResult>` |
+
+```ts title="tools.ts"
+const found = await client.tools.search('failed jobs', 5); // [{ name, description, args, read_only, score }]
+const schema = await client.tools.get(found[0].name);       // full input_schema
+
+const jobs = await client.tools.call('goflow.jobs_list', { status: 'failed' });
+
+// Several calls in one round trip; later calls can reference earlier outputs
+const { results } = await client.tools.batch({
+  calls: [
+    { id: 'jobs', tool: 'goflow.jobs_list', args: { status: 'failed' } },
+    { id: 'first', tool: 'goflow.job_get', args: { id: { $ref: 'jobs.0.id' } } },
+  ],
+  stop_on_error: true,
+});
+```
+
+- In `ToolSummary.args`, required argument names end with `*`.
+- `batch` runs calls concurrently, ordered by their `$ref` / `"${id.path}"` dependencies. `select` trims each output, and `return` limits which call IDs come back.
+- `run` executes a code-mode script (`await tools.<source>.<tool>(...)`) on the server. It answers `501` when code mode is disabled. Script errors come back in `ToolRunResult.error` with a `200`.
+
+### Custom tool definitions
+
+`client.tools.definitions` manages user-defined tools. They become callable right away as `custom.<name>`.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `list()` | `GET /api/tools/definitions` | `Promise<CustomToolDefinition[]>` |
+| `create(definition)` | `POST /api/tools/definitions` | `Promise<CustomToolDefinition>` |
+| `get(name)` | `GET /api/tools/definitions/:name` | `Promise<CustomToolDefinition>` |
+| `update(name, definition)` | `PUT /api/tools/definitions/:name` | `Promise<CustomToolDefinition>` |
+| `delete(name)` | `DELETE /api/tools/definitions/:name` | `Promise<{ status: 'deleted' }>` |
+| `test(name, args?)` | `POST /api/tools/definitions/:name/test` | `Promise<T>` (the tool's `output`) |
+
+```ts title="custom-tool.ts"
+await client.tools.definitions.create({
+  name: 'weather',
+  description: 'Current weather for a city',
+  kind: 'http',
+  read_only: true,
+  http: { method: 'GET', url: 'https://api.example.com/weather/{{city}}', headers: { Authorization: 'Bearer {{env.WEATHER_KEY}}' } },
+});
+const now = await client.tools.definitions.test('weather', { city: 'Oslo' });
+```
+
+Names must match `^[a-z][a-z0-9_]{0,63}$`. Unknown fields are rejected (`400`), an existing name gives `409`. `update` replaces the whole definition. `{{env.NAME}}` reads only allow-listed environment variables.
+
+<Callout type="error">
+  Custom tools run code and outbound HTTP calls on your server. Expose `/api/tools/definitions` only to trusted callers.
+</Callout>
+
+## MCP servers
+
+`client.mcp` attaches upstream [MCP](https://modelcontextprotocol.io) servers to the tool hub at runtime. Their tools appear as `<name>.<tool>`.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `listServers()` | `GET /api/mcp/servers` | `Promise<MCPServerStatus[]>` |
+| `addServer(config)` | `POST /api/mcp/servers` | `Promise<MCPServerStatus \| { name }>` |
+| `removeServer(name)` | `DELETE /api/mcp/servers/:name` | `Promise<{ status: 'removed'; name }>` |
+
+```ts title="mcp.ts"
+await client.mcp.addServer({ name: 'github', command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'], env: { GITHUB_TOKEN: token } });
+await client.mcp.addServer({ name: 'docs', url: 'https://mcp.example.com/mcp', headers: { Authorization: `Bearer ${key}` } });
+
+const servers = await client.mcp.listServers(); // [{ config, connected, server, tools, error? }]
+await client.mcp.removeServer('docs');
+```
+
+- Set exactly one of `command` (stdio) or `url` (Streamable HTTP). The name may not contain a dot.
+- `timeout` is a duration string such as `"30s"` or `"2m"` (integer nanoseconds also work). The default is 60 s. Responses show it in nanoseconds.
+- `addServer` answers `409` for a duplicate name and `502` when the server cannot be reached. `listServers` redacts secret-looking header and env values.
+
+## Memory
+
+`client.memory` is long-term memory: facts extracted from conversations (or stored verbatim), scoped by user, agent, run, or namespace, with hybrid search and a change history. It needs a server started with a `Memory` backend; otherwise these routes answer `404`.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `add(request)` | `POST /api/memory/memories` | `Promise<MemoryAddResult>` |
+| `list(options?)` | `GET /api/memory/memories?…` | `Promise<MemoryItem[]>` |
+| `deleteAll(scope)` | `DELETE /api/memory/memories?…` | `Promise<{ deleted: true }>` |
+| `get(id)` | `GET /api/memory/memories/:id` | `Promise<MemoryItem>` |
+| `update(id, { text?, metadata? })` | `PUT /api/memory/memories/:id` | `Promise<MemoryItem>` |
+| `delete(id)` | `DELETE /api/memory/memories/:id` | `Promise<{ deleted: true }>` |
+| `history(id)` | `GET /api/memory/memories/:id/history` | `Promise<MemoryEvent[]>` |
+| `search(request)` | `POST /api/memory/search` | `Promise<MemoryHit[]>` |
+
+```ts title="memory.ts"
+const { results } = await client.memory.add({
+  user_id: 'u-42',
+  messages: [{ role: 'user', content: "I'm vegetarian and I live in Oslo." }],
+});
+// results: [{ id, text, event: 'ADD' | 'UPDATE' | 'INVALIDATE' | 'DELETE' | 'NOOP' }]
+
+const hits = await client.memory.search({ user_id: 'u-42', query: 'dinner ideas', limit: 5 });
+const all = await client.memory.list({ user_id: 'u-42', categories: ['food'], limit: 50 });
+const changes = await client.memory.history(hits[0].id);
+```
+
+- Fields use the wire names (`user_id`, `agent_id`, `run_id`, `namespace`). `deleteAll` requires at least one of them.
+- `add` infers facts with the server's LLM when it has one. Pass `infer: false` to store each message verbatim.
+- `list` returns current memories. Pass `as_of` (RFC 3339) for a point in time, or `include_invalid: true` for superseded ones too. `filters` match top-level metadata exactly.
+
+## Traces
+
+`client.traces` reads the server's in-memory trace store: workflow, job, agent, LLM, tool, HTTP, and factory mission spans. It needs tracing enabled on the server; otherwise these routes answer `404`.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `list(options?)` | `GET /api/traces?kind=&status=&q=&since=&attr=&limit=` | `Promise<TraceSummary[]>` |
+| `get(traceId)` | `GET /api/traces/:traceId` | `Promise<TraceDetail>` |
+| `span(traceId, spanId)` | `GET /api/traces/:traceId/spans/:spanId` | `Promise<SpanData>` |
+| `stream({ trace_id?, kind?, signal? })` | `GET /api/traces/stream` (SSE) | `AsyncGenerator<SpanData>` |
+
+```ts title="traces.ts"
+const failing = await client.traces.list({ status: 'error', since: '1h', limit: 20 });
+const forJob = await client.traces.list({ attr: { 'job.id': jobId } });
+const { spans } = await client.traces.get(failing[0].trace_id);
+
+for await (const span of client.traces.stream({ trace_id: failing[0].trace_id })) {
+  console.log(span.kind, span.name, span.status);
+}
+```
+
+- `since` takes an RFC 3339 time or a Go duration such as `15m`. `attr` entries are sent as repeated `attr=key:value`. `limit` defaults to 100, capped at 1000.
+- `status: 'error'` also matches traces whose root succeeded but that contain a failed span.
+- `stream` replays the spans already recorded for `trace_id`, then sends live span starts and ends. Break out of the loop or abort `signal` to close it.
+
+## Factory
+
+`client.factory` drives the software factory: projects, work orders, missions, signed QA receipts, and t3 approvals. It needs a server with the factory enabled; otherwise these routes answer `404`. Errors carry a machine-readable `GoFlowError.code` (`not_found`, `invalid_request`, `forbidden`, `invalid_transition`, `conflict`, or a specific conflict such as `receipt_stale`).
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `projects.list()` | `GET /api/factory/v1/projects` | `Promise<FactoryProject[]>` |
+| `projects.create(input)` | `POST /api/factory/v1/projects` | `Promise<FactoryProject>` |
+| `projects.get(id)` / `update(id, patch)` / `delete(id)` | `GET` / `PATCH` / `DELETE /api/factory/v1/projects/:id` | `FactoryProject` / `FactoryProject` / `void` |
+| `workOrders.list(projectId, { status?, q? })` | `GET /api/factory/v1/projects/:id/work-orders` | `Promise<FactoryWorkOrder[]>` |
+| `workOrders.create(projectId, input)` | `POST /api/factory/v1/projects/:id/work-orders` | `Promise<FactoryWorkOrder>` |
+| `workOrders.get(id)` / `update(id, patch)` | `GET` / `PATCH /api/factory/v1/work-orders/:id` | `Promise<FactoryWorkOrder>` |
+| `workOrders.start(id)` | `POST /api/factory/v1/work-orders/:id/start` | `Promise<FactoryMission>` |
+| `missions.list({ project_id?, status?, work_order_id? })` | `GET /api/factory/v1/missions` | `Promise<FactoryMission[]>` |
+| `missions.get(id)` | `GET /api/factory/v1/missions/:id` | `Promise<FactoryMission>` |
+| `missions.cancel(id, reason?)` / `retry(id)` | `POST /api/factory/v1/missions/:id/cancel` / `retry` | `Promise<FactoryMission>` |
+| `receipts.get(id)` | `GET /api/factory/v1/receipts/:id` | `Promise<FactoryReceipt>` |
+| `receipts.verify(receipt, headSha?)` | `POST /api/factory/v1/receipts/verify` | `Promise<{ valid; reason }>` |
+| `approvals.list(status?)` / `get(id)` | `GET /api/factory/v1/approvals[/:id]` | `FactoryApproval[]` / `FactoryApproval` |
+| `approvals.approve(id, decision)` / `reject(id, decision)` | `POST /api/factory/v1/approvals/:id/approve` / `reject` | `Promise<FactoryApproval>` |
+| `keys()` | `GET /api/factory/v1/keys` | `Promise<FactoryKeyInfo>` |
+| `stats()` | `GET /api/factory/v1/stats` | `Promise<FactoryStats>` |
+| `events({ project_id?, work_order_id?, mission_id?, signal? })` | `GET /api/factory/v1/events` (SSE) | `AsyncGenerator<FactoryEvent>` |
+
+```ts title="factory.ts"
+const project = await client.factory.projects.create({
+  key: 'WEB',
+  name: 'Web app',
+  repo: { provider: 'github', owner: 'acme', name: 'web' },
+  settings: { checks: [{ name: 'test', command: 'npm test' }], shell_allow: ['npm', 'node'] },
+});
+
+const wo = await client.factory.workOrders.create(project.id, {
+  title: 'Add password reset',
+  acceptance_criteria: ['A reset email is sent', 'The link expires after 1 hour'],
+  risk_tier: 't2',
+});
+const mission = await client.factory.workOrders.start(wo.id);
+
+for await (const ev of client.factory.events({ mission_id: mission.id })) {
+  console.log(ev.type, ev.data);
+  if (ev.type === 'merge.decided') break;
+}
+
+// t3 changes wait for a person
+const [pending] = await client.factory.approvals.list('pending');
+if (pending) await client.factory.approvals.approve(pending.id, { decided_by: 'ana@acme.com', comment: 'Reviewed the diff' });
+```
+
+- Project keys match `^[A-Z][A-Z0-9]{1,9}$`. `projects.delete` resolves to `undefined` (the server answers `204`).
+- `workOrders.list` accepts several statuses separated by commas (`status: 'new,ready'`). `q` matches key, title, description, and labels.
+- Only work assigned to the factory (`assignee: { type: 'agent', id: 'factory' }`, the default) can be started. An invalid status change answers `409 invalid_transition`.
+- `approve` and `reject` need `decided_by` to name a person. Agent, system, or bot identities get `403 forbidden`.
+- `receipts.verify` checks the Ed25519 signature against the factory key, and that the receipt is for `headSha` (or its mission's current head). It answers `200` with `valid: false` and a `reason` on failure.

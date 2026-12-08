@@ -1,0 +1,183 @@
+---
+title: goflow mcp
+description: Serve GoFlow to Claude, Cursor, Codex and OpenAI over MCP, scaffold MCP servers in Go, attach upstream MCP servers, and print client configs.
+icon: Cable
+---
+
+`goflow mcp` covers the [Model Context Protocol](/docs/guide/mcp) in three directions: serving GoFlow to AI clients, attaching other MCP servers to a GoFlow server, and building your own.
+
+```bash title="Usage"
+goflow mcp <command> [flags]
+```
+
+| Command | Runs | Description |
+| --- | --- | --- |
+| `goflow mcp serve` | locally, calls the API | stdio MCP server for Claude Desktop/Code, Cursor and Codex |
+| `goflow mcp new <name>` | locally | Scaffold an MCP server in Go |
+| `goflow mcp add <name>` | `POST /api/mcp/servers` | Attach an upstream MCP server |
+| `goflow mcp list` | `GET /api/mcp/servers` | List attached MCP servers |
+| `goflow mcp remove <name>` | `DELETE /api/mcp/servers/:name` | Detach an MCP server |
+| `goflow mcp config <client>` | locally | Print a client configuration snippet |
+
+`add`, `list` and `remove` need a server with MCP enabled (the default for `goflow server`; see [Services](/docs/cli/service#server)).
+
+## mcp serve
+
+Run an MCP server on stdin/stdout. It builds the same tool hub as the server's `/mcp` endpoint: the `goflow` tools (agents, AI, workflows, queues, Connect, workspace) call your GoFlow server's REST API, upstream MCP servers from `--config` and custom tools from `--tools-file` join it, and code mode runs locally.
+
+```bash title="Usage"
+goflow mcp serve [flags]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--mode` | `gateway` | `gateway` exposes `search_tools`, `describe_tools`, `call_tools` and `run_code`. `direct` exposes one MCP tool per hub tool. |
+| `--read-only` | `false` | Hide goflow tools that change state. |
+| `--no-code` | `false` | Disable `run_code` and script tools. |
+| `--manage-tools` | `false` | Add `create_custom_tool`, `update_custom_tool`, `delete_custom_tool`, `list_custom_tools` and `get_custom_tool`. |
+| `--allow-script-tools` | `false` | Let the model create script tools. Requires `--manage-tools`. |
+| `--config` | `.goflow/mcp.json` | Upstream MCP servers file. Accepts `{"servers": [...]}` or the Claude-style `{"mcpServers": {"name": {...}}}`. |
+| `--tools-file` | `.goflow/tools.json` | Custom tool definitions store. |
+| `--tools-allowed-env` | `""` | Comma-separated env vars custom HTTP tools may read via `{{env.NAME}}`. |
+| `--tools-allow-private-network` | `false` | Let custom HTTP tools reach loopback and private addresses. |
+
+The GoFlow server comes from the global `--url` (or `GOFLOW_URL` / `GOFLOW_API_URL` / `api.url`, default `http://localhost:8080`) and the key from `--api-key` (or `GOFLOW_API_KEY`), sent as `Authorization: Bearer <key>`. Unset flags fall back to the config file's `mcp.*` and `tools.*` keys.
+
+<Callout type="warn">
+Only MCP protocol messages are written to stdout. Logs (startup, unreachable upstream servers) go to stderr, so the process is safe to launch from any MCP client.
+</Callout>
+
+Rules:
+
+- `--read-only` can't be combined with `--manage-tools`.
+- `--allow-script-tools` needs `--manage-tools`.
+- `--config` here shadows the global `--config`; `goflow.yaml` is still found in `.` and `~/.goflow`.
+- Upstream servers connect in the background, so a slow or dead server doesn't delay startup. The command exits 0 when the client closes stdin.
+
+```bash title="Examples"
+goflow mcp serve
+goflow mcp serve --read-only --mode direct
+GOFLOW_URL=https://goflow.example.com GOFLOW_API_KEY=... goflow mcp serve --manage-tools
+```
+
+## mcp new
+
+Scaffold a Go MCP server with typed tools, tests, a Dockerfile and client configs (`pkg/mcp/scaffold`).
+
+```bash title="Usage"
+goflow mcp new <name> [flags]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--module` | `<name>` | Go module path. |
+| `--description` | `An MCP server built with GoFlow.` | Server description for the README and instructions. |
+| `--dir` | `./<name>` | Output directory. It must not exist or must be empty. |
+
+`<name>` is lowercase letters, digits and dashes (2 to 63 characters, starting with a letter).
+
+```bash title="Terminal"
+goflow mcp new weather-mcp --module github.com/acme/weather-mcp
+cd weather-mcp
+go mod tidy && go test ./...
+go run .              # stdio
+go run . -http :3333  # http://localhost:3333/mcp
+```
+
+## mcp add
+
+Attach an MCP server to the GoFlow server. Its tools join the hub as `<name>.<tool>` and the config is saved to the server's `.goflow/mcp.json` (mode `0600`).
+
+```bash title="Usage"
+goflow mcp add <name> --command C [--args a,b] [--env K=V]...
+goflow mcp add <name> --url U [--header K=V]...
+```
+
+| Flag | Description |
+| --- | --- |
+| `--command` | Command that starts a stdio MCP server, such as `npx`. |
+| `--args` | Command arguments, comma-separated (values may start with `-`). |
+| `--env` | Environment variable for the command, `K=V`. Repeatable; the value may contain `=` and commas. |
+| `--url` | Streamable HTTP MCP server URL. |
+| `--header` | HTTP header for `--url`, `K=V`. Repeatable. |
+
+Give exactly one of `--command` or `--url`. `--args` and `--env` only apply to `--command`, and `--header` only to `--url`.
+
+<Callout type="info">
+On this command `--url` is the upstream MCP server, which shadows the global `--url`. Point it at your GoFlow server with `GOFLOW_URL` or `api.url` in `goflow.yaml`.
+</Callout>
+
+```bash title="Examples"
+goflow mcp add github --command npx --args -y,@modelcontextprotocol/server-github --env GITHUB_TOKEN=$GITHUB_TOKEN
+goflow mcp add docs --url https://mcp.example.com/mcp --header "Authorization=Bearer $TOKEN"
+GOFLOW_URL=https://goflow.example.com goflow mcp add graphiti --url http://graphiti:8000/mcp/
+```
+
+```text title="Output"
+✓ Attached MCP server github (26 tools)
+```
+
+The server answers `409` when the name is taken and `502` when it can't connect.
+
+## mcp list
+
+```bash title="Usage"
+goflow mcp list [--json]
+```
+
+```text title="Output"
+NAME    TRANSPORT  TARGET                                    TOOLS  STATUS
+docs    http       https://mcp.example.com/mcp               3      connected
+github  stdio      npx -y @modelcontextprotocol/server-github  26     connected
+```
+
+`--json` prints the raw response. Secrets in `env` and `headers` are redacted by the server.
+
+## mcp remove
+
+```bash title="Usage"
+goflow mcp remove <name>
+```
+
+Disconnects the server, removes its tools and updates `.goflow/mcp.json`. Alias: `goflow mcp rm`.
+
+## mcp config
+
+Print a configuration snippet that connects an AI client to GoFlow, using the configured server URL (`--url`, `GOFLOW_URL`, `api.url`). The snippet goes to stdout and a line naming the file it belongs in goes to stderr, so you can redirect stdout straight into a file. The API key is always the placeholder `<GOFLOW_API_KEY>` (shell snippets use `$GOFLOW_API_KEY`).
+
+```bash title="Usage"
+goflow mcp config <claude|claude-code|cursor|codex|openai>
+```
+
+| Client | Snippet | Transport |
+| --- | --- | --- |
+| `claude` (also `claude-desktop`) | `claude_desktop_config.json` entry running `goflow mcp serve` | stdio |
+| `claude-code` | `claude mcp add` commands for the stdio bridge and the HTTP endpoint | stdio or HTTP |
+| `cursor` | `.cursor/mcp.json` entry for `<url>/mcp` with a Bearer header | Streamable HTTP |
+| `codex` | `~/.codex/config.toml` `[mcp_servers.goflow]` table | stdio |
+| `openai` | Responses API call with an `mcp` tool pointing at `<url>/mcp` | Streamable HTTP |
+
+```bash title="Terminal"
+goflow mcp config cursor --url https://goflow.example.com
+```
+
+```json title=".cursor/mcp.json"
+{
+  "mcpServers": {
+    "goflow": {
+      "url": "https://goflow.example.com/mcp",
+      "headers": { "Authorization": "Bearer <GOFLOW_API_KEY>" }
+    }
+  }
+}
+```
+
+For `openai`, stderr also warns when the URL isn't public HTTPS: OpenAI's remote MCP tool must reach your server over the internet.
+
+## Related
+
+<Cards>
+  <Card title="MCP guide" href="/docs/guide/mcp" description="Gateway mode, clients, upstream servers and security." />
+  <Card title="Tool hub" href="/docs/guide/tool-hub" description="Batch calls, code mode and custom tools." />
+  <Card title="goflow tools" href="/docs/cli/tools" description="Search, call and manage tools from the terminal." />
+</Cards>

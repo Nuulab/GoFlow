@@ -1,0 +1,311 @@
+---
+title: Queues
+description: Run background jobs on DragonflyDB or Redis with typed payloads, priorities, retries, batch workers, delayed jobs and a dead-letter queue.
+icon: ListOrdered
+---
+
+`pkg/queue` stores jobs in DragonflyDB or any Redis-compatible server. Producers enqueue typed jobs; workers in the same or other processes dequeue them and dispatch on `job.Type`.
+
+<Mermaid
+  chart={`flowchart LR
+  P[Producer<br/>Enqueue] -->|Priority = 0| L[(goflow:jobs<br/>list, FIFO)]
+  P -->|Priority > 0| Z[(goflow:jobs:priority<br/>sorted set)]
+  S[(goflow:jobs:scheduled<br/>delayed jobs)] -->|due jobs, on Dequeue| L
+  Z --> W[Worker pool]
+  L --> W
+  W --> H{handler}
+  H -->|nil| OK([done])
+  H -->|error, attempts left| L
+  H -->|error, no attempts left<br/>or unknown type| D[(DLQ)]
+  D -.->|Retry / RetryAll| L`}
+/>
+
+## Connect
+
+```go
+import "github.com/nuulab/goflow/pkg/queue"
+
+q, err := queue.NewDragonflyQueue(queue.Config{
+    Address:   "localhost:6379",
+    QueueName: "goflow:jobs",
+})
+if err != nil {
+    log.Fatal(err) // fails if the server does not answer PING within 5s
+}
+defer q.Close()
+```
+
+<TypeTable
+  type={{
+    Address: { type: 'string', description: 'host:port of DragonflyDB or Redis.', required: true },
+    Password: { type: 'string', description: 'AUTH password.' },
+    Database: { type: 'int', description: 'Redis database number.', default: '0' },
+    QueueName: { type: 'string', description: 'Key of the FIFO list. The priority set, DLQ list and scheduled set use this as a prefix.', required: true },
+    MaxRetries: { type: 'int', description: 'Default total attempts, applied on Enqueue to jobs whose MaxRetries is 0. A job\'s own WithMaxRetries wins.' },
+  }}
+/>
+
+`queue.DefaultConfig()` returns `localhost:6379`, `goflow:jobs` and `MaxRetries: 3`. `q.Client()` exposes the underlying `*redis.Client` for the DLQ, locks and other helpers.
+
+For tests, development or a single process without Redis, `queue.NewMemoryQueue(queue.Config{MaxRetries: 3})` implements the same `Queue` interface in memory, with priorities, delayed jobs and an in-memory dead-letter list (`DLQJobs()`).
+
+Run DragonflyDB locally:
+
+```bash
+docker run -d -p 6379:6379 docker.dragonflydb.io/dragonflydb/dragonfly
+```
+
+## Enqueue jobs
+
+```go
+type EmailPayload struct {
+    To      string `json:"to"`
+    Subject string `json:"subject"`
+}
+
+job, err := queue.NewJob("send_email", EmailPayload{To: "ada@example.com", Subject: "Welcome"})
+if err != nil {
+    return err // payload not JSON-encodable
+}
+job.WithPriority(10).WithMaxRetries(3).WithMetadata("user_id", "42")
+
+if err := q.Enqueue(ctx, job); err != nil {
+    return err
+}
+```
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'Random 32-character hex ID, set by NewJob.' },
+    Type: { type: 'string', description: 'Routes the job to a handler.' },
+    Payload: { type: 'json.RawMessage', description: 'JSON-encoded payload. Decode with job.UnmarshalPayload(&v).' },
+    Priority: { type: 'int', description: 'Greater than 0 puts the job in the priority set; higher runs first.', default: '0' },
+    MaxRetries: { type: 'int', description: 'Total attempts before the job goes to the DLQ.', default: '0 (one attempt)' },
+    Attempts: { type: 'int', description: 'Failed attempts so far, incremented by the worker.' },
+    Metadata: { type: 'map[string]string', description: 'Free-form tags.' },
+    CreatedAt: { type: 'time.Time', description: 'Set by NewJob.' },
+  }}
+/>
+
+Dequeue always drains the priority set (highest priority first) before taking the oldest job from the FIFO list.
+
+## Process jobs with a worker
+
+```go
+worker := queue.NewWorker(q)
+
+worker.Handle("send_email", func(ctx context.Context, job *queue.Job) error {
+    var p EmailPayload
+    if err := job.UnmarshalPayload(&p); err != nil {
+        return err
+    }
+    return mailer.Send(ctx, p.To, p.Subject)
+})
+
+worker.Start(ctx, 10) // 10 goroutines; returns immediately
+<-ctx.Done()
+worker.Stop()
+```
+
+Retry behaviour:
+
+1. A handler error (or a panic, which is recovered and turned into an error) increments `job.Attempts`.
+2. If `Attempts < MaxRetries`, the job is pushed back onto the queue immediately (no backoff) and will be picked up again behind the jobs already waiting.
+3. Otherwise the job goes to the dead-letter queue. Jobs whose type has no handler go there straight away.
+
+`MaxRetries` is the total number of attempts. A job without one gets `Config.MaxRetries` when it is enqueued on a `DragonflyQueue` or `MemoryQueue`; `worker.WithMaxRetries(n)` sets a fallback for queues without a config. A job that ends up with `MaxRetries` 0 gets one attempt.
+
+<Callout type="warn" title="Delivery guarantees">
+  - A job is removed from Redis when it is dequeued. If the process dies mid-job, the job is lost (at-most-once). Persist important work elsewhere or make producers able to re-enqueue.
+  - Retries have no delay. For backoff, return `nil` and re-enqueue the job yourself with [`queue.EnqueueDelayed`](#delayed-and-scheduled-jobs).
+</Callout>
+
+## Dead-letter queue
+
+There are two dead-letter stores; which one a worker uses depends on configuration.
+
+<Tabs items={['queue.DLQ (recommended)', 'Built-in list']}>
+  <Tab value="queue.DLQ (recommended)">
+    ```go
+    dlq := queue.NewDLQ(q.Client(), "jobs") // key goflow:dlq:jobs, capped at 10,000 entries
+    dlq.AddAlerter(queue.NewSlackAlerter(os.Getenv("SLACK_WEBHOOK_URL"), "#alerts"))
+    dlq.AddAlerter(queue.NewLogAlerter(log.Printf))
+    dlq.AddAlerter(&queue.CallbackAlerter{Callback: func(e queue.DLQEntry) {
+        metrics.JobToDLQ()
+    }})
+
+    worker := queue.NewWorker(q).WithDLQ(dlq, "worker-1")
+    ```
+
+    Entries are `DLQEntry{Job, Error, FailedAt, Attempts, WorkerID}`. Inspect and recover:
+
+    ```go
+    entries, _ := dlq.Get(ctx, 0, 49) // newest first
+    n, _ := dlq.Len(ctx)
+    _ = dlq.Retry(ctx, q, 0)          // re-enqueue one entry with Attempts reset
+    count, _ := dlq.RetryAll(ctx, q)
+    _ = dlq.Purge(ctx)
+    ```
+
+    `goflow-server` uses this DLQ (`goflow:dlq:jobs`), and the REST `/api/dlq` endpoints and `goflow dlq` CLI commands read it.
+  </Tab>
+  <Tab value="Built-in list">
+    Without `WithDLQ`, a `*DragonflyQueue` moves failed jobs to the list `<QueueName>:dlq`, adding `dlq_reason` and `dlq_time` metadata.
+
+    ```go
+    failed, _ := q.GetDLQJobs(ctx, 50)
+    ```
+
+    This list has no alerting or retry helpers.
+  </Tab>
+</Tabs>
+
+Alerters run in their own goroutine. `NewWebhookAlerter(url)` POSTs the entry as JSON; `NewSlackAlerter(webhookURL, channel)` posts a Slack message.
+
+## Worker stats and status events
+
+Workers count what they do and report every job status change, which is what a dashboard or API needs:
+
+```go
+worker := queue.NewWorker(q).WithDLQ(dlq, "worker-1")
+worker.OnStatus(func(e queue.StatusEvent) {
+    // e.Status: running, completed, pending (e.Retrying = true after a failed attempt), failed
+    log.Printf("%s %s attempts=%d err=%q took=%s", e.Job.ID, e.Status, e.Attempts, e.Error, e.Duration)
+    _ = store.Append(ctx, queue.Event{Type: e.EventType(), JobID: e.Job.ID, JobType: e.Job.Type,
+        WorkerID: e.WorkerID, Error: e.Error, Duration: e.Duration})
+})
+worker.Start(ctx, 10)
+
+st := worker.Stats()
+// st.Workers (running goroutines), st.Active (jobs in progress),
+// st.Completed, st.Failed, st.Retried, st.Processed (totals since start),
+// st.Completed24h, st.Failed24h (rolling 24h), st.Throughput (runs/second over the last minute)
+```
+
+Listeners run synchronously on the worker goroutine, so keep them fast. `StatusEvent.EventType()` maps the status to `job.started`, `job.completed`, `job.retried` or `job.dlq`. `PartitionedWorker` and `BatchProcessor` have the same `OnStatus` and `Stats` methods. Counters are per process.
+
+## Batch workers
+
+`BatchProcessor` collects jobs of one type and hands them to a handler together, for example to make one bulk embedding or insert call.
+
+```go
+bp := queue.NewBatchProcessor(q, q.Client())
+
+bp.HandleBatch("embed_document", 50, func(ctx context.Context, jobs []*queue.Job) []error {
+    texts := make([]string, len(jobs))
+    for i, j := range jobs {
+        var p struct{ Text string `json:"text"` }
+        _ = j.UnmarshalPayload(&p)
+        texts[i] = p.Text
+    }
+    if err := embedAndStore(ctx, texts); err != nil {
+        errs := make([]error, len(jobs))
+        for i := range errs {
+            errs[i] = err
+        }
+        return errs
+    }
+    return nil // all succeeded
+})
+bp.WithTimeout("embed_document", 2*time.Second)
+
+bp.Start(ctx) // non-blocking; stops when ctx is cancelled
+```
+
+- A batch is flushed when it reaches the batch size or when the timeout (default 5s) has passed since its first job.
+- One dispatcher dequeues for all registered types and routes by `job.Type`. Jobs of types the processor does not handle are put back on the queue.
+- Return a slice aligned with `jobs`; a non-nil entry marks that job failed (missing entries count as success, and a panic fails the whole batch). Failed jobs are re-enqueued while `Attempts < MaxRetries`; after that they go to the DLQ set with `bp.WithDLQ(dlq, "batch-1")`, or to the queue's built-in dead-letter list when there is none.
+
+<Callout type="warn">
+  Because unhandled types are re-enqueued, give batch jobs their own `QueueName` instead of sharing a queue with a regular `Worker`.
+</Callout>
+
+## Delayed and scheduled jobs
+
+```go
+_ = queue.EnqueueDelayed(ctx, q, reminderJob, 30*time.Minute)
+_ = queue.EnqueueAt(ctx, q, renewalJob, renewalDate)
+// or directly: q.EnqueueDelayed(ctx, job, d) / q.EnqueueAt(ctx, job, t)
+```
+
+`queue.EnqueueAt` works with any queue that implements `queue.DelayedEnqueuer`: `DragonflyQueue`, `AdvancedQueue`, `MemoryQueue`, `ShardedQueue` and `EventRecorder` (when its inner queue does). For other queues it returns `queue.ErrDelayNotSupported` unless the time is not in the future, in which case it enqueues immediately. The job's `RunAt` field records the scheduled time.
+
+On Redis, delayed jobs wait in the sorted set `<QueueName>:scheduled` and do not count in `Len`; `q.ScheduledLen(ctx)` counts them and `q.ListScheduled(ctx, limit)` lists them, soonest first (the server serves this at `GET /api/queue/scheduled`). Every `Dequeue` first moves due jobs to the ready queue, so a running `Worker` picks them up with no extra process. Each job is claimed with `ZREM` before it is enqueued, so several workers never deliver it twice.
+
+If nothing dequeues from the queue (for example a producer-only process that wants due jobs visible in `Len`), run a `Scheduler`, which promotes due jobs every second:
+
+```go
+sched := queue.NewScheduler(q) // q is a *queue.DragonflyQueue
+sched.Start(ctx)
+defer sched.Stop()
+_ = sched.ScheduleAfter(ctx, job, time.Hour) // same as q.EnqueueDelayed
+```
+
+`queue.NewAdvancedQueue(cfg)` bundles a queue with `EnqueueDelayed`, `EnqueueAt` and `EnqueueWithDependency` and starts its own scheduler; `aq.Close()` stops it.
+
+## Rate limits, dependencies and progress
+
+```go
+// Fixed-window rate limit per job type (call it from your handler)
+rl := queue.NewRateLimiter(q.Client())
+rl.SetLimit("call_openai", 60, time.Minute)
+if err := rl.WaitForSlot(ctx, "call_openai"); err != nil {
+    return err
+}
+
+// Hold a job until another finishes
+deps := queue.NewDependencyManager(q.Client())
+_ = deps.AddWithDependency(ctx, reportJob, extractJob.ID)
+// in the extract handler, after success:
+_ = deps.Complete(ctx, extractJob.ID, q) // enqueues waiting dependents
+
+// Progress reporting (24h TTL)
+pt := queue.NewProgressTracker(q.Client())
+_ = pt.Start(ctx, job.ID)                       // required before Update
+_ = pt.Update(ctx, job.ID, 40, "embedding chunk 4/10")
+p, _ := pt.Get(ctx, job.ID)                     // Percent, Message, EstimatedEnd
+_ = pt.Complete(ctx, job.ID)
+```
+
+None of these are applied automatically by `Worker`; call them where you need them.
+
+## Event history
+
+`EventStore` keeps an append-only log of job events in Redis (last 100,000 per stream) and can stream them live.
+
+```go
+store := queue.NewEventStore(q.Client())
+
+// Wrap the queue to record job.queued and job.started automatically.
+rec := queue.NewEventRecorder(q, store, "worker-1")
+worker := queue.NewWorker(rec)
+worker.Handle("send_email", func(ctx context.Context, job *queue.Job) error {
+    start := time.Now()
+    err := send(ctx, job)
+    if err != nil {
+        rec.RecordFailed(ctx, job, err, time.Since(start))
+    } else {
+        rec.RecordComplete(ctx, job, time.Since(start))
+    }
+    return err
+})
+
+history, _ := store.GetJobEvents(ctx, jobID)
+recent, _ := store.GetRecentEvents(ctx, 100)
+go store.Subscribe(ctx, func(e queue.Event) { log.Println(e.Type, e.JobID) })
+```
+
+Event types: `job.created`, `job.queued`, `job.started`, `job.completed`, `job.failed`, `job.retried`, `job.dlq`. The recorder records `queued` (including delayed jobs, with a `run_at` field), `started` and, through its `MoveToDLQ`, `dlq`. Append the others yourself with `store.Append`, or from a worker's [`OnStatus`](#worker-stats-and-status-events) listener.
+
+## Built-in server worker
+
+`goflow-server` in `all` or `worker` mode starts a worker for the `agent_task` job type only, and that handler just logs the task. Register real handlers by running your own worker binary built on this package; see [Microservice architecture](/docs/guide/microservice).
+
+## Next
+
+<Cards>
+  <Card title="Scaling" href="/docs/guide/scaling" description="Sharded queues, distributed locks, semaphores and metrics." />
+  <Card title="Webhooks" href="/docs/guide/webhooks" description="Turn incoming HTTP events into jobs." />
+  <Card title="Queue API reference" href="/docs/api/queue" description="Every type and method in pkg/queue." />
+  <Card title="REST API" href="/docs/api/rest" description="Enqueue and inspect jobs over HTTP." />
+</Cards>

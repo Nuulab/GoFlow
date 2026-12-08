@@ -1,5 +1,19 @@
 {
   "title": "JavaScript SDK",
-  "icon": "Code",
-  "pages": ["index", "streaming", "workflows", "queues"]
+  "description": "@nuulab/goflow for any JS runtime",
+  "icon": "Braces",
+  "root": true,
+  "pages": [
+    "---Start---",
+    "index",
+    "client",
+    "frameworks",
+    "---Features---",
+    "ai",
+    "streaming",
+    "ui",
+    "workflows",
+    "queues",
+    "platform"
+  ]
 }

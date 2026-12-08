@@ -1,0 +1,29 @@
+---
+title: Workflow Builder
+description: Compose a pkg/workflow pipeline and simulate retries, timeouts, signals, approvals and saga compensation.
+icon: Workflow
+full: true
+---
+
+Add and reorder steps, tune retry policies and timeouts, then press **Simulate run**. When the run reaches an await step, you decide: send the signal, approve, reject, or let it time out.
+
+<WorkflowBuilder />
+
+## Semantics modelled from the engine
+
+- **Retries.** `NewRetryPolicy().Attempts(n).Exponential(initial, max)` doubles the delay after each failed attempt, capped at `max`.
+- **Timeouts cover the whole step.** `.Timeout(d)` wraps the retry loop, so slow attempts plus backoff can exhaust it before retries run out.
+- **Await steps fail on timeout.** The run fails with `context deadline exceeded`. If `OnTimeout(action)` is set, the action is stored in `state.Data["_timeout_action"]` first.
+- **Rejected approvals are fatal.** `approval rejected` is a `FatalError`, which is never retried.
+- **Compensation runs in reverse.** When a run fails, the engine runs the compensations of completed steps in reverse order (saga pattern). The run ends as `compensated`, or `failed` if a compensation returns an error.
+- **`OnError` can keep a run going.** A handler that returns `nil` marks the error as handled, and execution continues with the next step.
+
+<Callout type="info">
+  The builder emits linear pipelines. For branches, loops and fan-out, build nested steps with `workflow.Action`, `workflow.AwaitSignal`, `workflow.Sleep` and the other [step constructors](/docs/api/workflow#step-interface) and pass them to `If`, `Loop` or `Parallel`.
+</Callout>
+
+<Cards>
+  <Card title="Workflows guide" href="/docs/guide/workflows" description="Builder API, engine, persistence." />
+  <Card title="Durable workflows" href="/docs/guide/durable-workflows" description="Hooks, webhooks and step streams." />
+  <Card title="Cron Lab" href="/docs/playground/cron" description="Schedule workflows with cron expressions." />
+</Cards>

@@ -1,0 +1,34 @@
+# The smallest factory: one binary (goflow-server) with the factory API, its
+# file store, the receipt key and the workflow engine in one process.
+# Simulated projects run with no API key; add ANTHROPIC_API_KEY or
+# OPENAI_API_KEY for real agents.
+#
+#   docker build -f playbooks/factory/deploy/Dockerfile -t goflow-factory:local ../../..
+#   docker compose -f docker-compose.minimal.yml up
+services:
+  goflow-server:
+    image: ${GOFLOW_IMAGE:-goflow-factory:local}
+    build:
+      context: ${GOFLOW_SRC:-../../..}
+      dockerfile: playbooks/factory/deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      GOFLOW_PORT: "8080"
+      GOFLOW_API_KEY: ${GOFLOW_API_KEY:-}          # set it: openssl rand -hex 24
+      GOFLOW_FACTORY_DIR: /app/.goflow/factory
+      GOFLOW_FACTORY_MODEL: ${GOFLOW_FACTORY_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - factory-data:/app/.goflow
+      - ${REPOS_DIR:-./repos}:/repos              # local repositories (repo.provider "local")
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  factory-data:

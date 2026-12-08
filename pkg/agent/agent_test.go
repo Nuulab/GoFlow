@@ -101,7 +101,7 @@ func TestAgent_WithCalculatorTool(t *testing.T) {
 
 	// Run the agent - we don't require it to succeed, just to run without crashing
 	result, err := ag.Run(ctx, "Use the calculator to compute 100 + 50")
-	
+
 	// Log the result regardless of success/failure
 	t.Logf("Agent iterations: %d", result.Iterations)
 	t.Logf("Agent output: %s", result.Output)

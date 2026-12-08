@@ -1,0 +1,8 @@
+// Stored as hello.go.txt so it is not compiled as part of the playbook; the
+// harness renames it to hello.go when it builds the fixture.
+package hello
+
+// Greet returns a greeting.
+func Greet(name string) string {
+	return "Hello!"
+}

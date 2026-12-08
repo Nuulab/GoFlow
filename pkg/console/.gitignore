@@ -1,0 +1,5 @@
+# The console SPA is embedded with //go:embed all:dist, so its build output
+# is committed even though the repository ignores dist/ elsewhere.
+!dist/
+# macOS AppleDouble files (the repo lives on exFAT) must never be embedded.
+._*

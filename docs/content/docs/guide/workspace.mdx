@@ -1,0 +1,270 @@
+---
+title: Workspace Agents
+description: Run filesystem-first agents with durable sessions, markdown instructions and skills, principal-scoped memory slots and automatic history compaction.
+icon: Briefcase
+---
+
+`pkg/workspace` wraps the [`ai.ToolLoopAgent`](/docs/guide/ai-sdk) in a durable runtime that lives in a directory. Instructions and skills are markdown files, every turn is persisted to `.goflow/sessions/`, and memory slots let the agent save facts that survive across sessions.
+
+## Quick start
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nuulab/goflow/pkg/llm/openai"
+	"github.com/nuulab/goflow/pkg/workspace"
+)
+
+func main() {
+	ctx := context.Background()
+
+	agent, err := workspace.NewAgent(workspace.AgentConfig{
+		WorkspaceDir: "./support-bot",
+		Model:        openai.New("", openai.WithModel("gpt-4o")),
+		Instructions: "Be brief and friendly.",
+		MemorySlots: []workspace.MemorySlot{
+			{Name: "prefs", Description: "User preferences", Scope: workspace.ByPrincipal},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	turn, err := agent.RunTurn(ctx, "sess-123", "alice", "I prefer answers in Spanish.")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(turn.Assistant)
+
+	// Later, even after a restart: same session, memory recalled automatically
+	turn, _ = agent.RunTurn(ctx, "sess-123", "alice", "What's a goroutine?")
+	fmt.Println(turn.Assistant)
+}
+```
+
+## Workspace layout
+
+<Files>
+  <Folder name="support-bot" defaultOpen>
+    <File name="AGENTS.md" />
+    <Folder name="agent" defaultOpen>
+      <File name="instructions.md" />
+      <Folder name="skills" defaultOpen>
+        <File name="refunds.md" />
+        <File name="escalation.md" />
+      </Folder>
+    </Folder>
+    <Folder name=".goflow" defaultOpen>
+      <Folder name="sessions" defaultOpen>
+        <File name="sess-123.json" />
+      </Folder>
+      <Folder name="memory" defaultOpen>
+        <Folder name="prefs" defaultOpen>
+          <File name="principal_alice.json" />
+        </Folder>
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
+
+| Path | Read or written | Purpose |
+| --- | --- | --- |
+| `AGENTS.md` | read at `NewAgent` | System instructions, part 1 |
+| `agent/instructions.md` | read at `NewAgent` | System instructions, part 2 |
+| `agent/skills/*.md` | read at `NewAgent` | On-demand skills; the file name without `.md` is the skill name. Dotfiles (including macOS `._*.md` AppleDouble files) are skipped |
+| `.goflow/sessions/<id>.json` | written every turn | Durable session (`FileSessionStore`) |
+| `.goflow/memory/<slot>/<scope>.json` | written by memory tools and API | Memory entries (`FileMemoryProvider`) |
+
+Instructions are `AGENTS.md`, `agent/instructions.md` and `AgentConfig.Instructions`, trimmed and joined with blank lines, in that order. All files are optional. Instructions and skills are loaded once, so restart (or create a new `Agent`) to pick up edits.
+
+## What happens in a turn
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant C as Caller
+  participant A as workspace.Agent
+  participant S as SessionStore
+  participant M as MemoryProvider
+  participant L as ToolLoopAgent
+  C->>A: RunTurn(sessionID, principal, message)
+  A->>S: Load (or create and save)
+  A->>M: Recall(slot, scope, message) per slot
+  A->>L: summary + history + recalled memory + message
+  L-->>A: text, steps, usage
+  A->>A: append user/assistant, compact if over limit
+  A->>S: Save
+  A-->>C: TurnRecord`}
+/>
+
+<Steps>
+<Step>
+**Load the session.** `GetOrCreateSession` loads `<id>.json`, or creates and saves an empty session with the given principal when the file does not exist. Any other load error (for example a corrupt file) fails the turn and leaves the file untouched.
+</Step>
+<Step>
+**Build the toolset.** The agent's tools plus, per memory slot, `<slot>__save` (`key`, `value`) and `<slot>__remove` (`key`), plus `connect_get_token` when a `ConnectManager` is configured, plus `load_skill` when skills exist.
+</Step>
+<Step>
+**Recall memory.** Each slot is queried with the user message. Results are rendered into a `<memory_slot name="…" description="…">` block and sent as an extra user message for this turn only. A recall error (such as a corrupt memory file) fails the turn.
+</Step>
+<Step>
+**Run the loop.** The model sees the instructions (plus `Available Skills (call load_skill to read): …`), the session summary as a system message, the stored history, the memory block and the new message. The loop stops when the model answers without tool calls, or after 20 steps.
+</Step>
+<Step>
+**Persist.** The user message and final assistant text are appended to `History`, a `TurnRecord` with steps and usage is appended to `Turns`, history is compacted if needed and the session is saved.
+</Step>
+</Steps>
+
+`History` stores only user and assistant text; tool calls and results for a turn are kept in `TurnRecord.Steps`.
+
+## Skills
+
+Skills keep long procedures out of the system prompt. Only their names are listed; the model calls `load_skill` with `{"name": "refunds"}` to read the full markdown when it needs it.
+
+```markdown title="agent/skills/refunds.md"
+# Refunds
+
+1. Look up the order with `get_order`.
+2. Refund only if the order is under 30 days old.
+3. Confirm the amount with the user before calling `issue_refund`.
+```
+
+`agent.Skills()` returns a copy of the loaded skills keyed by name.
+
+## Memory slots
+
+A `MemorySlot` pairs a `MemoryProvider` with a scope function.
+
+```go
+workspace.MemorySlot{
+	Name:        "prefs",
+	Description: "User preferences",
+	Provider:    nil,                    // default: FileMemoryProvider(WorkspaceDir)
+	Scope:       workspace.ByPrincipal,  // default; or workspace.GlobalScope
+}
+```
+
+| Scope function | Scope key | File |
+| --- | --- | --- |
+| `ByPrincipal("alice")` | `principal:alice` | `principal_alice.json` |
+| `ByPrincipal("")` | `anonymous` | `anonymous.json` |
+| `GlobalScope(any)` | `global` | `global.json` |
+
+`FileMemoryProvider.Recall` returns entries whose key or value contains the query (case-insensitive). If nothing matches, it returns **every** entry in the scope. Because the turn's recall query is the whole user message, in practice the full slot is usually injected each turn, so keep slots small.
+
+Memory files are written atomically. A memory file that is not valid JSON makes `Recall`, `Save` and `Remove` return an error instead of being treated as empty and overwritten; fix or delete the file to recover.
+
+Manage memory from code with the same scoping rules:
+
+```go
+_ = agent.SaveMemory(ctx, "prefs", "alice", "language", "Spanish")
+entries, _ := agent.RecallMemory(ctx, "prefs", "alice", "lang")
+_ = agent.RemoveMemory(ctx, "prefs", "alice", "language")
+```
+
+A slot name that is not configured falls back to a `FileMemoryProvider` with `ByPrincipal` scoping.
+
+Plug in your own store by implementing `MemoryProvider`:
+
+```go title="pkg/workspace"
+type MemoryProvider interface {
+	Recall(ctx context.Context, slotName, scopeKey, query string) ([]MemoryEntry, error)
+	Save(ctx context.Context, slotName, scopeKey, key, value string) error
+	Remove(ctx context.Context, slotName, scopeKey, key string) error
+}
+```
+
+## Sessions and typed state
+
+Sessions survive restarts because every turn ends with `SessionStore.Save`. Swap in a database by implementing `SessionStore` (`Load`, `Save`, `List`) and passing it as `AgentConfig.Store`.
+
+`DefineState` gives typed, JSON-backed working state on a session. `Set` only changes the in-memory session, so save it through your store:
+
+```go title="state.go"
+type Cart struct {
+	Items []string `json:"items"`
+}
+
+var cartState = workspace.DefineState("cart", Cart{})
+
+store := workspace.NewFileSessionStore("./support-bot")
+agent, _ := workspace.NewAgent(workspace.AgentConfig{WorkspaceDir: "./support-bot", Model: model, Store: store})
+
+sess, _ := agent.GetOrCreateSession(ctx, "sess-123", "alice")
+cart, _ := cartState.Get(sess) // default Cart{} if unset
+cart.Items = append(cart.Items, "sku-42")
+_ = cartState.Set(sess, cart)
+_ = store.Save(ctx, sess)
+```
+
+Turns on the same session ID are serialized inside an `Agent`: a second `RunTurn` (or `GetOrCreateSession`) for that ID waits until the first turn has been saved, so concurrent requests never lose each other's history. Turns on different sessions run in parallel. The lock is per process; if several processes share one workspace directory, route each session to a single process.
+
+Session files are written atomically (temp file plus rename). A custom `SessionStore` must return an error matching `workspace.ErrSessionNotFound` (or `fs.ErrNotExist`) from `Load` for unknown IDs; any other error is treated as a failure, never as "create a new session".
+
+## Compaction
+
+When `History` grows past `MaxContextMessages` (default 30), the oldest messages are summarized and dropped. The most recent `max(MaxContextMessages / 2, 4)` messages are kept. The summary comes from `Model.Generate` with the prompt `Summarize concisely for session continuity:` plus the previous summary and transcript. If that call fails, the raw transcript is stored as the summary. The summary is sent as a system message on later turns.
+
+## Built-in tools
+
+| Tool | When registered |
+| --- | --- |
+| `load_skill` | at least one skill file exists |
+| `<slot>__save`, `<slot>__remove` | per configured memory slot, every turn |
+| `connect_get_token` | `ConnectManager` is set; uses `ProjectID`, `Environment` and the principal as a `user` subject (`app` when empty) |
+| `run_command`, `which`, `get_env` | `EnableBuiltinBash: true`; shell runs in `WorkspaceDir` with the default blocklist (`rm`, `sudo`, `chmod`, …), 30s timeout and 1MB output cap |
+
+Tools in `AgentConfig.Tools` replace built-in shell tools with the same name.
+
+## Configuration
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `WorkspaceDir` | `"."` | Root for instructions, skills, sessions and memory |
+| `Model` | required | Any `core.LLM`; use a `core.ToolLLM` for tool calling |
+| `Instructions` | `""` | Appended after the markdown instruction files |
+| `Tools` | none | Extra `*tools.Registry` |
+| `MemorySlots` | none | Slots get save/remove tools and automatic recall |
+| `Store` | `NewFileSessionStore(WorkspaceDir)` | Any `SessionStore` |
+| `ConnectManager`, `ProjectID`, `Environment` | none | Enables `connect_get_token` |
+| `MaxContextMessages` | 30 | Compaction threshold |
+| `EnableBuiltinBash` | `false` | Registers the shell toolkit |
+
+## Over HTTP and from JS
+
+The GoFlow server creates one workspace agent rooted at its working directory, using the server's default LLM, `tools.BuiltinTools()`, the shared Connect manager and a `default` memory slot scoped by principal.
+
+| Endpoint | Go | JS SDK (`client.workspace`) |
+| --- | --- | --- |
+| `POST /api/workspace/run` | `RunTurn` | `run({ session_id?, principal?, message })` |
+| `GET /api/workspace/sessions` | `ListSessions` | `listSessions()` |
+| `GET /api/workspace/sessions/{id}` | `LoadSession` | `getSession(id)` |
+| `GET /api/workspace/skills` | `Skills` | `listSkills()` |
+| `GET /api/workspace/memory?slot=&principal=&q=` | `RecallMemory` | `recallMemory(slot?, principal?, query?)` |
+| `POST /api/workspace/memory` | `SaveMemory` | `saveMemory({ slot?, principal?, key, value })` |
+| `DELETE /api/workspace/memory?slot=&principal=&key=` | `RemoveMemory` | `removeMemory(key, slot?, principal?)` |
+
+`slot` defaults to `default`. `POST /api/workspace/run` generates a `sess-…` ID when `session_id` is omitted and returns `{ "session_id": …, "turn": … }`.
+
+```ts title="workspace.ts"
+const { session_id, turn } = await client.workspace.run({ principal: 'alice', message: 'Hi!' });
+const next = await client.workspace.run({ session_id, principal: 'alice', message: 'Remember I use Neovim.' });
+const memory = await client.workspace.recallMemory('default', 'alice');
+```
+
+<ApiPlayground endpoint="workspace.run" />
+
+See the [REST reference](/docs/api/rest) and the [JS platform guide](/docs/sdk/platform).
+
+## Related
+
+<Cards>
+  <Card title="pkg/workspace reference" href="/docs/api/workspace" description="Agent, sessions, memory and state APIs." />
+  <Card title="AI SDK" href="/docs/guide/ai-sdk" description="The ToolLoopAgent each turn runs on." />
+  <Card title="Connect" href="/docs/guide/connect" description="Scoped credentials via connect_get_token." />
+  <Card title="CLI: workspace" href="/docs/cli/workspace" description="Run turns and inspect sessions from the terminal." />
+</Cards>

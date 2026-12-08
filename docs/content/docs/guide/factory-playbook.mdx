@@ -1,0 +1,643 @@
+---
+title: Factory playbook
+description: Download the GoFlow Factory as a modular playbook and build it up step by step. Each of the nine stages lists its goal, packages, commands, config, checks and exit criteria.
+icon: BookOpen
+---
+
+The GoFlow Factory playbook packages the [software factory](/docs/guide/factory) so you can download it, take it apart and rebuild it. It holds the step-by-step build-out, the files a factory repository carries, the deploy files, three runnable examples and a scaffolder. How much you take is up to you.
+
+<a href="/downloads/goflow-factory-playbook.zip" download className="not-prose inline-flex items-center gap-2 rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground no-underline">
+  Download the playbook (.zip)
+</a>
+
+The archive is `playbooks/factory` from the GoFlow repository, rebuilt with the docs on every release. Its `PLAYBOOK.md` carries the same steps as this page.
+
+## Three ways to use it
+
+<Cards>
+  <Card title="1. Take one piece" description="Import a single package into your own system: the receipt signer, the sandbox driver, the merge decision, the tracing. Start with examples/receipt-only." />
+  <Card title="2. Compose your own" description="Pick components and generate a server that wires exactly those with goflow factory init --with. Add more stage by stage." />
+  <Card title="3. Run the whole factory" description="Generate everything with --with all, or run the compose files in deploy/. Every component in the catalogue is built." />
+</Cards>
+
+Each component is an independently importable Go package with a stable seam, so you can also replace one with your own: keep the stage's exit criteria and the rest of the factory does not notice.
+
+## Scaffold a factory: `goflow factory init`
+
+`goflow factory init <dir>` writes a factory project:
+
+| File | What it is |
+| --- | --- |
+| `factory/` | The templates: policy and risk tiers, the check catalogue, the model registry, role settings, skills, hooks, evals |
+| `factory/project.json` | The project to create, ready for `goflow factory project create --file` |
+| `go.mod` | Your module, requiring `github.com/nuulab/goflow` |
+| `main.go` | A factory server that wires exactly the selected components |
+| `Dockerfile`, `docker-compose.yml` | Containers for it and its side services |
+| `README.md` | Next steps |
+
+<Tabs items={['Simulated (no API key)', 'Pick components', 'Everything']}>
+  <Tab value="Simulated (no API key)">
+    ```bash
+    goflow factory init my-factory --simulated
+    cd my-factory
+    go get github.com/nuulab/goflow@latest && go mod tidy
+    go run .
+    ```
+
+    The default selection is `core`, `sandbox` and `console` (plus `gateway`, which `core` requires). `--simulated` makes `factory/project.json` run every agent on a scripted model; the QA gate still runs your checks for real.
+  </Tab>
+  <Tab value="Pick components">
+    ```bash
+    goflow factory init my-factory \
+      --with core,sandbox,trace,console \
+      --module github.com/acme/factory
+    ```
+
+    `--with` takes component ids from `goflow factory components`, comma-separated; requirements are added for you (`preview` brings `runner`, which brings `sandbox`). An unknown id is an error that lists the valid ones.
+  </Tab>
+  <Tab value="Everything">
+    ```bash
+    goflow factory init my-factory --with all
+    ```
+
+    `main.go` wires the server-side components (core, gateway, trace, pgstore, sandbox, console) and lists the rest: side services (`modelgw`, `sentinel`, `runner`, `egress`, `laya`) go into `docker-compose.yml` under the `planes` profile with their config file mounted from `factory/`, and libraries (receipt, policy, audit, gatekeeper, …) are listed for your own code to import.
+  </Tab>
+</Tabs>
+
+Other flags: `--replace <path>` adds a `replace` directive to a local GoFlow checkout, `--goflow-version` pins the require line, `--key`, `--name` and `--repo` fill `factory/project.json`, and `--force` overwrites existing files (without it, `init` refuses to touch any file that exists).
+
+Then drive the factory from the same CLI (`--url` and `--api-key`, or `GOFLOW_API_URL` and `GOFLOW_API_KEY`):
+
+```bash
+goflow factory project create --file factory/project.json
+goflow factory work-order create -p GF -t "Add a status page" \
+  -c "The page shows the build status" --tier t1
+goflow factory work-order start GF-1 --watch      # plan … qa … merged
+goflow factory mission show GF-M1
+goflow factory approvals                          # t3 reviews waiting for a person
+goflow factory approve <approval-id> --by alice -m "receipt and diff reviewed"
+goflow factory verify-receipt receipt.json --key key.json --head $(git rev-parse HEAD)
+```
+
+`mission watch` follows the event stream (SSE) and stops when the mission merges, is blocked, or waits for a person. `verify-receipt` checks offline with the public key (the JSON of `GET /api/factory/v1/keys`, a PEM key, or the raw base64 key), or with a server when no key is given.
+
+## Build it step by step
+
+The playbook builds the factory in nine stages. Each stage adds a slice that works on its own, so you can stop after any of them, skip the ones you do not need, or swap in your own implementation of a component as long as it keeps the stage's exit criteria. Every stage has the same parts: **goal**, **packages**, the commands to **run**, the **config** it reads, how to **verify** it, and the **exit criteria** that say it is done.
+
+<PlaybookProgress />
+
+<Callout title="Adding a stage to a project you already generated">
+  Scaffold into a scratch directory with the stage's components, `goflow factory init /tmp/next --with <ids>`, and merge its `main.go` and `docker-compose.yml` into yours. Rerunning `init` on your own project with `--force` works too, but overwrites every generated file, including your edits under `factory/`.
+</Callout>
+
+<PlaybookStage stage={0}>
+
+### Stage 0: Scaffold and verify [#stage-0]
+
+<StageField kind="goal">
+
+A factory project with its `factory/` folder and a server that compiles.
+
+</StageField>
+
+<StagePackages ids="cli">
+
+The playbook itself (`playbooks/factory`) is the scaffolder behind `goflow factory init`.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+go install github.com/nuulab/goflow/cmd/goflow@latest
+goflow factory init my-factory --module example.com/my-factory --simulated
+cd my-factory
+go get github.com/nuulab/goflow@latest && go mod tidy
+go build ./... && go vet ./...
+```
+
+</StageField>
+
+<StageField kind="config">
+
+Read every file under `factory/`; its `README.md` explains each one. Then:
+
+- set `auto_merge_tiers` in `policy/rules.yaml`,
+- map your repository's paths to risk tiers in `policy/risk.toml`,
+- pick the toolchains your code needs in `checks/catalogue.yaml`.
+
+</StageField>
+
+<StageField kind="verify">
+
+`go build ./...` passes. `git` and Go 1.26 are installed, and Docker too if you will reach stage 5. `factory/project.json` names a repository that exists.
+
+</StageField>
+
+<StageField kind="exit">
+
+- The project builds and `go vet ./...` is clean.
+- CODEOWNERS covers `factory/` and exactly the `t3` paths of `policy/risk.toml`.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={1}>
+
+### Stage 1: The mission loop [#stage-1]
+
+<StageField kind="goal">
+
+Approved work orders become merged code through plan → implement → validate → critic → QA gate → merge decision, with a signed receipt for the exact head, all in one process.
+
+</StageField>
+
+<StagePackages ids="core,gateway,trace,console,cli" />
+
+<StageField kind="run">
+
+```bash
+go run . &                                        # the generated server
+goflow factory project create --file factory/project.json
+goflow factory work-order create -p GF -t "Add a status page" \
+  -c "The page shows the build status" --tier t1
+goflow factory work-order start GF-1 --watch      # plan … qa … merged
+goflow factory verify-receipt receipt.json --key key.json --head $(git rev-parse HEAD)
+```
+
+Then try a `t3` work order: it stops at `awaiting_review` until a person approves it with `goflow factory approve <approval-id> --by alice`. `go run ./playbooks/factory/examples/simulated` runs the whole loop in-process.
+
+</StageField>
+
+<StageField kind="config">
+
+<Tabs items={['factory/project.json', 'Environment']}>
+  <Tab value="factory/project.json">
+    `checks` (copy them from `checks/catalogue.yaml`), `auto_merge_tiers`, `shell_allow`, `model` and `simulated`.
+  </Tab>
+  <Tab value="Environment">
+    ```bash
+    export GOFLOW_API_KEY=$(openssl rand -hex 24)             # the API and the CLI
+    export GOFLOW_CONSOLE_PASSWORD=$(openssl rand -base64 24)  # the console sign-in
+    export ANTHROPIC_API_KEY=…   # or OPENAI_API_KEY; not needed with --simulated
+    export GITHUB_TOKEN=…        # GitHub projects only
+    export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # optional trace export
+    ```
+
+    `GOFLOW_FACTORY_DIR` moves the factory's state and `GOFLOW_FACTORY_MODEL` sets the default model for projects.
+  </Tab>
+</Tabs>
+
+</StageField>
+
+<StageField kind="verify">
+
+`mission watch` shows the mission pass every stage and end `merged`. The receipt verifies offline with the public key from `GET /api/factory/v1/keys`. The console shows the mission and its trace.
+
+</StageField>
+
+<StageField kind="exit">
+
+- A simulated `t1` mission merges on a passing receipt with no person involved.
+- A `t3` mission waits for exactly one person; an approval by `agent:…`, `system` or `…[bot]` is refused.
+- A failing check blocks the merge whatever the tier; three counted failures block the mission with `qa_retries_exhausted`.
+- The receipt verifies offline with the public key and fails for any other head.
+- Every mission has a trace: mission → stage → agent → LLM and tool spans.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={2}>
+
+### Stage 2: Policy, receipts and audit [#stage-2]
+
+<StageField kind="goal">
+
+Move the decisions that must never be wrong into small, pure, table-tested packages, and record every decision in a hash chain.
+
+</StageField>
+
+<StagePackages ids="policy,receipt,audit">
+
+Without them, `pkg/factory` decides with `factory.DecideMerge`, signs with `factory.Signer` and `factory.VerifyReceipt`, and the event stream (`/api/factory/v1/events`) is the record.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+go run ./playbooks/factory/examples/receipt-only     # sign one head, verify it offline
+go test ./pkg/factory/policy/ ./pkg/factory/receipt/ ./pkg/factory/audit/
+```
+
+</StageField>
+
+<StageField kind="config">
+
+- `factory/policy/rules.yaml`: permit rules (the first deny wins; anything not allowed is denied), risk tiers, `auto_merge_tiers` and retry limits.
+- `factory/policy/risk.toml`: the tier map from path patterns to tiers; the highest tier any changed path maps to wins.
+
+Overlays may only tighten, and the rules hash is recorded with every decision.
+
+</StageField>
+
+<StageField kind="verify">
+
+Table tests cover every permit rule. A looser overlay is refused. A receipt signed by one key that names another fails with `receipt_unknown_key`. An edited audit record breaks the chain, and `VerifyChain` reports where.
+
+</StageField>
+
+<StageField kind="exit">
+
+- The merge permit is a pure function of the receipt, the tier, the approvals and the rules, and records its rules hash.
+- Receipt verification checks, in a fixed order: fields, key id, signature, head.
+- The audit chain verifies end to end.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={3}>
+
+### Stage 3: Platform services [#stage-3]
+
+<StageField kind="goal">
+
+Run more than one process: durable shared state, a job queue with leases, people and tokens, secrets from a store, and certificates for runners.
+
+</StageField>
+
+<StagePackages ids="pgstore,pgqueue,identity,secrets,ca,blob">
+
+Without them: `factory.NewFileStore` for state, `pkg/queue` on Redis or Dragonfly, `GOFLOW_API_KEY` plus console sessions for people, environment variables for secrets, the state directory for blobs.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+goflow factory init /tmp/next --with core,sandbox,console,pgstore,pgqueue   # then merge main.go
+docker run -d --name factory-postgres -p 5432:5432 \
+  -e POSTGRES_USER=goflow -e POSTGRES_PASSWORD=goflow -e POSTGRES_DB=goflow postgres:17-alpine
+export GOFLOW_FACTORY_DATABASE_URL='postgres://goflow:goflow@localhost:5432/goflow?sslmode=disable'
+go run .                                                                   # migrations run on start
+```
+
+With the deploy files instead: `docker compose --profile postgres up` in `deploy/`, with `GOFLOW_FACTORY_DATABASE_URL` set on `goflow-server`.
+
+</StageField>
+
+<StageField kind="config">
+
+- `GOFLOW_FACTORY_DATABASE_URL` switches the factory's store to `pgstore`.
+- A secret backend: environment, an AES-GCM encrypted file, Vault KV v2, or an exec helper such as the AWS CLI.
+- Object storage on the filesystem (signed URLs) or S3-compatible storage.
+
+</StageField>
+
+<StageField kind="verify">
+
+Two server processes share missions. Killing a worker mid-job releases its lease. A revoked token is refused. No secret appears in the logs. The Postgres integration tests pass:
+
+```bash
+GOFLOW_TEST_POSTGRES_URL='postgres://goflow:goflow@localhost:5432/goflow?sslmode=disable' \
+  go test -race ./pkg/factory/pgstore/ ./pkg/queue/pgqueue/
+```
+
+</StageField>
+
+<StageField kind="exit">
+
+- Restarting any process loses no mission, and a lease is held by one worker at a time.
+- Credentials are read from the secret store, never from files in the repository.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={4}>
+
+### Stage 4: The agents' boundary [#stage-4]
+
+<StageField kind="goal">
+
+Provider keys live only in the model gateway. Agents get short-lived run tokens, metered in weighted tokens against budgets, reach factory data only through the MCP tools granted to their role, and trackers stay in sync.
+
+</StageField>
+
+<StagePackages ids="modelgw,gatekeeper,integrations">
+
+Without them: `pkg/gateway` inside the server, `pkg/mcp` with `pkg/mcp/toolhub`, and the GitHub pull requests and statuses `pkg/factory` already handles.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+export ANTHROPIC_API_KEY=… OPENAI_API_KEY=…
+export GOFLOW_MODELGW_TOKEN_KEY=$(openssl rand -base64 32)
+goflow-modelgw check -registry factory/models          # routes, weights, judging roles
+goflow-modelgw serve -config modelgw.yaml
+goflow-modelgw mint -config modelgw.yaml -team dev -project GF \
+  -routes claude-opus-5-5 -budgets job-1                # a run token to try it
+```
+
+</StageField>
+
+<StageField kind="config">
+
+- `factory/models/registry.yaml`: providers, models and routes. Each route lists provider/model targets with traffic weights and token weights for budgets; each role names a route, never a model.
+- `factory/settings/roles.yaml`: each role's route, tools, MCP grants and budgets.
+
+</StageField>
+
+<StageField kind="verify">
+
+A sandbox without a run token cannot call a model. A call over budget is refused. An MCP tool not granted to the role is refused and audited. A judging role on a non-frontier route fails the registry check.
+
+</StageField>
+
+<StageField kind="exit">
+
+- No provider key exists outside the gateway process.
+- Every model call is attributed to a mission, a role and a route.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={5}>
+
+### Stage 5: The runner plane [#stage-5]
+
+<StageField kind="goal">
+
+Agents run in hardened sandboxes on runner hosts, with no route out except the egress proxy and no credential inside.
+
+</StageField>
+
+<StagePackages ids="sandbox,runner,agenthost,hooks,egress" />
+
+<StageField kind="run">
+
+```bash
+goflow-sandboxd -config deploy/sandboxd.json -check spec.json   # a sandbox spec against the policy
+goflow-egress -config egress.json -check                       # the allow-lists
+goflow-agent-host -check                                       # the run context and role bundle
+goflow-runner -config runner.json -job job.json                # one job, end to end
+```
+
+</StageField>
+
+<StageField kind="config">
+
+- `deploy/sandboxd.json`: images pinned by digest, mount roots and resource ceilings. The policy denies everything it does not list.
+- `factory/hooks/hooks.yaml`: command screening, path guards, secret redaction and the stop hook.
+- `egress.json` and `runner.json`: allow-lists per egress profile, and the runner's queue and sandbox settings.
+
+</StageField>
+
+<StageField kind="verify">
+
+A sandbox runs as non-root with every capability dropped and a read-only root. A spec asking for privileged mode, host namespaces or an unpinned image is refused before any Docker call. A container that differs from its spec after creation is destroyed.
+
+</StageField>
+
+<StageField kind="exit">
+
+- The runner never holds the Docker socket; only the sandbox driver does.
+- A sandbox reaches only the hosts its egress profile allows.
+- Hooks refuse a shell, a write under `.git` or `factory/`, and an agent that stops without its JSON result.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={6}>
+
+### Stage 6: Gates, evidence and previews [#stage-6]
+
+<StageField kind="goal">
+
+The QA gate grows beyond project checks: deterministic stages per toolchain, browser evidence, a local decision service, previews on demand, and evals for the judging roles.
+
+</StageField>
+
+<StagePackages ids="gate,recorder,laya,extract,preview,previewproxy">
+
+Without them, `pkg/factory` runs the project's `checks` as the QA gate.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+goflow-laya -addr 127.0.0.1:7801                     # the embedded starter catalogue
+goflow factory init /tmp/next --with all             # wiring for gate, recorder and previews
+go test ./pkg/factory/gate/ ./pkg/factory/extract/
+```
+
+</StageField>
+
+<StageField kind="config">
+
+- `factory/checks/catalogue.yaml`: the `static`, `unit`, `bites` and `e2e` stages per toolchain (`go`, `node`, `python`), each `enforce` or `report`.
+- `factory/evals/*.yaml`: one suite per role, including cases the judging roles must fail.
+
+</StageField>
+
+<StageField kind="verify">
+
+A check in `report` mode never fails a receipt; an `enforce` check does. An enforced step that errors makes the result "not tested", never a pass.
+
+</StageField>
+
+<StageField kind="exit">
+
+- The receipt lists every stage's checks, at the exact head.
+- Every judging role has eval cases it must fail; the harness that scores them per route is coming.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={7}>
+
+### Stage 7: Operate [#stage-7]
+
+<StageField kind="goal">
+
+Run it for real: an outside watchdog, deploy targets, an install, and the first work order the factory builds for itself.
+
+</StageField>
+
+<StagePackages ids="sentinel,deploy,trace" />
+
+<StageField kind="run">
+
+```bash
+cd playbooks/factory/deploy
+export GOFLOW_API_KEY=$(openssl rand -hex 24)
+docker compose --profile planes up -d --build          # write ./config/*.yaml first
+goflow-sentinel -config config/sentinel.yaml -once -dry-run
+```
+
+</StageField>
+
+<StageField kind="config">
+
+`deploy/docker-compose.yml`, one config file per side service under `deploy/config/` (`modelgw.yaml`, `sentinel.yaml`, `egress.json`, `runner.json`), and `OTEL_EXPORTER_OTLP_ENDPOINT` for traces.
+
+</StageField>
+
+<StageField kind="verify">
+
+Stop `goflow-server`: the sentinel notices. Then run mission zero, a real work order against the factory's own repository, through the full loop.
+
+</StageField>
+
+<StageField kind="exit">
+
+- Mission zero merges through the QA gate and the merge decision.
+- The security tests pass: no credential in any sandbox, preview or browser, and every refusal audited.
+
+</StageField>
+
+</PlaybookStage>
+
+<PlaybookStage stage={8}>
+
+### Stage 8: The desktop [#stage-8]
+
+<StageField kind="goal">
+
+The console as a desktop app, with the token in the OS keychain and native notifications for "needs you" items.
+
+</StageField>
+
+<StagePackages ids="console,desktop">
+
+`desktop/` is a separate Go module, a Wails v2 shell around the console UI.
+
+</StagePackages>
+
+<StageField kind="run">
+
+```bash
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+cd desktop
+wails doctor          # Go 1.26, Node 22 and the platform's web view
+wails build           # builds ../ui, then the app
+```
+
+</StageField>
+
+<StageField kind="config">
+
+The factory's URL (`https://…`, plain `http` only for `localhost`) and an API key or personal access token, entered in the app. The app checks them against `/api/factory/v1/stats`, then stores the token in the OS keychain: macOS Keychain, Windows Credential Manager or a Linux Secret Service.
+
+</StageField>
+
+<StageField kind="verify">
+
+The web view never holds the token: every API call goes through the Go shell. A pending `t3` approval raises a native notification.
+
+</StageField>
+
+<StageField kind="exit">
+
+- The desktop app runs on macOS and Windows against a remote factory, with the token stored only in the keychain.
+
+</StageField>
+
+</PlaybookStage>
+
+## Component catalogue
+
+`goflow factory components` prints every component with its package, its binary, what it does and its status, from one Go table (`playbooks/factory.Components()`) that also drives `init --with`. All 31 components are built. The [component catalogue](/docs/guide/factory-components) describes each one.
+
+| Plane | Components |
+| --- | --- |
+| Control | `core` (`pkg/factory`), `gateway`, `trace`, `cli`, `receipt`, `policy`, `audit`, `pgstore`, `pgqueue`, `identity`, `secrets`, `ca`, `blob`, `integrations`, `gatekeeper`, `modelgw`, `deploy`, `sentinel` |
+| Runner | `sandbox` (`goflow-sandboxd`), `runner`, `agenthost`, `hooks`, `egress`, `gate`, `laya`, `extract`, `recorder`, `preview`, `previewproxy` |
+| Interface | `console` (`pkg/console` + `ui/`), `desktop` (`desktop/`, Wails v2) |
+
+## The templates
+
+`templates/factory/` is the `factory/` folder a factory repository carries. Agents never edit it; it changes through a reviewed pull request.
+
+| File | What it holds | Read by |
+| --- | --- | --- |
+| `policy/rules.yaml` | Permit rules (first deny wins; anything not allowed is denied), risk tiers `t0`–`t3`, `auto_merge_tiers`, retry limits. Overlays may only tighten. | `policy`, and the merge decision in `pkg/factory` |
+| `policy/risk.toml` | The tier map: path patterns to tiers; the highest tier any changed path maps to wins | `policy`, `gate` |
+| `checks/catalogue.yaml` | QA gate checks per toolchain (`go`, `node`, `python`) by stage (`static`, `unit`, `bites`, `e2e`), each `enforce` or `report` | `gate`; copy into project `checks` for the built-in gate |
+| `models/registry.yaml` | Providers, models and routes: each route lists provider/model targets with traffic weights, and token weights for budgets; each role names a route, never a model | `modelgw`, `pkg/gateway` |
+| `settings/roles.yaml` | Each role's route, tools, skills, hooks, MCP grants and budgets | `agenthost`, `gatekeeper` |
+| `skills/<role>/SKILL.md` | Starter skills for the planner, implementer, validator, critic and fixer, with the JSON each must end with | `agenthost`; `pkg/factory`'s prompts follow them |
+| `hooks/hooks.yaml` | Command screening, path guards, secret redaction, the stop hook (final JSON required), handoff notes | `hooks` |
+| `evals/*.yaml` | Eval suites per role, including cases the judging roles must fail | the eval harness (coming) |
+| `project.example.json` | A GitHub project with the Go checks | `goflow factory project create --file` |
+
+## Deployment
+
+<Tabs items={['Minimal', 'Full']}>
+  <Tab value="Minimal">
+    One process: `goflow-server` with the factory, its file store, the receipt key and the workflow engine.
+
+    ```bash
+    cd playbooks/factory/deploy
+    export GOFLOW_API_KEY=$(openssl rand -hex 24)
+    docker compose -f docker-compose.minimal.yml up --build
+    ```
+  </Tab>
+  <Tab value="Full">
+    One service per factory process: `goflow-server` (API, mission engine, console), `goflow-sandboxd` (the only holder of the Docker socket), Dragonfly, optional Postgres (`--profile postgres`), and `goflow-modelgw`, `goflow-sentinel`, `goflow-egress`, `goflow-runner` and `goflow-laya` under the `planes` profile, each reading its config from `./config/`.
+
+    ```bash
+    cd playbooks/factory/deploy
+    export GOFLOW_API_KEY=$(openssl rand -hex 24)
+    docker compose up --build
+    ```
+  </Tab>
+</Tabs>
+
+`deploy/Dockerfile` builds one image with every binary present in the checkout and skips any that are missing, so it always builds. From the downloaded zip, set `GOFLOW_SRC` to a GoFlow checkout or `GOFLOW_IMAGE` to an image you built. A project made with `goflow factory init` carries its own `Dockerfile` and `docker-compose.yml` for exactly its components.
+
+## Examples
+
+| Example | Shows |
+| --- | --- |
+| `examples/receipt-only` | Path 1: sign a receipt for one head and verify it offline; a stale head, a relabelled verdict and another key are refused |
+| `examples/simulated` | Path 2: whole missions in-process on a temporary git repository; a `t1` merges by itself, a `t3` waits for a person, an agent's approval is refused |
+| `examples/full` | Path 3: the factory behind one HTTP server, with a `-demo` project |
+
+```bash
+go run ./playbooks/factory/examples/simulated
+go run ./playbooks/factory/examples/full -demo
+```
+
+## Using it from Go
+
+The playbook is also a package, `github.com/nuulab/goflow/playbooks/factory`:
+
+```go
+import playbook "github.com/nuulab/goflow/playbooks/factory"
+
+fsys := playbook.Files()                       // README.md, PLAYBOOK.md, templates/, deploy/
+res, err := playbook.Write("my-factory", playbook.Options{
+	With:      []string{"core", "sandbox", "trace"},
+	Module:    "github.com/acme/factory",
+	Simulated: true,
+})
+for _, c := range playbook.Components() { /* c.ID, c.Package, c.Summary, c.Status */ }
+```
+
+<Cards>
+  <Card title="GoFlow Factory" href="/docs/guide/factory" description="The mission loop, receipts, risk tiers and the merge decision." />
+  <Card title="Factory components" href="/docs/guide/factory-components" description="Every factory component, its package and its status." />
+  <Card title="Sandbox" href="/docs/guide/sandbox" description="The Go sandbox driver and goflow-sandboxd." />
+  <Card title="Factory API" href="/docs/api/factory" description="The REST and SSE reference the CLI calls." />
+</Cards>

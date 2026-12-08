@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,7 @@ const baseURL = "https://www.browserbase.com/v1"
 
 // Client provides access to Browserbase browser automation.
 type Client struct {
+	baseURL    string
 	apiKey     string
 	projectID  string
 	httpClient *http.Client
@@ -34,11 +36,11 @@ func New(apiKey, projectID string) *Client {
 
 // Session represents a browser session.
 type Session struct {
-	client    *Client
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	ProjectID string `json:"projectId"`
-	CreatedAt string `json:"createdAt"`
+	client     *Client
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	ProjectID  string `json:"projectId"`
+	CreatedAt  string `json:"createdAt"`
 	ConnectURL string `json:"connectUrl,omitempty"`
 }
 
@@ -56,15 +58,15 @@ type CreateSessionOptions struct {
 
 // Fingerprint controls browser fingerprinting.
 type Fingerprint struct {
-	Browsers   []string `json:"browsers,omitempty"`   // chrome, firefox, safari
-	Devices    []string `json:"devices,omitempty"`    // desktop, mobile
-	Locales    []string `json:"locales,omitempty"`    // en-US, etc.
+	Browsers         []string `json:"browsers,omitempty"` // chrome, firefox, safari
+	Devices          []string `json:"devices,omitempty"`  // desktop, mobile
+	Locales          []string `json:"locales,omitempty"`  // en-US, etc.
 	OperatingSystems []string `json:"operatingSystems,omitempty"`
 }
 
 // Proxy configures proxy settings.
 type Proxy struct {
-	Type     string `json:"type"`     // http, socks5
+	Type     string `json:"type"` // http, socks5
 	Server   string `json:"server"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
@@ -75,7 +77,7 @@ func (c *Client) CreateSession(ctx context.Context, opts *CreateSessionOptions) 
 	body := map[string]any{
 		"projectId": c.projectID,
 	}
-	
+
 	if opts != nil {
 		if opts.Fingerprint != nil {
 			body["fingerprint"] = opts.Fingerprint
@@ -135,16 +137,16 @@ func (c *Client) ListSessions(ctx context.Context) ([]Session, error) {
 
 // PageContent contains page content and metadata.
 type PageContent struct {
-	URL     string `json:"url"`
-	Title   string `json:"title"`
-	HTML    string `json:"html,omitempty"`
-	Text    string `json:"text,omitempty"`
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	HTML       string `json:"html,omitempty"`
+	Text       string `json:"text,omitempty"`
 	Screenshot []byte `json:"screenshot,omitempty"`
 }
 
 // Action represents a browser action.
 type Action struct {
-	Type     string         `json:"type"`     // navigate, click, type, scroll, screenshot, extract
+	Type     string         `json:"type"` // navigate, click, type, scroll, screenshot, extract
 	Selector string         `json:"selector,omitempty"`
 	Value    string         `json:"value,omitempty"`
 	Options  map[string]any `json:"options,omitempty"`
@@ -249,10 +251,24 @@ func (s *Session) GetDebugURL(ctx context.Context) (string, error) {
 	return result.DebuggerURL, nil
 }
 
+// WithBaseURL points the client at a different API endpoint (for tests,
+// proxies or self-hosted deployments).
+func (c *Client) WithBaseURL(u string) *Client {
+	c.baseURL = strings.TrimRight(u, "/")
+	return c
+}
+
+func (c *Client) base() string {
+	if c.baseURL != "" {
+		return c.baseURL
+	}
+	return baseURL
+}
+
 // ============ HTTP Helpers ============
 
 func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.base()+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +280,7 @@ func (c *Client) post(ctx context.Context, path string, body any) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", c.base()+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +289,7 @@ func (c *Client) post(ctx context.Context, path string, body any) ([]byte, error
 }
 
 func (c *Client) delete(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "DELETE", baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "DELETE", c.base()+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -308,11 +324,15 @@ type Tool struct {
 	client *Client
 }
 
-// NewTool creates a Browserbase tool.
+// NewTool creates a Browserbase tool. Use AsTool (or NewGoFlowTool) to get
+// a *tools.Tool an agent can register.
 func NewTool(apiKey, projectID string) *Tool {
-	return &Tool{
-		client: New(apiKey, projectID),
-	}
+	return NewToolWithClient(New(apiKey, projectID))
+}
+
+// NewToolWithClient creates a Browserbase tool that uses an existing client.
+func NewToolWithClient(client *Client) *Tool {
+	return &Tool{client: client}
 }
 
 // Name returns the tool name.
@@ -325,7 +345,7 @@ func (t *Tool) Description() string {
 
 // BrowserInput is the input for browser actions.
 type BrowserInput struct {
-	Action   string `json:"action"`   // navigate, click, type, screenshot, extract
+	Action   string `json:"action"` // navigate, click, type, screenshot, extract
 	URL      string `json:"url,omitempty"`
 	Selector string `json:"selector,omitempty"`
 	Text     string `json:"text,omitempty"`

@@ -1,0 +1,334 @@
+---
+title: Long-term Memory
+description: Give agents durable memory of users, preferences and facts, with GoFlow's native engine (pgvector, temporal history, hybrid search) or a Mem0 server, behind one interface.
+icon: Brain
+---
+
+Agents forget everything between runs unless you give them somewhere to keep it. `pkg/memory` is GoFlow's long-term memory: it learns atomic facts from conversations ("Is vegetarian", "Moved to Lisbon"), keeps them per user, agent, run or namespace, and returns the relevant ones when an agent needs them.
+
+Short-term memory (the last messages of a conversation, see [Agents](/docs/guide/agents)) and long-term memory work together: the agent adapter keeps the conversation in a buffer and adds the recalled facts on top.
+
+<Cards>
+  <Card title="Quick start" href="#quick-start" description="Native engine with an LLM and an embedder in ten lines." />
+  <Card title="Native or Mem0" href="#choose-a-backend" description="Pure-Go engine, or a self-hosted Mem0 server or the Mem0 Platform." />
+  <Card title="Temporal history" href="#temporal-history" description="Superseded facts are kept, so you can ask what was true last month." />
+  <Card title="REST API and MCP tools" href="#rest-api-and-mcp-tools" description="Use memory from any language, and from Claude, Cursor or Codex." />
+</Cards>
+
+## How it works
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Callers
+    AG["Agent (agentmem)"]
+    WS["Workspace slots (wsmem)"]
+    REST["REST /api/memory"]
+    MCP["MCP tools (memtools)"]
+  end
+  AG --> IF
+  WS --> IF
+  REST --> IF
+  MCP --> IF
+  IF{{"memory.Memory"}}
+  IF --> NAT["Native engine"]
+  IF --> M0["Mem0 adapter"]
+  NAT --> EX["1 Extract facts (LLM)"]
+  EX --> RT["2 Retrieve similar (vector + keyword)"]
+  RT --> RC["3 Decide ADD / UPDATE / INVALIDATE / NOOP (LLM)"]
+  RC --> ST[("Store: in-memory, JSON file, Postgres + pgvector")]
+  M0 --> SRV[("Mem0 OSS server or Mem0 Platform")]`}
+/>
+
+Adding to the native engine runs a three-step pipeline:
+
+<Steps>
+<Step>
+### Extract
+
+An LLM reads the messages and returns atomic, self-contained facts with categories and an importance score, as strict JSON. Relative dates are resolved against today's date.
+</Step>
+<Step>
+### Retrieve
+
+For each fact the engine finds similar existing memories in the same scope, by vector similarity (when an embedder is configured) and by keyword score. An exact duplicate is skipped without asking the LLM.
+</Step>
+<Step>
+### Reconcile
+
+The LLM compares the new facts with those memories and decides, per fact: **ADD** a new memory, **UPDATE** an existing one that the fact refines, **INVALIDATE** one that the fact makes untrue (the fact is stored as its replacement), or **NOOP** when it is already known. Updated and invalidated memories are never overwritten: the old version is kept with an end date.
+</Step>
+</Steps>
+
+Search is hybrid: the vector and keyword result lists are fused with reciprocal rank fusion, then weighted by recency and importance. Every hit carries the final `score` plus its `vector_score` and `keyword_score`.
+
+## Quick start
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/nuulab/goflow/pkg/core"
+	"github.com/nuulab/goflow/pkg/llm/openai"
+	"github.com/nuulab/goflow/pkg/memory"
+)
+
+func main() {
+	ctx := context.Background()
+	llm := openai.New(os.Getenv("OPENAI_API_KEY"))
+	var embedder core.Embedder // any core.Embedder; nil means keyword-only search
+
+	mem := memory.New(memory.Config{
+		LLM:      llm,      // extraction and reconciliation
+		Embedder: embedder, // vector search
+	})
+
+	alice := memory.Scope{UserID: "alice"}
+	res, _ := mem.Add(ctx, memory.AddRequest{
+		Messages: []memory.Message{
+			{Role: "user", Content: "I'm vegetarian and I just moved to Lisbon."},
+			{Role: "assistant", Content: "Noted! Want restaurant ideas?"},
+		},
+		Scope: alice,
+	})
+	for _, c := range res.Results {
+		fmt.Println(c.Event, c.Text) // ADD Is vegetarian / ADD Lives in Lisbon
+	}
+
+	hits, _ := mem.Search(ctx, memory.SearchRequest{Query: "dinner ideas", Scope: alice})
+	for _, h := range hits {
+		fmt.Printf("%.2f %s\n", h.Score, h.Text)
+	}
+}
+```
+
+<Callout type="info" title="No LLM or no embedder">
+  Without an `LLM`, adds store the text verbatim (`Infer` defaults to false; asking for `Infer: memory.Bool(true)` returns `memory.ErrNoLLM`). Without an `Embedder`, search is keyword-only (BM25 in memory, Postgres full-text search with pgvector). Both are optional, so you can start with plain notes and turn on inference later.
+</Callout>
+
+## Choose a backend
+
+Both backends implement the same `memory.Memory` interface, so the agent adapter, REST API and MCP tools work with either.
+
+| | Native engine (`memory.New`) | Mem0 adapter (`mem0.New`) |
+| --- | --- | --- |
+| Runs | In your Go process, no extra service | Against a Mem0 server (Python) or the Mem0 Platform |
+| Storage | In-memory, JSON file, Postgres + pgvector | Whatever Mem0 is configured with |
+| Fact extraction | Your `core.LLM` | Mem0's configured LLM |
+| History | Versions kept with `valid_from` / `valid_to`; point-in-time `as_of` queries | Mem0's change log; no `as_of` |
+| Search | Hybrid vector + keyword, recency and importance weighting | Mem0's search (semantic; BM25 and reranking on the Platform) |
+| Pick it when | You want one binary, Postgres you already run, temporal queries | You already run Mem0, or want the managed Platform |
+
+<Tabs items={['Native', 'Mem0 (self-hosted)', 'Mem0 Platform']}>
+<Tab value="Native">
+```go
+store, err := pgstore.New(ctx, pgstore.Config{URL: os.Getenv("DATABASE_URL"), Dimensions: 1536})
+if err != nil {
+	log.Fatal(err)
+}
+mem := memory.New(memory.Config{LLM: llm, Embedder: embedder, Store: store})
+defer mem.Close()
+```
+</Tab>
+<Tab value="Mem0 (self-hosted)">
+```go
+// Mem0's OSS REST server (server/main.py), authenticated with X-API-Key.
+mem, err := mem0.New(mem0.Config{BaseURL: "http://localhost:8888", APIKey: os.Getenv("MEM0_API_KEY")})
+```
+</Tab>
+<Tab value="Mem0 Platform">
+```go
+// https://api.mem0.ai, authenticated with "Authorization: Token <key>".
+mem, err := mem0.New(mem0.Config{APIKey: os.Getenv("MEM0_API_KEY")})
+```
+Inferred adds on the Platform are processed asynchronously: `Add` returns `Status: "PENDING"` and an `EventID` instead of the extracted memories.
+</Tab>
+</Tabs>
+
+On the server, the same choice is made with environment variables through `pkg/memory/memconfig`:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `GOFLOW_MEMORY_BACKEND` | `native`, `mem0` | `native` |
+| `GOFLOW_MEMORY_STORE` | `memory`, `file`, `postgres` | `memory` |
+| `GOFLOW_MEMORY_DIR` | Directory of the file store | `.goflow/memory` |
+| `GOFLOW_MEMORY_DATABASE_URL` (or `DATABASE_URL`) | Postgres connection string | none |
+| `GOFLOW_MEMORY_TABLE` | Postgres table name | `goflow_memories` |
+| `GOFLOW_MEMORY_DIMENSIONS` | Embedding size, enables the HNSW index | `0` (no index) |
+| `MEM0_URL` | Self-hosted Mem0 server; empty means the Platform | none |
+| `MEM0_API_KEY` | Mem0 API key | none |
+
+## Stores
+
+The native engine keeps memories in a `memory.Store`. All three pass the same conformance suite (`pkg/memory/storetest`), so they behave identically.
+
+<Tabs items={['In-memory', 'JSON file', 'Postgres + pgvector']}>
+<Tab value="In-memory">
+```go
+mem := memory.New(memory.Config{Store: memory.NewInMemoryStore()}) // the default
+```
+Brute-force cosine and BM25 over everything in the process. For tests, demos and small single-process apps; contents are lost on exit.
+</Tab>
+<Tab value="JSON file">
+```go
+store, err := memory.NewFileStore(".goflow/memory") // writes .goflow/memory/memories.json
+```
+The in-memory store persisted to one JSON file. Every write goes to a temp file that is renamed over the old one, so a crash never leaves a half-written file. A corrupt file is reported instead of being treated as empty. AppleDouble `._*` files (exFAT, network shares) are ignored. Good up to tens of thousands of memories in one process.
+</Tab>
+<Tab value="Postgres + pgvector">
+```go
+store, err := pgstore.New(ctx, pgstore.Config{
+	URL:              os.Getenv("DATABASE_URL"),
+	Dimensions:       1536,      // your embedding size; enables the HNSW index
+	TextSearchConfig: "english", // Postgres text search configuration for keyword search
+})
+```
+For production. On startup it creates the `vector` extension (if the role may), the `goflow_memories` and `goflow_memories_events` tables and their indexes: HNSW (`vector_cosine_ops`) on the embedding, GIN on a generated `tsvector` column for keyword search, GIN on the metadata, and B-trees on the scope columns. Migrations are versioned and run under an advisory lock, so several replicas can start at once. Uses `pgx/v5`; pass `Pool` to share an existing pool.
+
+Try it locally with `docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=pg pgvector/pgvector:pg17`.
+</Tab>
+</Tabs>
+
+<Callout type="warn" title="Dimensions are fixed">
+  `Dimensions` and `TextSearchConfig` are set when the table is created. If you change embedding models, use a new `Table` and re-add the memories. With very selective filters on large tables, raise `hnsw.ef_search` (or enable pgvector 0.8 iterative scans) so filtered vector searches still return enough rows.
+</Callout>
+
+To use another database, implement `memory.Store` (nine methods: `Apply`, `Get`, `Delete`, `List`, `SearchVector`, `SearchKeyword`, `Events`, `DeleteScope`, `Close`) and run `storetest.Run(t, newStore)` against it.
+
+## Scopes
+
+Every memory belongs to a `memory.Scope`:
+
+```go
+type Scope struct {
+	UserID    string // whose memory it is
+	AgentID   string // which agent learned it
+	RunID     string // the session or run
+	Namespace string // free-form partition: an app, a tenant, a workspace slot
+}
+```
+
+Adding requires at least one field. When reading, every non-empty field must match exactly and empty fields match anything: `Scope{UserID: "alice"}` finds Alice's memories from every agent, `Scope{UserID: "alice", AgentID: "travel"}` only those the travel agent stored. Reconciliation only looks at memories inside the scope of the add, so one agent never rewrites what another agent learned. `DeleteAll` refuses an empty scope.
+
+Add `Metadata` and `Categories` to filter further: `SearchRequest.Filters` matches top-level metadata keys exactly, `Categories` keeps memories with any of the given categories.
+
+## Temporal history
+
+Memories are versioned instead of overwritten, in the spirit of temporal knowledge graphs such as Graphiti:
+
+- **UPDATE** keeps the memory's ID and bumps `version`. The previous text is archived as a separate item with `version_of` set to the ID, `valid_to` set to the change time and `superseded_by` pointing to the live memory.
+- **INVALIDATE** sets `valid_to` on the old memory and `superseded_by` to the memory that replaced it. It stays readable.
+- Every change is recorded as an event (`ADD`, `UPDATE`, `INVALIDATE`) with old and new text, the related memory and the reason the LLM gave.
+
+```go
+// What did we know about Alice's city on 1 March?
+march := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+hits, _ := mem.Search(ctx, memory.SearchRequest{Query: "where does she live", Scope: alice, AsOf: &march})
+
+// Everything, current and superseded.
+all, _ := mem.List(ctx, memory.ListRequest{Scope: alice, IncludeInvalid: true})
+
+// How one memory changed.
+events, _ := mem.History(ctx, id)
+```
+
+By default `Search` and `List` only return current memories. `AddRequest.ValidFrom` backdates when imported facts became true, and `Engine.Invalidate(ctx, id, reason)` retires a memory by hand. `Delete` and `DeleteAll` are the exceptions: they remove a memory, its versions and its history permanently, for privacy requests.
+
+## Use memory in an agent
+
+`pkg/memory/agentmem` implements `agent.Memory`. It keeps the conversation in a short-term memory (a 20-message buffer by default), injects the relevant long-term memories as a system message, and stores each finished turn (the task and the final answer) in the background, in order.
+
+```go
+lt := memory.New(memory.Config{LLM: llm, Embedder: embedder, Store: store})
+
+mem, err := agentmem.New(agentmem.Config{
+	Memory: lt,
+	Scope:  memory.Scope{UserID: "alice", AgentID: "concierge"},
+	Limit:  5, // memories injected per run
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+reg := tools.BuiltinTools()
+// Optional: let the agent search and edit memory itself, locked to Alice.
+_ = memtools.Register(reg, lt, memtools.Config{Scope: memory.Scope{UserID: "alice"}, LockScope: true})
+
+a := agent.New(llm, reg, agent.WithMemory(mem))
+res, err := mem.Run(ctx, a, "Book me a dinner for Friday") // recall for this task, then run
+_ = mem.Flush(ctx)                                         // wait for background writes before exiting
+```
+
+`mem.Run` searches for the task before the agent builds its prompt. With a plain `a.Run`, recall uses the latest user message instead. `Clear` (and `agent.Reset`) clear only the conversation; long-term memories stay.
+
+### Workspace memory slots
+
+`pkg/memory/wsmem` implements `workspace.MemoryProvider`, so [workspace](/docs/guide/workspace) memory slots get relevance search, versioning and any store:
+
+```go
+slot := workspace.MemorySlot{
+	Name:     "preferences",
+	Provider: wsmem.New(lt, wsmem.Options{}),
+	Scope:    workspace.ByPrincipal,
+}
+```
+
+Each key is one memory (metadata `key`); saving a key again updates it and keeps the old value in its history.
+
+## REST API and MCP tools
+
+`memory.Handler(mem)` serves any backend over HTTP. The GoFlow server mounts it at `/api/memory`:
+
+```bash
+curl -X POST localhost:8080/api/memory/memories -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"I prefer aisle seats"}],"user_id":"alice"}'
+
+curl -X POST localhost:8080/api/memory/search -H 'Content-Type: application/json' \
+  -d '{"query":"seat preference","user_id":"alice","limit":5}'
+
+curl 'localhost:8080/api/memory/memories?user_id=alice&include_invalid=true'
+curl localhost:8080/api/memory/memories/$ID/history
+```
+
+See the [memory API reference](/docs/api/memory) for every route.
+
+`pkg/memory/memtools` exposes the same operations as tools: `memory_add`, `memory_search`, `memory_list`, `memory_update`, `memory_delete` and `memory_history`. Add the provider to the [tool hub](/docs/guide/tool-hub) and MCP clients such as Claude, Cursor or Codex can remember and recall through GoFlow's [MCP server](/docs/guide/mcp):
+
+```go
+hub.Add(memtools.New(mem, memtools.Config{}))
+```
+
+<Callout type="warn" title="Scope the tools for untrusted callers">
+  Tool arguments choose the scope. When the caller should only see one user's memories, set `memtools.Config{Scope: memory.Scope{UserID: id}, LockScope: true}`: the scope can no longer be overridden, and update, delete and history refuse memories outside it. The REST handler does no authorization of its own; put it behind the server's API-key middleware.
+</Callout>
+
+## Graphiti and Zep via MCP
+
+[Graphiti](https://github.com/getzep/graphiti) (the engine behind Zep) builds a temporal knowledge graph of entities and relationships. GoFlow has no Graphiti adapter because none is needed: Graphiti ships an MCP server, and GoFlow can attach MCP servers.
+
+```bash
+# Run Graphiti's MCP server (see its README for the Neo4j/FalkorDB and LLM settings), then:
+goflow mcp add graphiti --url http://localhost:8000/mcp/
+```
+
+Its tools for adding episodes and searching nodes and facts join the hub next to `memory_*`, become searchable through the gateway, and can be imported into agents with `RegisterTools`. Use GoFlow memory for per-user facts and preferences, and Graphiti when you need entity relationships across many documents.
+
+## Tuning
+
+| `memory.Config` field | Default | Effect |
+| --- | --- | --- |
+| `CandidateLimit` | 5 | Similar memories retrieved per fact, from each list, for reconciliation |
+| `VectorWeight`, `KeywordWeight` | 1, 1 | Weight of each list in rank fusion; negative disables a list |
+| `RecencyWeight`, `ImportanceWeight` | 0.1, 0.1 | Boost for recent and important memories |
+| `RecencyHalfLife` | 30 days | Age at which the recency boost halves |
+| `MinSimilarity` | 0 | Drops weak vector matches before fusion |
+| `ExtractionPrompt`, `ReconcilePrompt` | built in | Replace the prompts (keep the JSON shapes of `memory.ExtractionPrompt` and `memory.ReconcilePrompt`) |
+
+`AddRequest.Instructions` appends guidance to extraction for one call, for example "only remember dietary preferences".
+
+<Callout type="info" title="Concurrency">
+  The engine is safe for concurrent use, and writes to the same scope are serialized within a process. Replicas sharing one Postgres store can race on the same user's memories; route a user's writes to one replica (or queue them) if exact deduplication matters.
+</Callout>

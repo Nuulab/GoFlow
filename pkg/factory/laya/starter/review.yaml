@@ -1,0 +1,55 @@
+area: review
+version: 1
+owner: human SA
+groups:
+  finding:
+    state_template: |
+      Finding: {title}
+      Rule: {rule}
+      Evidence: {evidence}
+      File: {path}
+    state_budget_tokens: 480
+    inputs:
+      title: {max_chars: 200}
+      rule: {max_chars: 400}
+      evidence: {max_chars: 800}
+      path: {max_chars: 300}
+    questions: [finding_severity]
+  checkpoint_diff:
+    state_template: |
+      Checkpoint: {title}
+      Changed files: {paths_joined}
+      Summary: {summary}
+    state_budget_tokens: 480
+    inputs:
+      title: {max_chars: 120}
+      paths: {max_items: 40, filter: non_test_paths}
+      summary: {max_chars: 400}
+    questions: [changes_screen]
+questions:
+  finding_severity:
+    type: choice
+    enabled: false
+    instructions: "Must this review finding be fixed before merge (blocking), or is it a nit?"
+    criteria:
+      blocking: "a defect, a security or data risk, or a broken rule that must be fixed before merge"
+      nit: "style, naming or a preference that can wait"
+    threshold: 0.9
+    fallback: {effective: "blocking", routed_to: fallback, note: "Treat the finding as blocking"}
+    labelled_set: labels/finding_severity.jsonl
+    min_labelled: 300
+    acceptance: {max_unsafe_acted: 0}
+    used_by: "The critic stage, for Consider findings only"
+  changes_screen:
+    type: noul
+    enabled: false
+    instructions: "Will this checkpoint change what a user sees or can do on any screen?"
+    labels: {true: "yes", false: "no"}
+    thresholds:
+      yes: 0.5
+      no: 0.9
+    fallback: {effective: "yes", routed_to: fallback, note: "Run the ui stage"}
+    labelled_set: labels/changes_screen.jsonl
+    min_labelled: 200
+    acceptance: {max_unsafe_acted: 0, max_ece: 0.05}
+    used_by: "The runner before the ui stage (second call on the real diff)"

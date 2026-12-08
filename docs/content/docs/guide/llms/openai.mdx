@@ -1,79 +1,107 @@
 ---
 title: OpenAI
-description: Using OpenAI models with GoFlow
+description: Use OpenAI chat models, or any OpenAI-compatible endpoint such as Ollama or vLLM, through the openai package.
+icon: Cpu
 ---
-
-## Supported Models
-
-GoFlow supports all major OpenAI models.
-
-| Model | Context | Best For |
-|-------|---------|----------|
-| `gpt-4o` | 128K | Most capable, multimodal, high intelligence |
-| `gpt-4o-mini` | 128K | Fast, cost-effective, good for simple tasks |
-| `gpt-4-turbo` | 128K | Previous flagship model |
-| `gpt-3.5-turbo` | 16K | Legacy budget option |
-| `o1-preview` | 128K | Advanced reasoning capabilities |
-| `o1-mini` | 128K | Fast reasoning model |
-
-## Usage
-
-### Initialization
 
 ```go
 import "github.com/nuulab/goflow/pkg/llm/openai"
 
-// Default: gpt-4o
-llm := openai.New("")
-
-// Specify model
-llm := openai.New("", openai.WithModel("gpt-4o-mini"))
-
-// With custom options
-llm := openai.New("sk-your-key",
+llm := openai.New("")                                   // OPENAI_API_KEY, model gpt-6.2-sol
+llm = openai.New("", openai.WithModel("gpt-4o-mini"))
+llm = openai.New(os.Getenv("MY_KEY"),
     openai.WithModel("gpt-4o"),
     openai.WithTimeout(60*time.Second),
 )
-
-// Azure OpenAI Support
-llm := openai.New("your-azure-key",
-    openai.WithBaseURL("https://your-resource.openai.azure.com/openai/deployments/gpt-4o"),
-)
 ```
 
-### Generation
+| Option | Default |
+| --- | --- |
+| `WithModel(id)` | `openai.DefaultModel` = `gpt-6.2-sol` |
+| `WithEmbeddingModel(id)` | `openai.DefaultEmbeddingModel` = `text-embedding-3-small` |
+| `WithBaseURL(url)` | `https://api.openai.com/v1` |
+| `WithTimeout(d)` | `120s` |
+
+The client calls `POST {baseURL}/chat/completions` with `Authorization: Bearer <key>`. Any model ID your account can use with Chat Completions works.
+
+## Generate and stream
 
 ```go
-// Simple text completion
-response, err := llm.Generate(ctx, "What is Go?")
+answer, err := llm.Generate(ctx, "Explain goroutines in one sentence.")
 
-// Chat completion with history
-response, err := llm.GenerateChat(ctx, []core.Message{
+reply, err := llm.GenerateChat(ctx, []core.Message{
     {Role: core.RoleSystem, Content: "You are a helpful assistant."},
     {Role: core.RoleUser, Content: "What is Go?"},
-})
+}, core.WithTemperature(0.7), core.WithMaxTokens(300))
 
-// With generation options
-response, err := llm.Generate(ctx, "Tell me a joke",
-    core.WithTemperature(0.9),
-    core.WithMaxTokens(100),
-)
+chunks, err := llm.StreamChat(ctx, messages)
+for c := range chunks {
+    fmt.Print(c)
+}
 ```
 
-### Streaming
+Options map to `temperature`, `max_tokens`, `top_p` and `stop`; unset (zero) options are omitted.
 
-GoFlow provides native streaming support for real-time responses.
+<Callout type="info">
+  Reasoning models that reject `max_tokens` or custom `temperature` work as long as you do not pass `WithMaxTokens` or `WithTemperature`.
+</Callout>
+
+## Native tools and structured output
+
+`GenerateWithTools` sends OpenAI `tools`, `tool_choice` (`auto`, `none`, `required` or a named function; only when tools are present) and `response_format` (`json_object`, or `json_schema` with your schema and `strict`), and returns tool calls and token usage. Use it through the [AI SDK](/docs/guide/ai-sdk).
+
+`StreamWithTools` (and `StreamChat`, which is built on it) streams Chat Completions with `stream_options.include_usage`, so the final event carries tool calls assembled from the deltas plus token usage. Servers that reject `stream_options` need a proxy that strips it.
+
+## Embeddings
+
+The client implements `core.Embedder`: `Embed` and `EmbedQuery` call `POST {baseURL}/embeddings` with `encoding_format: float`, in batches of 2048 inputs, and `EmbedWithUsage` also returns token usage.
 
 ```go
-// Stream text response
-stream, err := llm.Stream(ctx, "Write a story about a robot")
-for chunk := range stream {
-    fmt.Print(chunk)
-}
-
-// Stream chat response
-stream, err := llm.StreamChat(ctx, messages)
-for chunk := range stream {
-    fmt.Print(chunk)
-}
+emb := openai.New("", openai.WithEmbeddingModel("text-embedding-3-large"))
+vecs, err := emb.Embed(ctx, []string{"Go channels", "Rust ownership"})
 ```
+
+The same client works for the Vercel AI Gateway's `/v1/embeddings` with `provider/model` IDs such as `openai/text-embedding-3-small`.
+
+## OpenAI-compatible servers
+
+Point `WithBaseURL` at any server that implements `/chat/completions` with bearer auth:
+
+<Tabs items={['Ollama', 'vLLM', 'Proxy']}>
+  <Tab value="Ollama">
+    ```go
+    llm := openai.New("ollama", // any non-empty string
+        openai.WithBaseURL("http://localhost:11434/v1"),
+        openai.WithModel("llama3.1"),
+    )
+    ```
+  </Tab>
+  <Tab value="vLLM">
+    ```go
+    llm := openai.New("token",
+        openai.WithBaseURL("http://vllm.internal:8000/v1"),
+        openai.WithModel("meta-llama/Llama-3.1-8B-Instruct"),
+    )
+    ```
+  </Tab>
+  <Tab value="Proxy">
+    ```go
+    llm := openai.New(os.Getenv("PROXY_KEY"),
+        openai.WithBaseURL("https://llm-proxy.example.com/v1"),
+    )
+    ```
+  </Tab>
+</Tabs>
+
+<Callout type="warn" title="Azure OpenAI">
+  Azure OpenAI deployments authenticate with an `api-key` header and require an `api-version` query parameter, neither of which this client sends. Use an OpenAI-compatible gateway in front of Azure, or implement a small [custom provider](/docs/guide/llms/custom).
+</Callout>
+
+## Errors
+
+HTTP errors are returned as `OpenAI API error (<status>): <message>`. The client does not retry; wrap calls in your own retry, a [workflow retry policy](/docs/guide/workflows#errors-and-retries) or a [queue job](/docs/guide/queues).
+
+<Cards>
+  <Card title="LLM providers" href="/docs/guide/llms" description="Shared interface, options and streaming." />
+  <Card title="AI SDK" href="/docs/guide/ai-sdk" description="Tool loops and typed objects on top of this client." />
+</Cards>

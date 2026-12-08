@@ -1,0 +1,240 @@
+---
+title: Getting Started
+description: Install GoFlow, run a tool-using agent in a few lines of Go, then run the server, enqueue jobs and connect an MCP client.
+icon: Rocket
+---
+
+<Steps>
+<Step>
+
+### Check prerequisites
+
+- Go 1.26 or later (the version in GoFlow's `go.mod`).
+- An API key for OpenAI, Anthropic or Google Gemini.
+- Optional: DragonflyDB or Redis, only needed for queues and persistent workflows.
+
+</Step>
+<Step>
+
+### Create a module and add GoFlow
+
+```bash
+mkdir hello-goflow && cd hello-goflow
+go mod init example.com/hello-goflow
+go get github.com/nuulab/goflow
+```
+
+</Step>
+<Step>
+
+### Set your API key
+
+<Tabs items={['OpenAI', 'Anthropic', 'Gemini']}>
+  <Tab value="OpenAI">
+    ```bash
+    export OPENAI_API_KEY="sk-..."
+    ```
+  </Tab>
+  <Tab value="Anthropic">
+    ```bash
+    export ANTHROPIC_API_KEY="sk-ant-..."
+    ```
+  </Tab>
+  <Tab value="Gemini">
+    ```bash
+    export GEMINI_API_KEY="..." # GOOGLE_API_KEY also works
+    ```
+  </Tab>
+</Tabs>
+
+</Step>
+<Step>
+
+### Write an agent
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/nuulab/goflow/pkg/agent"
+    "github.com/nuulab/goflow/pkg/llm/openai"
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+func main() {
+    // 1. LLM client. An empty key falls back to OPENAI_API_KEY.
+    llm := openai.New("")
+
+    // 2. Tools the agent may call.
+    registry := tools.NewRegistry()
+    if err := registry.Register(tools.CalculatorTool()); err != nil {
+        log.Fatal(err)
+    }
+
+    // 3. The agent.
+    a := agent.New(llm, registry, agent.WithMaxIterations(10))
+
+    // 4. Run a task.
+    result, err := a.Run(context.Background(), "What is 25 * 4? Use the calculator.")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    fmt.Println("Answer:", result.Output)
+    fmt.Println("Iterations:", result.Iterations)
+    for _, call := range result.ToolCalls {
+        fmt.Printf("Tool %s(%s) -> %s\n", call.Name, call.Input, call.Output)
+    }
+}
+```
+
+To use another provider, swap the import and constructor:
+
+<Tabs items={['Anthropic', 'Gemini']}>
+  <Tab value="Anthropic">
+    ```go
+    import "github.com/nuulab/goflow/pkg/llm/anthropic"
+
+    llm := anthropic.New("", anthropic.WithModel("claude-opus-5-5"))
+    ```
+  </Tab>
+  <Tab value="Gemini">
+    ```go
+    import "github.com/nuulab/goflow/pkg/llm/gemini"
+
+    llm := gemini.New("") // default model: gemini-3-flash-preview
+    ```
+  </Tab>
+</Tabs>
+
+<Callout type="warn">
+  Pass a model to `anthropic.New`: its built-in default, `claude-3-5-sonnet-20241022`, has been retired by Anthropic. See [Anthropic](/docs/guide/llms/anthropic).
+</Callout>
+
+</Step>
+<Step>
+
+### Run it
+
+```bash
+go run .
+```
+
+The model calls `calculator` with `{"operation":"multiply","a":25,"b":4}`, reads the observation `100` and returns a final answer. Exact wording depends on the model.
+
+</Step>
+</Steps>
+
+What happened:
+
+- `openai.New` created a client implementing `core.LLM`.
+- `tools.NewRegistry` plus `Register` defined what the agent is allowed to do.
+- `agent.New` combined them; `Run` looped through think, act (tool call) and observe until the model answered with `final_answer`.
+
+## Run the same thing as a service
+
+GoFlow also ships a server that exposes agents, workflows, queues and an MCP endpoint over HTTP. Install the `goflow` CLI, which includes the server:
+
+```bash
+go install github.com/nuulab/goflow/cmd/goflow@latest   # or: go install ./cmd/goflow from a clone
+goflow --version
+```
+
+<Steps>
+<Step>
+
+### Start the server
+
+```bash
+export OPENAI_API_KEY=sk-...                  # or ANTHROPIC_API_KEY / GEMINI_API_KEY
+export GOFLOW_API_KEY=$(openssl rand -hex 24) # required as a Bearer token by clients
+goflow server
+```
+
+`goflow server` runs the REST and WebSocket API, the MCP endpoint at `/mcp` (gateway mode), the AI Gateway, the workspace agent, Connect, queue workers and the cron scheduler on port 8080. Without `--redis` the queue is in-memory; pass `--redis localhost:6379` for a durable one. The LLM comes from `GOFLOW_LLM_PROVIDER` (or `llm.provider` in `goflow.yaml`) or from whichever API key is set. With no key the server falls back to a stub model that answers with a canned message.
+
+</Step>
+<Step>
+
+### Run an agent from the terminal
+
+`goflow agent` runs locally against your LLM. Add toolkits with `--tools`:
+
+```bash
+goflow agent "What is 25 * 4?" --tools math
+```
+
+The command exits non-zero when the task is missing or the run fails.
+
+</Step>
+<Step>
+
+### Call the API
+
+The CLI and SDK read `GOFLOW_API_KEY` and send it as `Authorization: Bearer <key>`. With `curl`, send it yourself:
+
+```bash
+curl -X POST http://localhost:8080/api/agents/helper/run \
+  -H "Authorization: Bearer $GOFLOW_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"task": "What is 25 * 4?"}'
+```
+
+Agents are created on first use. From TypeScript:
+
+```ts
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: 'http://localhost:8080', apiKey: process.env.GOFLOW_API_KEY });
+const result = await client.agent('helper').run('What is 25 * 4?');
+```
+
+</Step>
+<Step>
+
+### Enqueue a built-in job
+
+Workers handle three built-in job types: `agent_task`, `ai_generate` and `workflow_start`.
+
+```bash
+goflow job enqueue -t agent_task -d '{"task":"What is 2^10?","tools":["math"]}'
+goflow job enqueue -t ai_generate -d '{"prompt":"Write a haiku about queues"}'
+goflow queue stats
+```
+
+</Step>
+<Step>
+
+### Connect an AI client over MCP
+
+`goflow mcp config` prints a ready-to-paste snippet with your server URL:
+
+```bash
+goflow mcp config claude-code   # also: claude, cursor, codex, openai
+```
+
+For Claude Code, the stdio bridge is one command:
+
+```bash
+claude mcp add goflow -e GOFLOW_URL=http://localhost:8080 -e GOFLOW_API_KEY=$GOFLOW_API_KEY -- goflow mcp serve
+```
+
+</Step>
+</Steps>
+
+## Next
+
+<Cards>
+  <Card title="CLI" href="/docs/cli" description="Every goflow command, flag and config key." />
+  <Card title="goflow mcp" href="/docs/cli/mcp" description="Serve GoFlow to AI clients and attach MCP servers." />
+  <Card title="goflow tools" href="/docs/cli/tools" description="Search, call and script tools from the terminal." />
+  <Card title="MCP guide" href="/docs/guide/mcp" description="Gateway mode, clients and security." />
+  <Card title="Agents" href="/docs/guide/agents" description="Options, hooks, memory and the loop in detail." />
+  <Card title="Tools" href="/docs/guide/tools" description="Write your own tools and use toolkits." />
+  <Card title="Workflows" href="/docs/guide/workflows" description="Multi-step processes with retries and approvals." />
+  <Card title="Installation" href="/docs/guide/installation" description="Binaries, Docker and configuration." />
+</Cards>

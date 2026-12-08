@@ -1,65 +1,158 @@
 ---
 title: Custom Providers
-description: Implementing your own LLM provider
+description: Implement core.LLM to plug any model backend, or a deterministic test double, into agents, workflows and the AI SDK.
+icon: Plug
 ---
 
-## Configuration Options
-
-All providers in GoFlow support a standard set of configuration options, ensuring a consistent API regardless of the backend.
-
-| Option | Description | Example |
-|--------|-------------|---------|
-| `core.WithTemperature(f)` | Controls randomness/creativity (0.0-2.0) | `core.WithTemperature(0.7)` |
-| `core.WithMaxTokens(n)` | Limits the output length | `core.WithMaxTokens(1000)` |
-| `core.WithTopP(f)` | Nucleus sampling probability | `core.WithTopP(0.9)` |
-| `core.WithStopSequences(s...)` | Sequences that stop generation | `core.WithStopSequences("\n\n")` |
-
-### Usage Example
-
-```go
-response, err := llm.Generate(ctx, prompt,
-    core.WithTemperature(0.7),
-    core.WithMaxTokens(500),
-    core.WithTopP(0.9),
-)
-```
-
-## Implementing a Custom Provider
-
-You can add support for any LLM provider (e.g., local Llama via raw API, Mistral, Cohere) by implementing the `core.LLM` interface.
-
-### The Interface
+Anything that implements `core.LLM` can drive an agent:
 
 ```go
 type LLM interface {
-    // Generate simple text completion
     Generate(ctx context.Context, prompt string, opts ...Option) (string, error)
-    
-    // Generate chat completion
     GenerateChat(ctx context.Context, messages []Message, opts ...Option) (string, error)
-    
-    // Stream text completion
     Stream(ctx context.Context, prompt string, opts ...Option) (<-chan string, error)
-    
-    // Stream chat completion
     StreamChat(ctx context.Context, messages []Message, opts ...Option) (<-chan string, error)
 }
 ```
 
-### Implementation Example
+Options are functions over `core.CallOptions`. Apply them to a zero value:
 
 ```go
-type MyLLM struct {
-    client *myclient.Client
+var o core.CallOptions
+for _, opt := range opts {
+    opt(&o)
 }
-
-func (m *MyLLM) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error) {
-    // 1. Process options (temperature, max tokens, etc.)
-    config := core.NewConfig(opts...)
-    
-    // 2. Call your backend API
-    return m.client.Complete(prompt, config.Temperature)
-}
-
-// ... implement other methods
+// o.Temperature, o.MaxTokens, o.TopP, o.StopSequences
 ```
+
+## A provider for an HTTP API
+
+```go title="mymodel.go"
+type MyModel struct {
+    URL    string
+    APIKey string
+    HTTP   *http.Client
+}
+
+func (m *MyModel) GenerateChat(ctx context.Context, msgs []core.Message, opts ...core.Option) (string, error) {
+    var o core.CallOptions
+    for _, opt := range opts {
+        opt(&o)
+    }
+
+    body, _ := json.Marshal(map[string]any{
+        "messages":    msgs, // core.Message has Role and Content
+        "temperature": o.Temperature,
+        "max_tokens":  o.MaxTokens,
+    })
+    req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.URL, bytes.NewReader(body))
+    if err != nil {
+        return "", err
+    }
+    req.Header.Set("Authorization", "Bearer "+m.APIKey)
+    req.Header.Set("Content-Type", "application/json")
+
+    resp, err := m.HTTP.Do(req)
+    if err != nil {
+        return "", err
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode >= 400 {
+        b, _ := io.ReadAll(resp.Body)
+        return "", fmt.Errorf("mymodel: %d: %s", resp.StatusCode, b)
+    }
+
+    var out struct{ Text string `json:"text"` }
+    if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+        return "", err
+    }
+    return out.Text, nil
+}
+
+func (m *MyModel) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error) {
+    return m.GenerateChat(ctx, []core.Message{{Role: core.RoleUser, Content: prompt}}, opts...)
+}
+
+// Simple streaming fallback: emit the full reply as one chunk.
+func (m *MyModel) StreamChat(ctx context.Context, msgs []core.Message, opts ...core.Option) (<-chan string, error) {
+    text, err := m.GenerateChat(ctx, msgs, opts...)
+    if err != nil {
+        return nil, err
+    }
+    ch := make(chan string, 1)
+    ch <- text
+    close(ch)
+    return ch, nil
+}
+
+func (m *MyModel) Stream(ctx context.Context, prompt string, opts ...core.Option) (<-chan string, error) {
+    return m.StreamChat(ctx, []core.Message{{Role: core.RoleUser, Content: prompt}}, opts...)
+}
+
+var _ core.LLM = (*MyModel)(nil)
+```
+
+If your backend speaks the OpenAI Chat Completions protocol, you do not need any of this: use `openai.New(key, openai.WithBaseURL(url))` (see [OpenAI](/docs/guide/llms/openai#openai-compatible-servers)).
+
+## A scripted model for tests
+
+Agents only need replies in the JSON action format, so a scripted model makes agent code testable without network calls:
+
+```go title="scripted_test.go"
+type Scripted struct {
+    mu      sync.Mutex
+    Replies []string
+}
+
+func (s *Scripted) GenerateChat(ctx context.Context, _ []core.Message, _ ...core.Option) (string, error) {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    if len(s.Replies) == 0 {
+        return `{"action": "final_answer", "action_input": "done"}`, nil
+    }
+    r := s.Replies[0]
+    s.Replies = s.Replies[1:]
+    return r, nil
+}
+
+func (s *Scripted) Generate(ctx context.Context, p string, o ...core.Option) (string, error) {
+    return s.GenerateChat(ctx, nil, o...)
+}
+func (s *Scripted) Stream(ctx context.Context, p string, o ...core.Option) (<-chan string, error) {
+    return nil, errors.New("not implemented")
+}
+func (s *Scripted) StreamChat(ctx context.Context, m []core.Message, o ...core.Option) (<-chan string, error) {
+    return nil, errors.New("not implemented")
+}
+
+func TestCalculatorAgent(t *testing.T) {
+    llm := &Scripted{Replies: []string{
+        `{"action": "calculator", "action_input": {"operation": "multiply", "a": 6, "b": 7}}`,
+        `{"action": "final_answer", "action_input": "42"}`,
+    }}
+    reg := tools.NewRegistry()
+    _ = reg.Register(tools.CalculatorTool())
+
+    res, err := agent.New(llm, reg).Run(context.Background(), "6*7?")
+    if err != nil || res.Output != "42" || res.ToolCalls[0].Output != "42" {
+        t.Fatalf("got %+v, %v", res, err)
+    }
+}
+```
+
+## Optional interfaces
+
+| Interface | Methods | Used by |
+| --- | --- | --- |
+| `core.ToolLLM` | `GenerateWithTools(ctx, core.ModelRequest) (*core.ModelResponse, error)` | Native tool calling and structured output in the [AI SDK](/docs/guide/ai-sdk) |
+| `core.ToolStreamer` | `StreamWithTools(ctx, core.ModelRequest) (<-chan core.ModelStreamEvent, error)` | Incremental text, tool calls and usage in `ai.StreamText` |
+| `core.Embedder` | `Embed(ctx, texts)`, `EmbedQuery(ctx, query)` | Embedding helpers and the gateway |
+| `core.UsageEmbedder` | `EmbedWithUsage(ctx, core.EmbeddingRequest) (*core.EmbeddingResponse, error)` | Token usage in `ai.Embed` results and gateway stats |
+| `core.TokenCounter` | `CountTokens(ctx, text)` | Your own budgeting |
+
+To combine several providers behind one client with failover, see the [AI gateway](/docs/guide/gateway).
+
+<Cards>
+  <Card title="LLM providers" href="/docs/guide/llms" description="Built-in clients and shared options." />
+  <Card title="Agents" href="/docs/guide/agents" description="Use your provider in an agent." />
+</Cards>

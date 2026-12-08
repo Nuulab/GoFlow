@@ -1,14 +1,16 @@
-// Package openai provides an OpenAI LLM provider.
+// Package openai provides an OpenAI LLM provider (Chat Completions and
+// Embeddings APIs, also usable with OpenAI-compatible gateways).
 package openai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nuulab/goflow/pkg/core"
@@ -16,13 +18,43 @@ import (
 
 const defaultBaseURL = "https://api.openai.com/v1"
 
-// Client implements core.LLM for OpenAI.
+// DefaultModel is the chat model used when none is configured. GPT-6.2 Sol is
+// OpenAI's general-purpose model "for everyday work, from coding to powering
+// agents at scale" and supports function calling and streaming on Chat
+// Completions. Override it with WithModel (or llm.model / GOFLOW_LLM_MODEL).
+const DefaultModel = "gpt-6.2-sol"
+
+// Token-limit request parameters. OpenAI deprecated max_tokens in favor of
+// max_completion_tokens (which also bounds reasoning tokens, and is the only
+// one reasoning models accept), but many OpenAI-compatible servers (vLLM,
+// Ollama, LM Studio, older proxies) still only understand max_tokens.
+const (
+	MaxCompletionTokensParam = "max_completion_tokens"
+	MaxTokensParam           = "max_tokens"
+)
+
+// DefaultEmbeddingModel is the embedding model used when none is configured.
+const DefaultEmbeddingModel = "text-embedding-3-small"
+
+// maxEmbeddingBatch is the maximum number of inputs per /embeddings request.
+const maxEmbeddingBatch = 2048
+
+// Client implements core.LLM, core.ToolLLM, core.ToolStreamer and
+// core.Embedder for OpenAI.
 type Client struct {
-	apiKey     string
-	baseURL    string
-	model      string
-	httpClient *http.Client
+	apiKey         string
+	baseURL        string
+	model          string
+	embeddingModel string
+	tokenParam     string // "" = auto (see WithMaxTokensParam)
+	httpClient     *http.Client
 }
+
+var (
+	_ core.ToolLLM       = (*Client)(nil)
+	_ core.ToolStreamer  = (*Client)(nil)
+	_ core.UsageEmbedder = (*Client)(nil)
+)
 
 // Option configures the OpenAI client.
 type Option func(*Client)
@@ -35,9 +67,10 @@ func New(apiKey string, opts ...Option) *Client {
 	}
 
 	c := &Client{
-		apiKey:  apiKey,
-		baseURL: defaultBaseURL,
-		model:   "gpt-4o",
+		apiKey:         apiKey,
+		baseURL:        defaultBaseURL,
+		model:          DefaultModel,
+		embeddingModel: DefaultEmbeddingModel,
 		httpClient: &http.Client{
 			Timeout: 120 * time.Second,
 		},
@@ -50,17 +83,67 @@ func New(apiKey string, opts ...Option) *Client {
 	return c
 }
 
-// WithModel sets the model to use.
+// WithModel sets the chat model to use. An empty string keeps the default.
 func WithModel(model string) Option {
 	return func(c *Client) {
-		c.model = model
+		if model != "" {
+			c.model = model
+		}
+	}
+}
+
+// WithEmbeddingModel sets the embedding model used by Embed/EmbedQuery.
+// An empty string keeps DefaultEmbeddingModel.
+func WithEmbeddingModel(model string) Option {
+	return func(c *Client) {
+		if model != "" {
+			c.embeddingModel = model
+		}
 	}
 }
 
 // WithBaseURL sets a custom base URL (for Azure OpenAI or proxies).
 func WithBaseURL(url string) Option {
 	return func(c *Client) {
-		c.baseURL = url
+		if url != "" {
+			c.baseURL = url
+		}
+	}
+}
+
+// WithMaxTokensParam chooses the request field that carries
+// core.WithMaxTokens: MaxCompletionTokensParam or MaxTokensParam. By default
+// the client sends max_completion_tokens to api.openai.com and max_tokens to
+// any other base URL, for compatibility with OpenAI-compatible servers. Set
+// MaxCompletionTokensParam explicitly for proxies of the OpenAI API (or Azure
+// OpenAI) that serve reasoning models.
+func WithMaxTokensParam(param string) Option {
+	return func(c *Client) {
+		switch param {
+		case MaxCompletionTokensParam, MaxTokensParam:
+			c.tokenParam = param
+		}
+	}
+}
+
+// MaxTokensParam returns the request field used for the token limit.
+func (c *Client) MaxTokensParam() string {
+	if c.tokenParam != "" {
+		return c.tokenParam
+	}
+	if u, err := url.Parse(c.baseURL); err == nil && strings.EqualFold(u.Hostname(), "api.openai.com") {
+		return MaxCompletionTokensParam
+	}
+	return MaxTokensParam
+}
+
+// WithHTTPClient sets the HTTP client (proxies, custom transports, tests).
+// A nil client is ignored.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.httpClient = hc
+		}
 	}
 }
 
@@ -71,61 +154,55 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// ============ Request/Response Types ============
+// Model returns the configured chat model.
+func (c *Client) Model() string { return c.model }
 
-type chatRequest struct {
-	Model       string        `json:"model"`
-	Messages    []chatMessage `json:"messages"`
-	Temperature *float64      `json:"temperature,omitempty"`
-	MaxTokens   *int          `json:"max_tokens,omitempty"`
-	TopP        *float64      `json:"top_p,omitempty"`
-	Stop        []string      `json:"stop,omitempty"`
-	Stream      bool          `json:"stream,omitempty"`
-}
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type chatResponse struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	Model   string `json:"model"`
-	Choices []struct {
-		Index   int `json:"index"`
-		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
-}
-
-type streamChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-}
+// EmbeddingModel returns the configured embedding model.
+func (c *Client) EmbeddingModel() string { return c.embeddingModel }
 
 type errorResponse struct {
 	Error struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
-		Code    string `json:"code"`
+		Code    any    `json:"code"`
 	} `json:"error"`
 }
 
+func apiError(status int, body []byte) error {
+	var errResp errorResponse
+	_ = json.Unmarshal(body, &errResp)
+	msg := errResp.Error.Message
+	if msg == "" {
+		msg = string(body)
+		if len(msg) > 500 {
+			msg = msg[:500]
+		}
+	}
+	return fmt.Errorf("OpenAI API error (%d): %s", status, msg)
+}
+
+func readAPIError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return apiError(resp.StatusCode, body)
+}
+
 // ============ LLM Interface Implementation ============
+
+func toChatMessages(messages []core.Message) []core.ChatMessage {
+	out := make([]core.ChatMessage, 0, len(messages))
+	for _, m := range messages {
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+	}
+	return out
+}
+
+func applyOptions(opts []core.Option) core.CallOptions {
+	var o core.CallOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
 
 // Generate produces a completion for the given prompt.
 func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error) {
@@ -136,78 +213,14 @@ func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Optio
 
 // GenerateChat produces a completion for a conversation.
 func (c *Client) GenerateChat(ctx context.Context, messages []core.Message, opts ...core.Option) (string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Convert messages
-	chatMessages := make([]chatMessage, len(messages))
-	for i, msg := range messages {
-		chatMessages[i] = chatMessage{
-			Role:    string(msg.Role),
-			Content: msg.Content,
-		}
-	}
-
-	req := chatRequest{
-		Model:    c.model,
-		Messages: chatMessages,
-	}
-
-	if options.Temperature > 0 {
-		req.Temperature = &options.Temperature
-	}
-	if options.MaxTokens > 0 {
-		req.MaxTokens = &options.MaxTokens
-	}
-	if options.TopP > 0 {
-		req.TopP = &options.TopP
-	}
-	if len(options.StopSequences) > 0 {
-		req.Stop = options.StopSequences
-	}
-
-	body, err := json.Marshal(req)
+	resp, err := c.GenerateWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return "", err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode >= 400 {
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return "", fmt.Errorf("OpenAI API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
-	var chatResp chatResponse
-	if err := json.Unmarshal(respBody, &chatResp); err != nil {
-		return "", err
-	}
-
-	if len(chatResp.Choices) == 0 {
-		return "", fmt.Errorf("no choices returned")
-	}
-
-	return chatResp.Choices[0].Message.Content, nil
+	return resp.Text, nil
 }
 
 // Stream produces a streaming completion for the given prompt.
@@ -219,113 +232,34 @@ func (c *Client) Stream(ctx context.Context, prompt string, opts ...core.Option)
 
 // StreamChat produces a streaming completion for a conversation.
 func (c *Client) StreamChat(ctx context.Context, messages []core.Message, opts ...core.Option) (<-chan string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Convert messages
-	chatMessages := make([]chatMessage, len(messages))
-	for i, msg := range messages {
-		chatMessages[i] = chatMessage{
-			Role:    string(msg.Role),
-			Content: msg.Content,
-		}
-	}
-
-	req := chatRequest{
-		Model:    c.model,
-		Messages: chatMessages,
-		Stream:   true,
-	}
-
-	if options.Temperature > 0 {
-		req.Temperature = &options.Temperature
-	}
-	if options.MaxTokens > 0 {
-		req.MaxTokens = &options.MaxTokens
-	}
-
-	body, err := json.Marshal(req)
+	events, err := c.StreamWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return nil, err
 	}
+	return textOnly(ctx, events), nil
+}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(resp.Body)
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return nil, fmt.Errorf("OpenAI API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
+// textOnly adapts a ModelStreamEvent stream to a plain text chunk channel.
+func textOnly(ctx context.Context, events <-chan core.ModelStreamEvent) <-chan string {
 	ch := make(chan string)
-
 	go func() {
 		defer close(ch)
-		defer resp.Body.Close()
-
-		decoder := json.NewDecoder(resp.Body)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			// Read SSE line
-			var line []byte
-			for {
-				b := make([]byte, 1)
-				_, err := resp.Body.Read(b)
-				if err != nil {
-					return
-				}
-				if b[0] == '\n' {
-					break
-				}
-				line = append(line, b[0])
-			}
-
-			lineStr := string(line)
-			if lineStr == "" || lineStr == "data: [DONE]" {
+		for ev := range events {
+			if ev.TextDelta == "" {
 				continue
 			}
-
-			// Parse SSE data
-			if len(lineStr) > 6 && lineStr[:6] == "data: " {
-				var chunk streamChunk
-				if err := json.Unmarshal([]byte(lineStr[6:]), &chunk); err != nil {
-					continue
+			select {
+			case ch <- ev.TextDelta:
+			case <-ctx.Done():
+				// Drain so the producer can exit.
+				for range events {
 				}
-
-				if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-					ch <- chunk.Choices[0].Delta.Content
-				}
-
-				if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != nil {
-					return
-				}
+				return
 			}
-
-			// Reset decoder for next chunk
-			decoder = json.NewDecoder(resp.Body)
-			_ = decoder
 		}
 	}()
-
-	return ch, nil
+	return ch
 }

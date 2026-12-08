@@ -1,148 +1,144 @@
-// API client for GoFlow backend
-const API_BASE = '/api'
+// HTTP access for the console. Reads go through `request`, which turns every
+// failure into an ApiError that says whether the endpoint is missing from
+// this server (so screens can explain what to enable) or failed.
+import { GoFlowClient } from '@nuulab/goflow';
+import { connection } from './connection';
 
-export interface Job {
-  id: string
-  type: string
-  payload: Record<string, unknown>
-  priority: number
-  created_at: string
-  attempts: number
-  max_retries: number
-  metadata: Record<string, string>
-  status?: 'pending' | 'running' | 'completed' | 'failed'
-  duration?: number
-}
+/** The GoFlow JS SDK, same origin. The console session cookie authenticates it. */
+export const sdk = new GoFlowClient({ baseUrl: '', autoConnect: false });
 
-export interface Workflow {
-  id: string
-  name: string
-  status: 'running' | 'completed' | 'paused' | 'failed'
-  current_state: string
-  states: string[]
-  started_at: string
-  completed_at?: string
-  input: Record<string, unknown>
-  error?: string
-}
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly path: string;
+  /** The route is not mounted on this server (404 without a JSON body, or 501). */
+  readonly notMounted: boolean;
+  /** The resource does not exist (a JSON 404 from a mounted route). */
+  readonly notFound: boolean;
+  /** The network failed: the server is unreachable. */
+  readonly network: boolean;
 
-export interface Event {
-  id: string
-  type: string
-  job_id: string
-  job_type: string
-  timestamp: string
-  data?: Record<string, unknown>
-  worker_id?: string
-  error?: string
-  duration?: number
-}
-
-export interface DLQEntry {
-  job: Job
-  error: string
-  failed_at: string
-  attempts: number
-  worker_id?: string
-}
-
-export interface Stats {
-  pending: number
-  running: number
-  completed: number
-  failed: number
-  dlq_size: number
-  workers_active: number
-  throughput: number
-}
-
-// API functions
-export async function fetchStats(): Promise<Stats> {
-  const res = await fetch(`${API_BASE}/stats`)
-  if (!res.ok) throw new Error('Failed to fetch stats')
-  return res.json()
-}
-
-export async function fetchJobs(status?: string): Promise<Job[]> {
-  const url = status ? `${API_BASE}/jobs?status=${status}` : `${API_BASE}/jobs`
-  const res = await fetch(url)
-  if (!res.ok) throw new Error('Failed to fetch jobs')
-  return res.json()
-}
-
-export async function fetchJob(id: string): Promise<Job> {
-  const res = await fetch(`${API_BASE}/jobs/${id}`)
-  if (!res.ok) throw new Error('Failed to fetch job')
-  return res.json()
-}
-
-export async function retryJob(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/jobs/${id}/retry`, { method: 'POST' })
-  if (!res.ok) throw new Error('Failed to retry job')
-}
-
-export async function fetchWorkflows(): Promise<Workflow[]> {
-  const res = await fetch(`${API_BASE}/workflows`)
-  if (!res.ok) throw new Error('Failed to fetch workflows')
-  return res.json()
-}
-
-export async function fetchWorkflow(id: string): Promise<Workflow> {
-  const res = await fetch(`${API_BASE}/workflows/${id}`)
-  if (!res.ok) throw new Error('Failed to fetch workflow')
-  return res.json()
-}
-
-export async function pauseWorkflow(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/workflows/${id}/pause`, { method: 'POST' })
-  if (!res.ok) throw new Error('Failed to pause workflow')
-}
-
-export async function resumeWorkflow(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/workflows/${id}/resume`, { method: 'POST' })
-  if (!res.ok) throw new Error('Failed to resume workflow')
-}
-
-export async function fetchEvents(limit = 50): Promise<Event[]> {
-  const res = await fetch(`${API_BASE}/events?limit=${limit}`)
-  if (!res.ok) throw new Error('Failed to fetch events')
-  return res.json()
-}
-
-export async function fetchDLQ(): Promise<DLQEntry[]> {
-  const res = await fetch(`${API_BASE}/dlq`)
-  if (!res.ok) throw new Error('Failed to fetch DLQ')
-  return res.json()
-}
-
-export async function retryDLQEntry(jobId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/dlq/${jobId}/retry`, { method: 'POST' })
-  if (!res.ok) throw new Error('Failed to retry DLQ entry')
-}
-
-export async function purgeDLQ(): Promise<void> {
-  const res = await fetch(`${API_BASE}/dlq`, { method: 'DELETE' })
-  if (!res.ok) throw new Error('Failed to purge DLQ')
-}
-
-// WebSocket for real-time events
-export function connectWebSocket(onEvent: (event: Event) => void): WebSocket {
-  const ws = new WebSocket(`ws://${window.location.host}/ws`)
-  
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'subscribe', topic: 'events' }))
+  constructor(
+    message: string,
+    opts: { status: number; path: string; code?: string; notMounted?: boolean; network?: boolean },
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.path = opts.path;
+    if (opts.code !== undefined) this.code = opts.code;
+    this.network = opts.network ?? false;
+    this.notMounted = opts.notMounted ?? false;
+    this.notFound = opts.status === 404 && !this.notMounted;
   }
-  
-  ws.onmessage = (msg) => {
-    try {
-      const data = JSON.parse(msg.data)
-      if (data.type === 'event') {
-        onEvent(data.payload)
+}
+
+export function isApiError(err: unknown): err is ApiError {
+  return err instanceof ApiError;
+}
+
+/** True when an endpoint is absent or switched off, so a screen shows "enable X" instead of an error. */
+export function isUnavailable(err: unknown): boolean {
+  if (!isApiError(err)) return false;
+  return err.notMounted || err.status === 501 || err.status === 503;
+}
+
+type Query = Record<string, string | number | boolean | undefined | null | string[]>;
+
+export function withQuery(path: string, query?: Query): string {
+  if (!query) return path;
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (Array.isArray(v)) v.forEach((x) => params.append(k, x));
+    else params.set(k, String(v));
+  }
+  const qs = params.toString();
+  return qs ? `${path}${path.includes('?') ? '&' : '?'}${qs}` : path;
+}
+
+export interface RequestOptions {
+  method?: string;
+  body?: unknown;
+  query?: Query;
+  signal?: AbortSignal;
+}
+
+export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const url = withQuery(path, opts.query);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: opts.method ?? 'GET',
+      // Marks console traffic: the server does not trace the console's reads
+      // (its polling would bury real runs in the trace list); writes are traced.
+      headers: { 'X-GoFlow-Client': 'console', ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      credentials: 'same-origin',
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    connection.reportFailure();
+    throw new ApiError("The GoFlow server didn't answer", { status: 0, path, network: true });
+  }
+  connection.reportSuccess();
+  const type = res.headers.get('content-type') ?? '';
+  const isJson = type.includes('application/json');
+  if (!res.ok) {
+    let message = '';
+    let code: string | undefined;
+    const text = await res.text().catch(() => '');
+    if (isJson && text) {
+      try {
+        const body = JSON.parse(text) as { error?: string; message?: string; code?: string };
+        message = body.error ?? body.message ?? '';
+        code = body.code;
+      } catch {
+        /* fall through */
       }
-    } catch (e) {
-      console.error('WebSocket parse error:', e)
     }
+    if (!message) message = text.trim().split('\n')[0] || `HTTP ${res.status}`;
+    const notMounted = res.status === 501 || (res.status === 404 && !isJson);
+    // Only the API refusing a signed-in session matters; a wrong password at sign-in is not that.
+    if (res.status === 401 && path.startsWith('/api/')) connection.reportUnauthorized();
+    throw new ApiError(message, { status: res.status, path, code, notMounted });
   }
-  
-  return ws
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as unknown as T;
+  }
+}
+
+export const api = {
+  get: <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>(path, { query, signal }),
+  post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body: body ?? {} }),
+  put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
+  patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
+  del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+};
+
+/** Reads `{ key: T[] }` or a bare `T[]`, and `null` as empty. Some endpoints return each form. */
+export function listOf<T>(value: unknown, key: string): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (value && typeof value === 'object') {
+    const inner = (value as Record<string, unknown>)[key];
+    if (Array.isArray(inner)) return inner as T[];
+  }
+  return [];
+}
+
+/** Human message for a failed request, for toasts and alerts. */
+export function errorMessage(err: unknown): string {
+  if (isApiError(err)) {
+    if (err.network) return "The GoFlow server didn't answer.";
+    if (err.status === 401) return 'The server refused this console session. Sign in again.';
+    return err.message.endsWith('.') ? err.message : `${err.message}.`;
+  }
+  if (err instanceof Error) return err.message;
+  return 'Something went wrong.';
 }

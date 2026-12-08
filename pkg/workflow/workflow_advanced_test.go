@@ -357,7 +357,7 @@ func (s *countingStep) Execute(ctx context.Context, state *workflow.State) error
 	return nil
 }
 
-func (s *countingStep) Name() string          { return s.name }
+func (s *countingStep) Name() string            { return s.name }
 func (s *countingStep) Type() workflow.StepType { return workflow.StepTypeAction }
 
 type errorStep struct {
@@ -369,7 +369,7 @@ func (s *errorStep) Execute(ctx context.Context, state *workflow.State) error {
 	return s.err
 }
 
-func (s *errorStep) Name() string          { return s.name }
+func (s *errorStep) Name() string            { return s.name }
 func (s *errorStep) Type() workflow.StepType { return workflow.StepTypeAction }
 
 type callbackStep struct {
@@ -382,5 +382,5 @@ func (s *callbackStep) Execute(ctx context.Context, state *workflow.State) error
 	return nil
 }
 
-func (s *callbackStep) Name() string          { return s.name }
+func (s *callbackStep) Name() string            { return s.name }
 func (s *callbackStep) Type() workflow.StepType { return workflow.StepTypeAction }

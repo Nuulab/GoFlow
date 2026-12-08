@@ -1,0 +1,494 @@
+---
+title: Factory integrations, storage and identity
+description: GoFlow Factory's integration adapters, deploy targets, object storage, PostgreSQL stores, job queue and people sign-in. Each one stands alone.
+icon: Plug
+---
+
+Each of these components is a Go package you can import alone, compose with others, or run as part of the whole factory. None of them depends on the `pkg/factory` root, except `pgstore`, which implements its `factory.Store` interface.
+
+<Cards>
+  <Card title="GitHub" description="pkg/factory/integrations/github: App JWT and installation tokens, pull requests, the QA check run, merges at the exact head SHA, rulesets, webhooks." />
+  <Card title="Jira and Linear" description="pkg/factory/integrations/{tracker,jira,linear}: one Tracker interface, status and field mapping, sync without duplicates, verified webhooks." />
+  <Card title="Notifications" description="pkg/factory/integrations/notify: email with STARTTLS, Slack, Teams, fan-out once per event and channel, needs-you templates." />
+  <Card title="Deploy targets" description="pkg/factory/deploy: read-only status, health and the served revision for HTTP, Kubernetes, Fly.io and Railway." />
+  <Card title="Object storage" description="pkg/factory/blob: filesystem and S3-compatible stores, signed URLs, content-addressed uploads, write-once mode." />
+  <Card title="PostgreSQL" description="pkg/factory/pgstore (the factory store) and pkg/queue/pgqueue (a SKIP LOCKED job queue with leases)." />
+  <Card title="Identity" description="pkg/factory/identity: OIDC sign-in with PKCE, signed session cookies, personal access tokens, service accounts, middleware." />
+</Cards>
+
+| Component | Go package |
+| --- | --- |
+| GitHub adapter | `pkg/factory/integrations/github` |
+| Jira and Linear adapters | `pkg/factory/integrations/tracker`, `…/jira`, `…/linear` |
+| Notifications | `pkg/factory/integrations/notify` |
+| Deploy targets | `pkg/factory/deploy` |
+| Object storage | `pkg/factory/blob` |
+| PostgreSQL store, schema `factory` | `pkg/factory/pgstore` |
+| Job queue | `pkg/queue/pgqueue` |
+| Sign-in, sessions and tokens | `pkg/factory/identity` |
+
+## GitHub
+
+`pkg/factory/integrations/github` is the factory's GitHub adapter. It authenticates as a GitHub App, writes the QA receipt as a check run, merges only the head that was checked, and never submits an approving review (that is a person's act).
+
+**Authentication.** `AppAuth` signs the App JWT with `crypto/rsa` (RS256, `iat` = now − 60 s, `exp` = now + 9 min) and mints installation tokens, narrowed to repositories and permissions and cached until five minutes before they expire. A `TokenSource` is the only thing a `Client` needs, so a personal access token or a [Connect](/docs/guide/connect) connector works too.
+
+```go
+func NewAppAuth(appID string, pemKey []byte) (*AppAuth, error)
+func (a *AppAuth) JWT() (string, error)
+func (a *AppAuth) InstallationToken(ctx context.Context, installationID int64, opts *TokenOptions) (*InstallationToken, error)
+func (a *AppAuth) TokenSource(installationID int64, opts *TokenOptions) TokenSource
+func (a *AppAuth) Client(installationID int64, opts *TokenOptions) *Client
+func (a *AppAuth) RepoInstallation(ctx context.Context, owner, repo string) (int64, error)
+func StaticToken(token string) TokenSource
+func FromConnect(m *connect.Manager, connectorRef string, req connect.TokenRequest) TokenSource
+```
+
+**Operations.**
+
+```go
+func (c *Client) EnsurePullRequest(ctx context.Context, owner, repo string, pr NewPullRequest) (*PullRequest, bool, error)
+func (c *Client) CreatePullRequest(ctx context.Context, owner, repo string, pr NewPullRequest) (*PullRequest, error)
+func (c *Client) FindPullRequest(ctx context.Context, owner, repo, branch string) (*PullRequest, error)
+func (c *Client) UpdatePullRequest(ctx context.Context, owner, repo string, number int, u PullRequestUpdate) (*PullRequest, error)
+func (c *Client) SetLabels(ctx context.Context, owner, repo string, number int, labels []string) error
+func (c *Client) MergePullRequest(ctx context.Context, owner, repo string, number int, opts MergeOptions) (*MergeResult, error)
+func (c *Client) MergeBranch(ctx context.Context, owner, repo, base, head, message string) (string, error)
+func (c *Client) EnqueuePullRequest(ctx context.Context, pullRequestNodeID, expectedHeadOID string) (id, state string, err error)
+func (c *Client) CreateStatus(ctx context.Context, owner, repo, sha string, s Status) error
+func (c *Client) CreateCheckRun(ctx context.Context, owner, repo string, cr CheckRun) (*CheckRun, error)
+func (c *Client) UpdateCheckRun(ctx context.Context, owner, repo string, id int64, cr CheckRun) (*CheckRun, error)
+func (c *Client) ListCheckRuns(ctx context.Context, owner, repo, sha, name string, appID int64) ([]CheckRun, error)
+func (c *Client) PublishReceipt(ctx context.Context, owner, repo string, appID int64, r ReceiptCheck) (*CheckRun, error)
+func (c *Client) PostReviewSummary(ctx context.Context, owner, repo string, number int, r ReviewRound) (*Comment, error)
+func (c *Client) UpsertMarkedComment(ctx context.Context, owner, repo string, number int, id, body string) (*Comment, error)
+func (c *Client) ApplyRuleset(ctx context.Context, owner, repo string, want Ruleset) (*Ruleset, bool, error)
+func RulesetDrift(want, have Ruleset) []string
+func MainRuleset(checks []RequiredCheck) Ruleset
+func FactoryBranchesRuleset(appID int64, include ...string) Ruleset
+func VerifySignature(secret, body []byte, header string) error
+func ReadWebhook(r *http.Request, secret []byte) (*Delivery, error)
+func WebhookHandler(secret []byte, fn func(*http.Request, *Delivery) error) http.Handler
+```
+
+The rules it follows:
+
+- **Merges name the head.** `MergePullRequest` refuses an empty `SHA` (`ErrHeadSHARequired`) and turns GitHub's 409 into `ErrHeadMoved`. There is no force option. `EnqueuePullRequest` passes `expectedHeadOid` for the same reason.
+- **The receipt check run** `goflow/qa-gate` carries the receipt id as `external_id`, one line per check, the statement hash and the signature with its key id. It is only ever `success`, `failure` or `in_progress` (a deferred decision): `neutral`, `skipped` and `action_required` are refused. A changed decision is a new run; an old run is never edited to pass. A retried publish with the same outcome writes nothing.
+- **One summary comment per review round.** Each round's comment carries a hidden marker; posting the round again edits that comment instead of adding one.
+- **Webhooks** are checked on the raw body: a 25 MiB cap (413), `X-Hub-Signature-256` HMAC in constant time (401; the SHA-1 header is never accepted), and a required `X-GitHub-Delivery` (422). The handler answers 202 and hands the delivery on: receive fast, process later.
+- **Errors** are `*APIError` with `Retryable()` (408, 425, 429, 5xx, and a rate-limited 403) and `RetryAfter` from `Retry-After` or `X-RateLimit-Reset`.
+
+```go
+app, _ := github.NewAppAuth(os.Getenv("GITHUB_APP_CLIENT_ID"), pemKey)
+inst, _ := app.RepoInstallation(ctx, "acme", "shop")
+gh := app.Client(inst, &github.TokenOptions{
+	Repositories: []string{"shop"},
+	Permissions:  map[string]string{"checks": "write", "pull_requests": "write", "contents": "write"},
+})
+
+pr, _, _ := gh.EnsurePullRequest(ctx, "acme", "shop", github.NewPullRequest{
+	Title: "GF-12: Add CSV export", Head: "factory/GF-12-1", Base: "main", Draft: true,
+})
+_, _ = gh.PublishReceipt(ctx, "acme", "shop", appID, github.ReceiptCheck{
+	ReceiptID: rc.ID, HeadSHA: rc.HeadSHA, Verdict: string(rc.Verdict), KeyID: rc.KeyID, Signature: rc.Signature,
+})
+_, err := gh.MergePullRequest(ctx, "acme", "shop", pr.Number, github.MergeOptions{SHA: rc.HeadSHA})
+if errors.Is(err, github.ErrHeadMoved) {
+	// a new commit landed: a new receipt is needed
+}
+```
+
+## Jira and Linear
+
+`pkg/factory/integrations/tracker` holds the shared model; `jira` and `linear` implement it. The work order is the source of truth and the tracker mirrors it.
+
+```go
+type Tracker interface {
+	Kind() Kind
+	Health(ctx context.Context) (Health, error)
+	FindIssue(ctx context.Context, a Anchor) (*Issue, error)
+	GetIssue(ctx context.Context, ref IssueRef) (*Issue, error)
+	CreateIssue(ctx context.Context, wo WorkOrder, key DeliveryKey) (IssueRef, error)
+	UpdateIssue(ctx context.Context, ref IssueRef, wo WorkOrder, key DeliveryKey) error
+	SetStatus(ctx context.Context, ref IssueRef, status string, key DeliveryKey) (StatusOutcome, error)
+	PostComment(ctx context.Context, ref IssueRef, body string, key DeliveryKey) error
+	VerifyWebhook(h http.Header, body []byte) (*Delivery, error)
+	ParseWebhook(d *Delivery) ([]Change, error)
+}
+
+func Sync(ctx context.Context, t Tracker, wo WorkOrder, ref IssueRef, key DeliveryKey) (SyncResult, error)
+func DefaultJiraMapping() Mapping
+func DefaultLinearMapping() Mapping
+func NewFake() *Fake
+```
+
+- **No duplicates.** `Sync` looks the issue up by its anchor before it creates one (Jira: the label `goflow-<key>`; Linear: the attachment URL `<console origin>/work-orders/<key>`), so a create retried after a timeout finds the first issue.
+- **One-way status.** `Mapping.Status` maps each work order status to a `Target`: preferred names, then status categories (Jira `new`, `indeterminate`, `done`) or state types (Linear `triage` … `canceled`), or `FieldOnly`. `SetStatus` writes the factory status field every time, sends nothing when the issue is already there (`StatusAlready`) and answers `StatusUnmapped` when no transition reaches the target. A status a person moves in the tracker comes back from `ParseWebhook` as `ChangeStatusMovedByPerson`, to be recorded, never applied.
+- **Idempotent writes.** Fields are set to value. A comment ends with a marker built from the delivery key (`goflow:<event>:tracker`), and the adapter reads the last 20 comments before posting.
+- **Text is data.** Jira descriptions are ADF nodes built directly (`DescriptionADF`), so nothing in a work order becomes a link or a macro; inbound ADF is flattened to plain text. Linear descriptions strip HTML and quote work order text.
+- **Errors** are classified as `ErrRetryable`, `ErrAuth`, `ErrNotFound`, `ErrMapping`, `ErrPermanent` (`tracker.Classify`).
+
+<Tabs items={['Jira', 'Linear']}>
+  <Tab value="Jira">
+    Jira Cloud REST v3. OAuth 2.0 (3LO) bearer tokens or an API token (Basic). The factory fields (`Factory work order key`, `Factory status`, `Factory mission`, `Factory origin`, `Factory source refs`, `Factory estimate (hours)`) are custom fields found by exact name with `GET /field`; `Health` lists any that are missing. Webhooks are verified by the OAuth app's HS256 JWT (`exp`/`iat` with 60 s skew, issuer = client id) or the admin webhook's `X-Hub-Signature` HMAC; changes by the factory's own account are ignored.
+
+    ```go
+    jc, _ := jira.New(jira.Config{
+    	BaseURL:      "https://api.atlassian.com/ex/jira/" + cloudID + "/rest/api/3",
+    	BrowseURL:    "https://acme.atlassian.net",
+    	ProjectKey:   "ABC",
+    	Token:        jira.TokenSource(connectMgr.TokenSource("jira", connect.TokenRequest{})),
+    	ClientID:     clientID,
+    	ClientSecret: []byte(clientSecret),
+    	AccountID:    factoryAccountID,
+    })
+    res, err := tracker.Sync(ctx, jc, view, storedRef, tracker.DeliveryKey(eventID+":tracker"))
+    ```
+  </Tab>
+  <Tab value="Linear">
+    Linear GraphQL with an OAuth token (`actor=app`) or a personal API key. Factory data rides on the anchor attachment's `metadata` (`status`, `mission`, `estimate_hours`, `work_order_id`) and on labels (`factory`, `goflow:blocked`). States are discovered with `workflowStates` and picked by type then name. Webhooks: `Linear-Signature` HMAC on the raw body and `webhookTimestamp` within 60 s; answer Linear **200** (it counts 202 as a failure).
+
+    ```go
+    lc, _ := linear.New(linear.Config{
+    	TeamID:        teamID,
+    	Token:         func(ctx context.Context) (string, error) { return accessToken, nil },
+    	AnchorBaseURL: "https://factory.example.org",
+    	WebhookSecret: []byte(signingSecret),
+    	AppActorID:    appUserID,
+    })
+    res, err := tracker.Sync(ctx, lc, view, storedRef, tracker.DeliveryKey(eventID+":tracker"))
+    ```
+  </Tab>
+</Tabs>
+
+## Notifications
+
+`pkg/factory/integrations/notify` sends the factory's "needs you" notifications. A message names the item, its key and a link, never a description, a diff or code.
+
+```go
+type Notifier interface {
+	Name() string
+	Notify(ctx context.Context, m Message) error
+}
+
+type SMTP struct {
+	Addr, Username, Password, From string
+	To                             []string
+	TLSConfig                      *tls.Config
+	// …
+}
+type Slack struct{ WebhookURL string; HTTP *http.Client }
+type Teams struct{ WebhookURL string; HTTP *http.Client }
+type Fanout struct {
+	Notifiers []Notifier
+	Dedupe    Deduper
+	Route     func(m Message, channel string) bool
+	Quiet     *QuietHours
+	/* … */
+}
+
+func Render(e Event) (Message, error)
+func RenderWith(tpls map[string]Template, e Event) (Message, error)
+func NewMemoryDedupe() *MemoryDedupe
+```
+
+- **Email** is SMTP submission with STARTTLS required: a server that does not offer it gets `ErrNoStartTLS` and nothing is sent, credentials included. Subjects are single-line (no header injection) and the body is quoted-printable UTF-8. On AWS, point it at the SES SMTP endpoint.
+- **Slack** posts to an incoming webhook (mrkdwn escaped); a 429 returns a `*RetryableError` with the `Retry-After` wait. **Teams** posts an Adaptive Card to a Workflows webhook.
+- **Fanout** sends to every routed channel concurrently, at most once per (`EventID`, channel): a `Deduper` claims the pair first and releases it when the send fails, so a retry reaches only the channels that failed. Quiet hours hold `info` and `normal` messages (`ErrQuietHours`); `high` and `critical` go through.
+- **Templates** cover the "needs you" kinds: `approval_waiting`, `approval_reminder`, `approval_lapsed`, `work_order_blocked`, `escalation`, `qa_retries_exhausted`, `preview_failed`, `delivery_parked`, `access_token_expiring`, `issue_assigned`, `sample_audit_due`, `alert`.
+
+```go
+out := &notify.Fanout{
+	Notifiers: []notify.Notifier{
+		&notify.SMTP{Addr: "smtp.example.org:587", Username: user, Password: pass, From: "GoFlow <notify@example.org>"},
+		&notify.Slack{WebhookURL: slackURL},
+		&notify.Teams{WebhookURL: teamsURL},
+	},
+	Dedupe: notify.NewMemoryDedupe(),
+	Quiet:  &notify.QuietHours{Start: 22 * time.Hour, End: 7 * time.Hour, Location: loc},
+}
+msg, _ := notify.Render(notify.Event{ID: eventID, Kind: notify.KindApprovalWaiting,
+	Title: wo.Title, Key: wo.Key, URL: "https://factory.example.org/approvals/" + a.ID, To: []string{"ada@example.org"}})
+err := out.Notify(ctx, msg)
+```
+
+## Deploy targets
+
+`pkg/factory/deploy` reports what each environment is running. It reads; it **never deploys**. The Kubernetes and Fly.io adapters wrap their HTTP client in a transport that refuses every method but GET and HEAD, and Railway sends one fixed query.
+
+```go
+type DeployTarget interface {
+	Kind() Kind
+	Status(ctx context.Context, env Environment) (Status, error)
+	Health(ctx context.Context, env Environment) (Health, error)
+	ServedRevision(ctx context.Context, env Environment) (ServedRevision, error)
+	Links(env Environment) []Link
+}
+
+func ReadServedRevision(ctx context.Context, hc *http.Client, versionURL string, now time.Time) (ServedRevision, error)
+func CheckHealth(ctx context.Context, hc *http.Client, healthURL string, now func() time.Time) (Health, error)
+func Verify(served ServedRevision, deployedSHA string, isAncestor func(ancestor, descendant string) (bool, error)) (VerifyState, error)
+```
+
+**Verified means served.** `ServedRevision` reads the environment's version endpoint through the public edge with no token. It accepts JSON (`sha`, `commit`, `git_sha`, `revision`; `migration`, `schema_version`; nested under `build`) or a plain-text SHA. Anything that is not a SHA is unknown, and `Verify` never reads unknown as verified; a descendant of the deployed SHA counts when you pass `isAncestor` (git ancestry from a mirror).
+
+| Adapter | Reads | `Environment.Target` |
+| --- | --- | --- |
+| `HTTPTarget` (custom) | The version and health endpoints only | none |
+| `Kubernetes` | `GET /apis/apps/v1/namespaces/{ns}/deployments/{name}` with a bearer token: rollout state, replicas, image tag and digest, the SHA from the `goflow.dev/revision` annotation or a SHA image tag | `namespace`, `deployment`, optional `container`, `revision_annotation` |
+| `Fly` | Machines API `GET /v1/apps/{app}/machines` with a read-only token: machine states, release version, image, checks | `app`, optional `process_group` |
+| `Railway` | GraphQL `deployments(first: 1)` for a service in an environment: status and `commitHash`; without a token it falls back to the version endpoint | `project_id`, `environment_id`, `service_id` |
+
+Errors separate `ErrUnreachable` (retry), `ErrForbidden` (a status credential is wrong) and `ErrNotConfigured`.
+
+```go
+k8s := &deploy.Kubernetes{APIServer: "https://k8s.example:6443", Token: readOnlyToken, CAData: caPEM}
+env := deploy.Environment{Name: "prod", VersionURL: "https://shop.example.org/version",
+	Target: map[string]string{"namespace": "shop", "deployment": "web"}}
+st, _ := k8s.Status(ctx, env)
+served, _ := k8s.ServedRevision(ctx, env)
+state, _ := deploy.Verify(served, st.SHA, mirror.IsAncestor)
+```
+
+## Object storage
+
+`pkg/factory/blob` is the factory's object storage (run logs, evidence, the audit export, uploads).
+
+```go
+type Store interface {
+	Put(ctx context.Context, key string, r io.Reader, opts *PutOptions) (Info, error)
+	Get(ctx context.Context, key string) (io.ReadCloser, Info, error)
+	Stat(ctx context.Context, key string) (Info, error)
+	List(ctx context.Context, prefix string) ([]Info, error)
+	Delete(ctx context.Context, key string) error
+	SignedURL(ctx context.Context, key, method string, expiry time.Duration) (string, error)
+}
+
+func NewFS(dir string, opts FSOptions) (*FS, error)
+func (f *FS) Handler() http.Handler
+func NewS3(cfg S3Config) (*S3, error)
+func SignV4(req *http.Request, creds Credentials, region, service, payloadHash string, now time.Time)
+func PresignV4(method string, u *url.URL, creds Credentials, region, service string, now time.Time, expires time.Duration) string
+func PutUpload(ctx context.Context, s Store, purpose string, r io.Reader, opts *UploadOptions) (Info, error)
+func UploadKey(purpose, sha256Hex string) (string, error)
+func VerifyContent(ctx context.Context, s Store, key, want string) error
+func WriteOnce(s Store) Store
+```
+
+- **FS** writes atomically (temp file, fsync, rename), keeps the content type and SHA-256 beside each object, skips AppleDouble `._*` files, and signs URLs with HMAC-SHA256. Mount `FS.Handler()` at `BaseURL` to serve and verify them.
+- **S3** speaks to AWS S3, Cloudflare R2 and MinIO with Signature Version 4 written against the stdlib (tested against AWS's published vectors), including presigned GET and PUT. `PutOptions.IfNotExists` sends `If-None-Match: *`.
+- **Uploads** are content-addressed under `uploads/<purpose>/<sha256>`: the same bytes land on the same key once.
+- **Write-once** (`WriteOnce`) makes every Put conditional and refuses Delete and signed PUT URLs. For a store of record, also turn on the bucket's object lock.
+
+| Setting | FS | S3 |
+| --- | --- | --- |
+| Location | `dir` | `Endpoint`, `Bucket`, `Region` (R2: `auto`), `PathStyle` (MinIO) |
+| Credentials | `SigningKey` (32+ bytes) | `AccessKeyID`, `SecretAccessKey`, `SessionToken` |
+| Limits | `MaxPutBytes` for signed PUTs | `MaxBufferBytes` for readers that cannot seek |
+
+```go
+store, _ := blob.NewS3(blob.S3Config{Endpoint: "https://<account>.r2.cloudflarestorage.com", Region: "auto",
+	Bucket: "factory", Credentials: blob.Credentials{AccessKeyID: id, SecretAccessKey: secret}})
+info, _ := blob.PutUpload(ctx, store, "doc", r.Body, &blob.UploadOptions{ContentType: "application/pdf", MaxBytes: 25 << 20})
+link, _ := store.SignedURL(ctx, info.Key, "GET", 5*time.Minute)
+
+audit := blob.WriteOnce(store) // audit exports and merge snapshots
+_, err := audit.Put(ctx, "audit/2026-12.jsonl", export, nil) // blob.ErrExists on a second write
+```
+
+## PostgreSQL store
+
+`pkg/factory/pgstore` implements the root `factory.Store` on pgx v5, in the PostgreSQL schema `factory`.
+
+```go
+func Open(ctx context.Context, databaseURL string, opts Options) (*Store, error)
+func New(ctx context.Context, pool *pgxpool.Pool, opts Options) (*Store, error)
+func (s *Store) Migrate(ctx context.Context) error
+func (s *Store) Version(ctx context.Context, coll Collection, id string) (int64, error)
+func (s *Store) PutIfVersion(ctx context.Context, coll Collection, v any, expected int64) (int64, error)
+func (s *Store) UpdateWorkOrder(ctx context.Context, id string, fn func(*factory.WorkOrder) error) (*factory.WorkOrder, error)
+func (s *Store) UpdateMission(ctx context.Context, id string, fn func(*factory.Mission) error) (*factory.Mission, error)
+func (s *Store) UpdateApproval(ctx context.Context, id string, fn func(*factory.Approval) error) (*factory.Approval, error)
+func (s *Store) Tx(ctx context.Context, fn func(pgx.Tx) error) error
+```
+
+- Each record is a JSONB document in its own table (`projects`, `work_orders`, `missions`, `receipts`, `approvals`) in a schema of its own (`goflow_factory` by default), with `sequences` for `NextSequence`.
+- **Migrations run on startup** in one transaction under an advisory lock, so replicas can start together.
+- **Same semantics as the memory and file stores** (the same behavioural test runs against all three): Put overwrites, Get returns a fresh copy and `factory.ErrNotFound` for an unknown or malformed id, lists are ordered by creation time, `NextSequence` is one atomic statement.
+- **Optimistic concurrency.** Every write bumps a version. `PutIfVersion` writes only at the expected version (0 means "must not exist") and otherwise returns `factory.ErrConflict`, which maps onto an API's `If-Match`. `UpdateX` runs a read-modify-write in a transaction under a row lock, so concurrent updates never lose each other and an approval is decided exactly once.
+
+```go
+store, err := pgstore.Open(ctx, os.Getenv("DATABASE_URL"), pgstore.Options{})
+f, err := factory.New(factory.Config{Store: store /* … */})
+
+_, err = store.UpdateApproval(ctx, id, func(a *factory.Approval) error {
+	if a.Status != factory.ApprovalPending {
+		return factory.ErrInvalidTransition
+	}
+	a.Status, a.DecidedBy = factory.ApprovalApproved, personID
+	return nil
+})
+```
+
+## PostgreSQL job queue
+
+`pkg/queue/pgqueue` is a job queue on PostgreSQL. It implements `queue.Queue`, `queue.DelayedEnqueuer`, `queue.ScheduledCounter` and `queue.DLQMover`, so it drops into anything built on `pkg/queue`.
+
+```go
+func Open(ctx context.Context, databaseURL string, cfg Config) (*Queue, error)
+func New(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Queue, error)
+func (q *Queue) Enqueue(ctx context.Context, job *queue.Job) error
+func (q *Queue) EnqueueAt(ctx context.Context, job *queue.Job, at time.Time) error
+func (q *Queue) EnqueueUnique(ctx context.Context, job *queue.Job, key string) (bool, error)
+func (q *Queue) Claim(ctx context.Context, opts *ClaimOptions) (*Lease, error)
+func (q *Queue) Heartbeat(ctx context.Context, jobID, leaseID string) (time.Time, error)
+func (q *Queue) Complete(ctx context.Context, jobID, leaseID string, result json.RawMessage) error
+func (q *Queue) Fail(ctx context.Context, jobID, leaseID string, cause error, retryable bool) error
+func (q *Queue) Reap(ctx context.Context) (requeued, dead int, err error)
+func (q *Queue) Process(ctx context.Context, h queue.Handler, opts ProcessOptions) error
+func (q *Queue) StatusListener() queue.StatusListener
+func (q *Queue) DeadJobs(ctx context.Context, limit int) ([]DeadJob, error)
+func (q *Queue) RetryDead(ctx context.Context, id string) error
+func (q *Queue) Stats(ctx context.Context) (Stats, error)
+func (q *Queue) PurgeSucceeded(ctx context.Context, olderThan time.Duration) (int64, error)
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued: Enqueue / EnqueueAt
+  queued --> leased: Claim (FOR UPDATE SKIP LOCKED)
+  leased --> leased: Heartbeat
+  leased --> succeeded: Complete
+  leased --> queued: Fail (retryable, attempts left) / Reap
+  leased --> dead: Fail (permanent or attempts spent) / Reap
+  dead --> queued: RetryDead
+```
+
+- **Claims** pick the next due job (highest `Priority`, then oldest `run_at`) with `SELECT … FOR UPDATE SKIP LOCKED` and lease it in the same statement: concurrent workers never block on or double-claim a row.
+- **Leases** last `LeaseDuration` (60 s) and are renewed by heartbeats every third of that. `Reap` requeues a job whose lease expired `ReapGrace` (30 s) ago, or dead-letters it when its attempts are spent. Heartbeat, Complete and Fail are fenced by the lease id: a worker that lost its lease gets `ErrLeaseLost` and cannot complete a job someone else now holds. A replayed completion is a no-op.
+- **Retries** wait `Backoff(attempts)`: by default 1, 5, then 15 minutes with ±20 % jitter (`DefaultBackoff`); `ExponentialBackoff(2*time.Second, 5*time.Minute)` gives the integration-delivery schedule.
+- **Idempotency keys** (`EnqueueUnique`, or `Metadata["idempotency_key"]`) are unique per queue: minting the same step twice returns the first job's id.
+- **Dead letters** go to their own `dead_jobs` table with the job's snapshot, reason, attempts and worker. `RetryDead` puts one back with a fresh attempt budget.
+- **Tracing**: Enqueue stores the caller's trace ids on the job and `Process` continues that trace with a `job` span ([Tracing](/docs/guide/tracing)).
+
+<Tabs items={['Native', 'With queue.Worker']}>
+  <Tab value="Native">
+    ```go
+    q, _ := pgqueue.Open(ctx, os.Getenv("DATABASE_URL"), pgqueue.Config{Queue: "factory"})
+    job, _ := queue.NewJob("sync_tracker", payload)
+    _, _ = q.EnqueueUnique(ctx, job, "sync_tracker:812:tracker")
+
+    go q.Process(ctx, func(ctx context.Context, j *queue.Job) error {
+    	if err := deliver(ctx, j); errors.Is(err, errBadPayload) {
+    		return pgqueue.Permanent(err) // dead-letter now, no retry
+    	} else if err != nil {
+    		return err // retried after Backoff
+    	}
+    	return nil
+    }, pgqueue.ProcessOptions{Concurrency: 4})
+    ```
+  </Tab>
+  <Tab value="With queue.Worker">
+    ```go
+    q, _ := pgqueue.Open(ctx, os.Getenv("DATABASE_URL"), pgqueue.Config{})
+    w := queue.NewWorker(q).OnStatus(q.StatusListener()) // heartbeats and completions
+    w.Handle("email", sendEmail)
+    w.Start(ctx, 4)
+    ```
+    Dequeue leases the job instead of removing it; the listener keeps the lease alive while the handler runs and marks the job succeeded when it returns nil. Retries come back through `Enqueue` (with the backoff) and final failures through `MoveToDLQ`, as for every queue. Run `q.Reap` on a timer, or use `Process`, which runs the reaper for you.
+  </Tab>
+</Tabs>
+
+## Identity
+
+`pkg/factory/identity` handles people's sign-in, sessions and tokens for the factory API.
+
+```go
+func New(ctx context.Context, cfg Config) (*Auth, error)
+func (a *Auth) Mount(mux *http.ServeMux, prefix string) // GET login, GET callback, POST logout
+func (a *Auth) Middleware(next http.Handler) http.Handler
+func Require(next http.Handler, reqs ...Requirement) http.Handler
+func Kinds(kinds ...Kind) Requirement
+func Scope(scope string) Requirement
+func Role(role string) Requirement
+func ModelAccess(next http.Handler) http.Handler
+func FromContext(ctx context.Context) (*Principal, bool)
+
+func (a *Auth) CreateAccessToken(ctx context.Context, personID, label string, scopes []string, ttl time.Duration) (string, *Token, error)
+func (a *Auth) ListAccessTokens(ctx context.Context, personID string) ([]Token, error)
+func (a *Auth) RevokeAccessToken(ctx context.Context, personID, tokenID, by string) error
+func (a *Auth) DisablePerson(ctx context.Context, personID, by string) error
+func (a *Auth) CreateServiceAccount(ctx context.Context, name, description string, actions []string) (*ServiceAccount, error)
+func (a *Auth) CreateServiceToken(ctx context.Context, accountID, label string, ttl time.Duration) (string, *Token, error)
+func (a *Auth) RotateServiceToken(ctx context.Context, accountID, by string) (string, *Token, error)
+func (a *Auth) DisableServiceAccount(ctx context.Context, accountID string) error
+func (a *Auth) VerifyToken(ctx context.Context, secret string) (*Principal, error)
+func (a *Auth) RevokeSession(ctx context.Context, sessionID string) error
+func (a *Auth) RevokeAllSessions(ctx context.Context, personID string) error
+```
+
+<Steps>
+  <Step>
+    **Sign-in.** `GET /login?return_to=/p/GF` stores a single-use login state server-side (the PKCE verifier, a nonce and `return_to`, valid 10 minutes) and redirects to the provider with an S256 code challenge. The callback is authenticated by that state, not by a cookie, because a `SameSite=Strict` cookie is not sent on a navigation another site started.
+  </Step>
+  <Step>
+    **Callback.** The code is exchanged with the verifier. The ID token is checked against the provider's JWKS (RS256, RS384, RS512, PS256 and ES256 and ES384; `none` and HMAC refused): issuer, audience (and `azp`), expiry, issue time and nonce. The email must be verified and in `AllowedDomains`, and `ResolvePerson` must know the person: an unknown person gets no session.
+  </Step>
+  <Step>
+    **Session.** A signed cookie `__Host-goflow_session` (httpOnly, Secure, `SameSite=Strict`), 12 hours idle (activity slides it) and 7 days absolute. `POST /logout` revokes it; `RevokeAllSessions` signs a person out everywhere. A cookie-authenticated write must carry `Origin: PublicOrigin`, or it gets 403.
+  </Step>
+</Steps>
+
+**Tokens.** A personal access token is `gfp_` plus 32 random bytes in base62, shown once and stored only as a peppered SHA-256 (HMAC-SHA256 under `Config.Pepper`, which lives outside the database). It is scoped (`work_orders` by default), valid 30 days by default and 90 at most, limited to five live per person, revoked by its owner, by an admin or when the person is disabled, and refused at once when revoked or expired. It works as `Authorization: Bearer gfp_…` on the factory API and is **refused for model access**: wrap model routes in `ModelAccess`. A service account has named actions and `gfs_` tokens; it acts as `system:service:<name>`, never as a person, and stops when disabled.
+
+<TypeTable
+  type={{
+    Issuer: { type: 'string', description: 'OIDC issuer. Empty runs tokens only (no sign-in).' },
+    ClientID: { type: 'string', description: 'The OIDC client id; required with Issuer.' },
+    ClientSecret: { type: 'string', description: 'The OIDC client secret (confidential client).' },
+    RedirectURL: { type: 'string', description: 'The callback URL registered with the provider.' },
+    PublicOrigin: { type: 'string', description: 'The origin people use; cookie-authenticated writes must send it as Origin.' },
+    SessionKey: { type: '[]byte', description: 'Signs session cookies; at least 32 bytes.' },
+    AllowedDomains: { type: '[]string', description: 'Email domains that may sign in. Empty allows any verified email.' },
+    ResolvePerson: { type: 'func(ctx, Claims) (*Person, error)', description: 'Maps verified claims to a person; nil refuses sign-in.' },
+    LookupPerson: { type: 'func(ctx, id) (*Person, error)', description: 'Reads a token owner; nil refuses the token (a disabled person).' },
+    Pepper: { type: '[]byte', description: 'Keys token hashes; at least 16 bytes, kept out of the database.', required: true },
+    Store: { type: 'Store', description: 'Login states, tokens, service accounts, session revocations. NewMemoryStore() is included.', required: true },
+    PATScopes: { type: '[]string', description: 'Scopes a personal access token may carry.', default: '["work_orders"]' },
+    MaxLiveTokens: { type: 'int', description: 'Live personal access tokens per person.', default: '5' },
+    TokenTTL: { type: 'time.Duration', description: 'Default token lifetime (MaxTokenTTL caps it at 90 days).', default: '720h' },
+    InsecureCookies: { type: 'bool', description: 'Local http only: drops Secure and the __Host- prefix.' },
+  }}
+/>
+
+```go
+auth, err := identity.New(ctx, identity.Config{
+	Issuer: "https://login.example.org", ClientID: "goflow-factory", ClientSecret: secret,
+	RedirectURL: "https://factory.example.org/api/v1/auth/callback", PublicOrigin: "https://factory.example.org",
+	SessionKey: sessionKey, Pepper: pepper, Store: identity.NewMemoryStore(),
+	AllowedDomains: []string{"example.org"},
+	ResolvePerson: func(ctx context.Context, c identity.Claims) (*identity.Person, error) { return people.ByEmail(ctx, c.Email) },
+	LookupPerson:  people.ActiveByID,
+})
+mux := http.NewServeMux()
+auth.Mount(mux, "/api/v1/auth")
+mux.Handle("/api/factory/", auth.Middleware(identity.Require(factoryAPI, identity.Scope("work_orders"))))
+mux.Handle("/v1/messages", auth.Middleware(identity.ModelAccess(gateway)))
+```
+
+## Running the integration tests
+
+Every package has httptest fakes, so `go test ./pkg/factory/... ./pkg/queue/pgqueue/` needs no network. The tests against real services are gated:
+
+| Variable | Runs |
+| --- | --- |
+| `GOFLOW_TEST_POSTGRES_URL` | `pgstore` (the shared store behaviour, migrations, optimistic concurrency) and `pgqueue` (claims, leases and the reaper, retries, idempotency, `Process`, `queue.Worker`) |
+| `GOFLOW_TEST_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_REGION`, `_PATH_STYLE` | `blob` against a real S3, R2 or MinIO bucket |
+
+```bash
+GOFLOW_TEST_POSTGRES_URL=postgres://localhost:5432/goflow_test?sslmode=disable \
+  go test -race ./pkg/factory/pgstore/ ./pkg/queue/pgqueue/
+```
+
+Each test creates its own schema and drops it afterwards.

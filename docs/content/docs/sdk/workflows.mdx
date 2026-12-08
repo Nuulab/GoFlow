@@ -1,0 +1,213 @@
+---
+title: Workflows
+description: Start, inspect, pause, resume, signal, and stream workflow runs, and resume durable hooks and webhooks from JavaScript.
+icon: Workflow
+---
+
+Workflows are defined and registered in Go (see [Workflows](/docs/guide/workflows) and [Durable workflows](/docs/guide/durable-workflows)). The SDK starts and controls **runs** of those definitions over HTTP.
+
+| Method | HTTP | Returns |
+| --- | --- | --- |
+| `client.workflow(name).start(input)` | `POST /api/workflows/:name/start` | `Promise<Workflow>` (the new run) |
+| `client.workflow(runId).status()` | `GET /api/workflows/:id` | `Promise<Workflow>` |
+| `client.workflow(runId).pause()` | `POST /api/workflows/:id/pause` | `Promise<void>` |
+| `client.workflow(runId).resume()` | `POST /api/workflows/:id/resume` | `Promise<void>` |
+| `client.workflow(runId).signal(signal, data)` | `POST /api/workflows/:id/signal` | `Promise<void>` |
+| `client.workflow(runId).stream<T>({ signal })` | `GET /api/workflows/:id/stream` (SSE) | `AsyncGenerator<WorkflowStreamChunk<T>>` |
+| `client.workflow(any).resumeHook(token, payload?)` | `POST /api/workflows/hooks/:token` | `Promise<{ status: string }>` |
+| `client.listWorkflows()` | `GET /api/workflows` | `Promise<Workflow[]>` |
+| `client.resumeWorkflowHook(token, payload?)` | `POST /api/workflows/hooks/:token` | `Promise<{ status: string }>` |
+| `client.triggerWorkflowWebhook(token, payload?, headers?)` | `POST /.well-known/workflow/v1/webhook/:token` | `Promise<{ ok: boolean }>` |
+
+## Definition name vs. run ID
+
+`client.workflow(id)` creates a lightweight `WorkflowController` for whatever ID you pass. `start()` takes the **registered workflow name**. Every other method takes the **run ID** that `start()` returns:
+
+```ts title="run.ts"
+const run = await client.workflow('order-process').start({ orderId: 'ord_123', total: 4900 });
+// run.id   → 'order-process-<unix-nanos>-<seq>' (engine run ID)
+// run.name → 'order-process'
+
+const wf = client.workflow(run.id);
+await wf.status();
+await wf.pause();
+await wf.resume();
+```
+
+<Callout type="warn">
+  `input` must be a JSON **object**. The server decodes it as a map, so arrays and primitives are silently replaced with `{}`. If no workflow with that name is registered, the server still returns `201` with `status: 'running'`, and the run never progresses. Verify the name in Go or check `status()` and `error` shortly after starting.
+</Callout>
+
+## Inspecting runs
+
+```ts
+const runs = await client.listWorkflows();             // newest first
+const failed = runs.filter((r) => r.status === 'failed');
+
+const latest = await client.workflow(runs[0].id).status();
+console.log(latest.current_state, latest.states, latest.error);
+```
+
+`listWorkflows()` returns the runs started through this server's API. Status, current state, completion time, and the latest error are synced from the engine on every read. An unknown ID rejects with `workflow not found`.
+
+### Workflow
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Run ID.', required: true },
+    name: { type: 'string', description: 'Workflow definition name.' },
+    status: { type: "'pending' | 'running' | 'completed' | 'failed' | 'paused'", description: 'Run status.', required: true },
+    current_state: { type: 'string', description: 'Name of the current step.' },
+    states: { type: 'string[]', description: 'Step names, used with current_state to render progress.' },
+    started_at: { type: 'string', description: 'ISO timestamp.' },
+    created_at: { type: 'string', description: 'ISO timestamp.' },
+    completed_at: { type: 'string', description: 'ISO timestamp, when finished.' },
+    input: { type: 'Record<string, any>', description: 'Input passed to start().' },
+    result: { type: 'any', description: 'Final result, when available.' },
+    error: { type: 'string', description: 'Most recent step error.' },
+  }}
+/>
+
+## Control: pause, resume, signal
+
+```ts
+const wf = client.workflow(run.id);
+
+await wf.pause();   // → { status: 'paused' } on the server record
+await wf.resume();  // asks the engine to resume, marks the run running, and clears error
+
+// Deliver data to a step waiting in AwaitSignal / AwaitApproval
+await wf.signal('payment.confirmed', { txId: 'tx_987', amount: 4900 });
+```
+
+<Callout type="warn">
+  Two server behaviors to know:
+
+  - `pause()` currently updates the run's **status** only. It does not suspend a step that is already executing in the engine.
+  - `signal()` is delivered **by signal name** through the engine's signal bus, not by run ID. Any run waiting on `payment.confirmed` can receive it. Include a correlation ID in `data` (and check it in Go) when several runs may wait on the same signal.
+</Callout>
+
+`signal()` also records a `workflow.signal` event, which you can see in `client.events.list()` and over the WebSocket. An empty signal name is rejected with `signal name is required`.
+
+## Streaming step output
+
+```ts
+for await (const chunk of client.workflow(run.id).stream<{ pct: number }>()) {
+  progressBar.value = chunk.data.pct;
+}
+```
+
+The stream replays earlier chunks, ends when the run completes, and is capped at 5 minutes by the server. See [Streaming](/docs/sdk/streaming#workflowidstream) for the full behavior.
+
+<ApiPlayground endpoint="workflows.stream" />
+
+## Durable hooks
+
+A hook suspends a step until something outside the workflow supplies a payload, such as a human approval, a payment callback, or another service. The step blocks on a **token**. Anyone holding the token can resume it once.
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant App as Your app (SDK)
+  participant S as GoFlow server
+  participant W as Workflow step (Go)
+  participant H as Human / external system
+  App->>S: workflow('refund').start(input)
+  S->>W: run step await-approval
+  W->>W: hook = approvalHook.Create(engine)
+  W-->>App: stream chunk with hook.Token
+  App->>H: send approve/reject link with token
+  H->>App: clicks Approve
+  App->>S: resumeWorkflowHook(token, payload)
+  S->>W: hook.Await returns payload
+  W-->>S: step completes, run continues`}
+/>
+
+**1. In Go**, create the hook inside a step, publish its token, and wait:
+
+```go title="refund.go"
+type Approval struct {
+	Approved bool   `json:"approved"`
+	By       string `json:"by"`
+}
+
+var approvalHook = workflow.DefineHook[Approval]("refund-approval")
+
+func refundWorkflow(engine *workflow.Engine) *workflow.Workflow {
+	return workflow.New("refund").
+		Step("await-approval", func(ctx context.Context, st *workflow.State) (any, error) {
+			hook := approvalHook.Create(engine)
+			workflow.GetWritable(st).Write("await-approval", map[string]string{"hook_token": hook.Token})
+
+			decision, err := hook.Await(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !decision.Approved {
+				return nil, workflow.NewFatalError("refund rejected by " + decision.By)
+			}
+			return decision, nil
+		}).Then().
+		Build()
+}
+```
+
+**2. In JavaScript**, pick up the token and resume the hook when the decision arrives:
+
+```ts title="approvals.ts"
+const run = await client.workflow('refund').start({ orderId: 'ord_123', amount: 4900 });
+
+for await (const chunk of client.workflow(run.id).stream<{ hook_token: string }>()) {
+  if (chunk.step_name === 'await-approval') {
+    await saveApprovalRequest(run.id, chunk.data.hook_token); // e.g. store it and email a link
+    break; // closes the stream request
+  }
+}
+```
+
+```ts title="routes/approve.ts"
+// Called when the approver clicks the link (server-side)
+export async function approve(token: string, approver: string) {
+  const res = await client.resumeWorkflowHook(token, { approved: true, by: approver });
+  // res → { status: 'resumed' }
+}
+```
+
+`client.workflow(id).resumeHook(token, payload)` is an alias for `client.resumeWorkflowHook`. The controller's ID is not used.
+
+| Case | Result |
+| --- | --- |
+| Token is waiting | `{ status: 'resumed' }`. The JSON payload is decoded into the hook's Go type |
+| Unknown or already-used token | Rejects with the engine's error (HTTP 404) |
+| Server without a workflow engine | Rejects with `workflow engine not configured` (HTTP 503) |
+
+<Callout type="info">
+  Resuming over HTTP calls the engine directly, so the optional validator passed to `DefineHook` is **not** run. Validate the payload in the step after `Await` returns, or in your route before calling the SDK. Treat hook tokens as bearer secrets.
+</Callout>
+
+## Durable webhooks
+
+A webhook is a hook whose token is embedded in a URL, so third parties such as payment providers and CI systems can resume the workflow with a plain HTTP request. In Go, `engine.CreateWebhook(baseURL)` returns a handle with `Token` and `URL` (`<baseURL>/.well-known/workflow/v1/webhook/<token>`), and `Await` returns the captured request (`Method`, `Headers`, `Query`, `Body`).
+
+When the caller is your own code, trigger it with the SDK:
+
+```ts
+await client.triggerWorkflowWebhook(
+  webhookToken,
+  { event: 'invoice.paid', invoiceId: 'in_42' },
+  { 'X-Source': 'billing' },
+);
+```
+
+- `payload` is JSON-encoded. Omit it to send no body.
+- `headers` are merged into the request. `Content-Type: application/json` and `Authorization` (from `apiKey`) are always sent too.
+
+<Callout type="warn">
+  The webhook route is mounted outside the `/api` CORS middleware. Browsers on another origin cannot call it, so trigger it from server code. On success it resolves to `{ ok: true }`. Failures reject with a `GoFlowError` whose `status` is the HTTP status and whose message is the server's error text, whether the route answers with JSON or plain text.
+</Callout>
+
+## Related
+
+- [Streaming](/docs/sdk/streaming)
+- [Webhooks guide](/docs/guide/webhooks)
+- [Workflow package reference](/docs/api/workflow)
+- [REST reference](/docs/api/rest)

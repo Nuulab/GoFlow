@@ -1,0 +1,614 @@
+---
+title: Frameworks
+description: Use the same GoFlow client and reactive stores in React, Next.js, Vue, Nuxt, Svelte, SvelteKit, Solid, Angular, Astro, Remix/React Router, server runtimes, and plain JavaScript.
+icon: Layers
+---
+
+The SDK has no framework adapters because it doesn't need them. Its two reactive stores, `ChatSession` and `PlatformMonitor`, expose a four-method contract that every UI library can consume:
+
+```ts
+interface ReactiveStore<T> {
+  getSnapshot(): T;                                 // current immutable state
+  subscribe(listener: (state: T) => void): () => void;
+  watch(listener: (state: T) => void): () => void;  // like subscribe, but fires immediately
+  asSvelteStore(): { subscribe: (run: (value: T) => void) => () => void };
+}
+```
+
+All four methods are bound, so you can pass them by reference, as in `useSyncExternalStore(chat.subscribe, chat.getSnapshot)`. The store actions (`chat.send`, `chat.stop`, `monitor.refresh`, and so on) are bound too, so `onClick={chat.stop}` works. See [UI stores](/docs/sdk/ui#reactive-contract).
+
+Every state update replaces the snapshot object, so reference equality is a valid change check.
+
+<SdkPlayground />
+
+## Recommended architecture
+
+<Mermaid
+  chart={`flowchart LR
+  B[Browser: GoFlowClient baseUrl ''] -->|/api/* same origin| P[Your app server or proxy]
+  P -->|adds Authorization| G[GoFlow server :8080]
+  S[SSR / loaders / route handlers: GoFlowClient absolute baseUrl] --> G
+  B -.->|/ws optional| G`}
+/>
+
+- **Browser**: `baseUrl: ''`, no `apiKey`. Requests go to your own origin.
+- **Server code** (SSR, loaders, route handlers): an absolute `baseUrl`, the `apiKey`, and `autoConnect: false`.
+- **Proxy**: forward `/api/*` to GoFlow and add credentials. If you proxy `/ws` as well, real-time events work same-origin too.
+
+## UI frameworks
+
+<Tabs items={['React', 'Next.js', 'Vue', 'Nuxt', 'Svelte', 'SvelteKit', 'Solid', 'Angular', 'Astro', 'Remix / React Router']}>
+<Tab value="React">
+
+A generic hook works for both stores:
+
+```tsx title="src/goflow.ts"
+import { useSyncExternalStore } from 'react';
+import { GoFlowClient, type ReactiveStore } from '@nuulab/goflow';
+
+export const goflow = new GoFlowClient({ baseUrl: '' });
+
+export function useGoFlowStore<T>(store: ReactiveStore<T>): T {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}
+```
+
+```tsx title="src/Chat.tsx"
+import { useEffect, useState } from 'react';
+import { goflow, useGoFlowStore } from './goflow';
+
+export function Chat() {
+  const [chat] = useState(() => goflow.createChat({ mode: 'ai', model: 'openai/gpt-4o' }));
+  const { messages, status, error } = useGoFlowStore(chat);
+  const [input, setInput] = useState('');
+
+  useEffect(() => () => chat.stop(), [chat]);
+
+  const busy = status === 'submitted' || status === 'streaming';
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void chat.send(input);
+        setInput('');
+      }}
+    >
+      {messages.map((m) => (
+        <p key={m.id}><b>{m.role}</b>: {m.content}</p>
+      ))}
+      {error && <p role="alert">{error}</p>}
+      <input value={input} onChange={(e) => setInput(e.target.value)} disabled={busy} />
+      {busy ? <button type="button" onClick={() => chat.stop()}>Stop</button> : <button>Send</button>}
+    </form>
+  );
+}
+```
+
+```tsx title="src/Dashboard.tsx"
+import { useEffect, useState } from 'react';
+import { goflow, useGoFlowStore } from './goflow';
+
+export function Dashboard() {
+  const [monitor] = useState(() => goflow.createMonitor({ pollIntervalMs: 5000 }));
+  const { stats, jobs, loading } = useGoFlowStore(monitor);
+
+  useEffect(() => {
+    monitor.start();
+    return () => monitor.destroy();
+  }, [monitor]);
+
+  if (!stats) return <p>{loading ? 'Loading…' : 'No data'}</p>;
+  return <p>{stats.pending} pending · {stats.failed} failed · {jobs.length} recent jobs</p>;
+}
+```
+
+</Tab>
+<Tab value="Next.js">
+
+Server Components call GoFlow directly with server-only credentials:
+
+```ts title="lib/goflow-server.ts"
+import 'server-only';
+import { GoFlowClient } from '@nuulab/goflow';
+
+export function goflowServer() {
+  return new GoFlowClient({
+    baseUrl: process.env.GOFLOW_URL!,     // e.g. http://goflow:8080
+    apiKey: process.env.GOFLOW_API_KEY,
+    autoConnect: false,
+  });
+}
+```
+
+```tsx title="app/workflows/page.tsx"
+import { goflowServer } from '@/lib/goflow-server';
+
+export default async function WorkflowsPage() {
+  const workflows = await goflowServer().listWorkflows();
+  return (
+    <ul>
+      {workflows.map((wf) => (
+        <li key={wf.id}>{wf.name} · {wf.status}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+A catch-all Route Handler proxies browser calls, including SSE streams, so client components can use `baseUrl: ''`:
+
+```ts title="app/api/[...path]/route.ts"
+export const dynamic = 'force-dynamic';
+
+async function proxy(req: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const { path } = await params;
+  const { search } = new URL(req.url);
+  // Authenticate your own user here before forwarding.
+  const upstream = await fetch(`${process.env.GOFLOW_URL}/api/${path.join('/')}${search}`, {
+    method: req.method,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.GOFLOW_API_KEY}`,
+    },
+    body: req.method === 'GET' || req.method === 'DELETE' ? undefined : await req.text(),
+    signal: req.signal,
+  });
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: { 'Content-Type': upstream.headers.get('Content-Type') ?? 'application/json' },
+  });
+}
+
+export { proxy as GET, proxy as POST, proxy as PUT, proxy as DELETE };
+```
+
+```tsx title="app/chat/chat.tsx"
+'use client';
+
+import { useState, useSyncExternalStore } from 'react';
+import { GoFlowClient } from '@nuulab/goflow';
+
+const goflow = new GoFlowClient({ baseUrl: '', autoConnect: false });
+
+export function Chat() {
+  const [chat] = useState(() => goflow.createChat({ model: 'openai/gpt-4o' }));
+  const state = useSyncExternalStore(chat.subscribe, chat.getSnapshot, chat.getSnapshot);
+  return (
+    <div>
+      {state.messages.map((m) => <p key={m.id}>{m.content}</p>)}
+      <button onClick={() => chat.send('Hello!')}>Say hello</button>
+    </div>
+  );
+}
+```
+
+`GoFlowClient` instances are not serializable. Create them on each side of the server/client boundary and pass plain data (snapshots, query results) as props.
+
+</Tab>
+<Tab value="Vue">
+
+```ts title="src/composables/useGoFlowStore.ts"
+import { onScopeDispose, shallowRef, type ShallowRef } from 'vue';
+import { GoFlowClient, type ReactiveStore } from '@nuulab/goflow';
+
+export const goflow = new GoFlowClient({ baseUrl: '' });
+
+export function useGoFlowStore<T>(store: ReactiveStore<T>): Readonly<ShallowRef<T>> {
+  const state = shallowRef(store.getSnapshot());
+  const stop = store.watch((next) => (state.value = next));
+  onScopeDispose(stop);
+  return state;
+}
+```
+
+```vue title="src/components/Chat.vue"
+<script setup lang="ts">
+import { ref, onUnmounted } from 'vue';
+import { goflow, useGoFlowStore } from '../composables/useGoFlowStore';
+
+const chat = goflow.createChat({ model: 'openai/gpt-4o' });
+const state = useGoFlowStore(chat);
+const input = ref('');
+
+function submit() {
+  void chat.send(input.value);
+  input.value = '';
+}
+onUnmounted(() => chat.stop());
+</script>
+
+<template>
+  <p v-for="m in state.messages" :key="m.id"><b>{{ m.role }}</b>: {{ m.content }}</p>
+  <p v-if="state.error" role="alert">{{ state.error }}</p>
+  <form @submit.prevent="submit">
+    <input v-model="input" :disabled="state.status === 'streaming'" />
+    <button v-if="state.status === 'streaming'" type="button" @click="chat.stop()">Stop</button>
+    <button v-else>Send</button>
+  </form>
+</template>
+```
+
+`shallowRef` is enough because each update replaces the snapshot object.
+
+</Tab>
+<Tab value="Nuxt">
+
+Proxy `/api/**` to GoFlow with Nitro route rules so browser code can use `baseUrl: ''`:
+
+```ts title="nuxt.config.ts"
+export default defineNuxtConfig({
+  routeRules: {
+    '/api/**': { proxy: `${process.env.GOFLOW_URL}/api/**` },
+  },
+  runtimeConfig: {
+    goflowUrl: process.env.GOFLOW_URL,
+    goflowApiKey: process.env.GOFLOW_API_KEY,
+  },
+});
+```
+
+Fetch during SSR with server-only config:
+
+```vue title="pages/dashboard.vue"
+<script setup lang="ts">
+import { GoFlowClient } from '@nuulab/goflow';
+
+const config = useRuntimeConfig();
+const { data: stats } = await useAsyncData('queue-stats', () => {
+  const client = import.meta.server
+    ? new GoFlowClient({ baseUrl: config.goflowUrl as string, apiKey: config.goflowApiKey as string, autoConnect: false })
+    : new GoFlowClient({ baseUrl: '', autoConnect: false });
+  return client.queue.stats();
+});
+</script>
+
+<template>
+  <p v-if="stats">{{ stats.pending }} pending · {{ stats.dlq_size }} in DLQ</p>
+</template>
+```
+
+Reactive stores (`createChat`, `createMonitor`) belong in client-only code. Create them in `onMounted` or inside `<ClientOnly>` components, and use the same `useGoFlowStore` composable shown in the Vue tab.
+
+</Tab>
+<Tab value="Svelte">
+
+`asSvelteStore()` returns a standard readable store, so the `$` prefix works in Svelte 4 and Svelte 5:
+
+```svelte title="src/lib/Chat.svelte"
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { GoFlowClient } from '@nuulab/goflow';
+
+  const goflow = new GoFlowClient({ baseUrl: '' });
+  const chat = goflow.createChat({ model: 'openai/gpt-4o' });
+  const chatStore = chat.asSvelteStore();
+
+  let input = '';
+  function submit() {
+    void chat.send(input);
+    input = '';
+  }
+  onDestroy(() => chat.stop());
+</script>
+
+{#each $chatStore.messages as m (m.id)}
+  <p><b>{m.role}</b>: {m.content}</p>
+{/each}
+{#if $chatStore.error}<p role="alert">{$chatStore.error}</p>{/if}
+
+<form on:submit|preventDefault={submit}>
+  <input bind:value={input} disabled={$chatStore.status === 'streaming'} />
+  <button>Send</button>
+</form>
+```
+
+Monitors work the same way. Call `monitor.start()` in `onMount` and `monitor.destroy()` in `onDestroy`, and read `$monitorStore.stats`.
+
+</Tab>
+<Tab value="SvelteKit">
+
+Pass SvelteKit's `fetch` from `load` so requests are deduplicated, carry cookies, and are inlined into the SSR response:
+
+```ts title="src/routes/dashboard/+page.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+import type { PageLoad } from './$types';
+
+export const load: PageLoad = async ({ fetch }) => {
+  const client = new GoFlowClient({ baseUrl: '', fetch, autoConnect: false });
+  const [stats, workflows] = await Promise.all([client.queue.stats(), client.listWorkflows()]);
+  return { stats, workflows };
+};
+```
+
+The relative `/api/*` URLs resolve against your app, so add a server route that forwards them:
+
+```ts title="src/routes/api/[...path]/+server.ts"
+import { env } from '$env/dynamic/private';
+import type { RequestHandler } from './$types';
+
+const forward: RequestHandler = async ({ request, params, url, fetch }) => {
+  const upstream = await fetch(`${env.GOFLOW_URL}/api/${params.path}${url.search}`, {
+    method: request.method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.GOFLOW_API_KEY}` },
+    body: request.method === 'GET' || request.method === 'DELETE' ? undefined : await request.text(),
+  });
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: { 'Content-Type': upstream.headers.get('Content-Type') ?? 'application/json' },
+  });
+};
+
+export const GET = forward;
+export const POST = forward;
+export const PUT = forward;
+export const DELETE = forward;
+```
+
+In a `+page.server.ts` you can skip the proxy and pass `baseUrl: env.GOFLOW_URL` and `apiKey` directly.
+
+</Tab>
+<Tab value="Solid">
+
+```tsx title="src/Chat.tsx"
+import { createSignal, For, onCleanup } from 'solid-js';
+import { GoFlowClient } from '@nuulab/goflow';
+
+const goflow = new GoFlowClient({ baseUrl: '' });
+
+export function Chat() {
+  const chat = goflow.createChat({ model: 'openai/gpt-4o' });
+  const [state, setState] = createSignal(chat.getSnapshot());
+  onCleanup(chat.subscribe(setState));
+  onCleanup(() => chat.stop());
+
+  let input!: HTMLInputElement;
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); void chat.send(input.value); input.value = ''; }}>
+      <For each={state().messages}>{(m) => <p>{m.role}: {m.content}</p>}</For>
+      <input ref={input} disabled={state().status === 'streaming'} />
+    </form>
+  );
+}
+```
+
+Solid's `from()` also accepts the store directly: `const state = from(chat.asSvelteStore())`.
+
+</Tab>
+<Tab value="Angular">
+
+```ts title="src/app/goflow.service.ts"
+import { Injectable } from '@angular/core';
+import { GoFlowClient } from '@nuulab/goflow';
+
+@Injectable({ providedIn: 'root' })
+export class GoFlowService {
+  readonly client = new GoFlowClient({
+    baseUrl: '',
+    autoConnect: typeof window !== 'undefined', // skip the socket during SSR
+  });
+}
+```
+
+```ts title="src/app/chat.component.ts"
+import { Component, inject, signal, type OnDestroy } from '@angular/core';
+import type { ChatState } from '@nuulab/goflow';
+import { GoFlowService } from './goflow.service';
+
+@Component({
+  selector: 'app-chat',
+  standalone: true,
+  template: `
+    @for (m of state().messages; track m.id) {
+      <p><b>{{ m.role }}</b>: {{ m.content }}</p>
+    }
+    <input #box [disabled]="state().status === 'streaming'" (keyup.enter)="send(box.value); box.value = ''" />
+  `,
+})
+export class ChatComponent implements OnDestroy {
+  private chat = inject(GoFlowService).client.createChat({ model: 'openai/gpt-4o' });
+  readonly state = signal<ChatState>(this.chat.getSnapshot());
+  private unsubscribe = this.chat.subscribe((s) => this.state.set(s));
+
+  send(text: string) {
+    void this.chat.send(text);
+  }
+
+  ngOnDestroy() {
+    this.unsubscribe();
+    this.chat.stop();
+  }
+}
+```
+
+Signals keep this working in zoneless applications.
+
+</Tab>
+<Tab value="Astro">
+
+Fetch at render time in the component script, which runs on the server:
+
+```astro title="src/pages/workflows.astro"
+---
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({
+  baseUrl: import.meta.env.GOFLOW_URL,
+  apiKey: import.meta.env.GOFLOW_API_KEY,
+  autoConnect: false,
+});
+const workflows = await client.listWorkflows();
+---
+<ul>
+  {workflows.map((wf) => <li>{wf.name}: {wf.status}</li>)}
+</ul>
+```
+
+For interactive islands, render a React, Vue, Svelte, or Solid component from the other tabs with a `client:load` directive.
+
+</Tab>
+<Tab value="Remix / React Router">
+
+```tsx title="app/routes/dashboard.tsx"
+import { GoFlowClient } from '@nuulab/goflow';
+import type { Route } from './+types/dashboard';
+
+function goflow() {
+  return new GoFlowClient({ baseUrl: process.env.GOFLOW_URL!, apiKey: process.env.GOFLOW_API_KEY, autoConnect: false });
+}
+
+export async function loader() {
+  const client = goflow();
+  const [stats, dlq] = await Promise.all([client.queue.stats(), client.dlq.list()]);
+  return { stats, dlq };
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  const form = await request.formData();
+  await goflow().dlq.retry(String(form.get('jobId')));
+  return null;
+}
+
+export default function Dashboard({ loaderData }: Route.ComponentProps) {
+  return <p>{loaderData.stats.pending} pending · {loaderData.dlq.length} dead-lettered</p>;
+}
+```
+
+A resource route can re-stream SSE from GoFlow. Because the frame format is the same, mounting it at `/api/ai/stream` lets a browser client with `baseUrl: ''` consume it unchanged:
+
+```ts title="app/routes/api.ai.stream.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+import type { Route } from './+types/api.ai.stream';
+
+export async function action({ request }: Route.ActionArgs) {
+  const body = await request.json();
+  const client = new GoFlowClient({ baseUrl: process.env.GOFLOW_URL!, apiKey: process.env.GOFLOW_API_KEY, autoConnect: false });
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for await (const part of client.ai.streamText(body, { signal: request.signal })) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(part)}\n\n`));
+        }
+        controller.close();
+      } catch (err) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'error', error: String(err) })}\n\n`));
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } });
+}
+```
+
+</Tab>
+</Tabs>
+
+## Server runtimes
+
+<Tabs items={['Node.js', 'Bun', 'Deno', 'Edge']}>
+<Tab value="Node.js">
+
+```ts title="worker.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({
+  baseUrl: process.env.GOFLOW_URL ?? 'http://localhost:8080',
+  apiKey: process.env.GOFLOW_API_KEY,
+  autoConnect: false,
+});
+
+const job = await client.queue.enqueue('email.send', { to: 'ops@example.com' }, { priority: 5 });
+console.log('queued', job.id);
+
+for await (const chunk of client.agent('reporter').runStream('Draft the weekly report')) {
+  process.stdout.write(chunk);
+}
+```
+
+On Node.js 22 and later, a global `WebSocket` exists and events work out of the box. On 18–21, pass `WebSocket` from the `ws` package (see [Client](/docs/sdk/client#custom-websocket)).
+
+CommonJS works too: `const { GoFlowClient } = require('@nuulab/goflow')`.
+
+</Tab>
+<Tab value="Bun">
+
+```ts title="index.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: Bun.env.GOFLOW_URL ?? 'http://localhost:8080' });
+client.on('job.queued', (e) => console.log('queued', e.data.job_id));
+await client.connect();
+```
+
+</Tab>
+<Tab value="Deno">
+
+```ts title="main.ts"
+import { GoFlowClient } from 'npm:@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: Deno.env.get('GOFLOW_URL') ?? 'http://localhost:8080' });
+const { embedding } = await client.ai.embed('durable execution');
+console.log(embedding.length);
+```
+
+Deno reads `.npmrc` for the `@nuulab` registry scope. Run with `--allow-net --allow-env`.
+
+</Tab>
+<Tab value="Edge">
+
+```ts title="app/api/summarize/route.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+export const runtime = 'edge';
+
+export async function POST(req: Request) {
+  const { text } = await req.json();
+  const client = new GoFlowClient({ baseUrl: process.env.GOFLOW_URL!, apiKey: process.env.GOFLOW_API_KEY, autoConnect: false });
+  const result = await client.ai.generateText({ prompt: `Summarize:\n${text}` });
+  return Response.json({ summary: result.text });
+}
+```
+
+Edge functions are request-scoped, so always set `autoConnect: false`.
+
+</Tab>
+</Tabs>
+
+## Vanilla JavaScript
+
+```html title="index.html"
+<ul id="log"></ul>
+<form id="f"><input id="q" /><button>Send</button></form>
+
+<script type="module">
+  import { GoFlowClient } from '/vendor/goflow/index.mjs'; // copied from node_modules/@nuulab/goflow/dist
+
+  const client = new GoFlowClient({ baseUrl: '' });
+  const chat = client.createChat({ model: 'openai/gpt-4o' });
+  const log = document.getElementById('log');
+
+  chat.watch(({ messages }) => {
+    log.replaceChildren(...messages.map((m) => {
+      const li = document.createElement('li');
+      li.textContent = `${m.role}: ${m.content}`;
+      return li;
+    }));
+  });
+
+  document.getElementById('f').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = document.getElementById('q');
+    chat.send(q.value);
+    q.value = '';
+  });
+</script>
+```
+
+The package is not published to the public npm registry, so public CDNs such as esm.sh cannot serve it. Bundle it with your app or self-host `dist/index.mjs`, which has no imports.
+
+## Checklist
+
+- Create reactive stores on the client only. Snapshots are plain JSON-safe objects and can be serialized, but stores and clients cannot.
+- Always tear down: `chat.stop()` aborts in-flight streams, `monitor.destroy()` clears the poll timer and the WebSocket listener, and `client.disconnect()` closes the socket.
+- Use one `GoFlowClient` per browser tab (one WebSocket) and a fresh one per request on servers when injecting request-scoped `fetch` or credentials.

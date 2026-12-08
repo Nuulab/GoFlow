@@ -1,0 +1,65 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=block" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<style>
+#a{position:relative;width:1200px;padding:40px 48px 44px;overflow:hidden}
+.lbl{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 10px 2px}
+.row{display:grid;gap:12px}
+.c{padding:14px 16px}
+.c h3{margin:0;font-size:16px;font-weight:600;letter-spacing:-.01em}
+.c p{margin:5px 0 0;font-size:13px;color:var(--muted);line-height:1.45}
+.c .tag{font-size:11.5px;color:var(--primary);margin-top:8px}
+.arrow{display:flex;align-items:center;justify-content:center;gap:10px;height:46px;color:var(--muted);font-size:13px}
+.arrow .line{width:1px;height:46px;background:linear-gradient(var(--border),var(--primary),var(--border))}
+.server{position:relative;border-radius:24px;padding:20px;border:1px solid transparent;background:linear-gradient(var(--card),var(--card)) padding-box,linear-gradient(100deg,#5fd3f3,#4d7cf5 45%,#8b5cf6 80%,#5fd3f3) border-box}
+.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.head .t{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:600;letter-spacing:-.02em}
+.modes{display:flex;gap:6px}
+.modes span{border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--muted);background:var(--bg)}
+.inner .c{background:var(--bg);border-radius:14px}
+.trace{margin-top:12px;border-radius:14px;padding:11px 16px;display:flex;align-items:center;gap:14px;font-size:13px;border:1px dashed var(--border);background:var(--bg)}
+.bars{flex:1;display:grid;gap:3px}
+.bars div{height:5px;border-radius:9px}
+</style></head><body>
+<div id="a">
+  <div class="grid" style="mask-image:none;opacity:.6"></div>
+  <div style="position:relative">
+  <p class="lbl mono">Clients</p>
+  <div class="row" style="grid-template-columns:repeat(4,1fr)">
+    <div class="c card"><h3>Your app</h3><p>@nuulab/goflow SDK with reactive stores, or plain HTTP.</p><div class="tag mono">REST · SSE · WebSocket</div></div>
+    <div class="c card"><h3>AI clients</h3><p>Claude, ChatGPT, Cursor and Codex.</p><div class="tag mono">/mcp · goflow mcp serve</div></div>
+    <div class="c card"><h3>goflow CLI</h3><p>Agents, jobs, workflows, tools, MCP, factory.</p><div class="tag mono">go install …/cmd/goflow</div></div>
+    <div class="c card"><h3>Console</h3><p>Operate agents, queues, runs, tools and traces.</p><div class="tag mono">/console/</div></div>
+  </div>
+  <div class="arrow"><div class="line"></div></div>
+  <div class="server">
+    <div class="head"><div class="t"><img class="px" src="gopher-pixel.png" width="30" height="30">GoFlow server <span style="font-weight:400;color:var(--muted);font-size:15px">one binary, or import the packages</span></div>
+      <div class="modes mono"><span>server</span><span>worker</span><span>scheduler</span></div></div>
+    <div class="row inner" style="grid-template-columns:repeat(5,1fr)">
+      <div class="c"><h3>Agents &amp; AI SDK</h3><p>Tool loops, hooks, sandboxed toolkits.</p></div>
+      <div class="c"><h3>Model gateway</h3><p>provider/model routing and failover.</p></div>
+      <div class="c"><h3>MCP tool hub</h3><p>search · describe · call · run_code</p></div>
+      <div class="c"><h3>Workspace &amp; memory</h3><p>Sessions, skills, long-term facts.</p></div>
+      <div class="c"><h3>Connect</h3><p>OAuth, API-key and MCP connectors.</p></div>
+      <div class="c"><h3>Durable workflows</h3><p>Retries, sagas, hooks, approvals.</p></div>
+      <div class="c"><h3>Workflow Kit</h3><p>Workflows your users build.</p></div>
+      <div class="c"><h3>Queues &amp; workers</h3><p>Priorities, delays, dead letters.</p></div>
+      <div class="c"><h3>Scheduler</h3><p>Cron schedules for jobs and workflow runs.</p></div>
+      <div class="c"><h3>Factory</h3><p>Missions with signed QA receipts.</p></div>
+    </div>
+    <div class="trace mono"><span style="color:var(--primary)">trace</span><span style="color:var(--muted)">one span tree across requests, jobs, runs, agents, tools and model calls</span>
+      <div class="bars"><div class="bgflow" style="width:100%"></div><div style="margin-left:8%;width:46%;background:#8b5cf6"></div><div style="margin-left:56%;width:40%;background:#ec4899"></div></div>
+      <span style="color:var(--muted)">→ console · JSONL · OTLP</span></div>
+  </div>
+  <div class="arrow"><div class="line"></div></div>
+  <p class="lbl mono">Backends</p>
+  <div class="row" style="grid-template-columns:repeat(4,1fr)">
+    <div class="c card"><h3>Redis / DragonflyDB</h3><p>Queues, delayed jobs and workflow state. In-memory for development.</p></div>
+    <div class="c card"><h3>PostgreSQL</h3><p>pgvector memory, pgqueue jobs and factory records.</p></div>
+    <div class="c card"><h3>Model providers</h3><p>OpenAI, Anthropic, Gemini and the Vercel AI Gateway.</p></div>
+    <div class="c card"><h3>Tools &amp; MCP servers</h3><p>Built-in toolkits, custom tools and upstream MCP servers.</p></div>
+  </div>
+  </div>
+</div>
+<script>document.documentElement.dataset.theme=location.hash.slice(1)||'dark';</script>
+</body></html>

@@ -1,0 +1,29 @@
+area: context
+version: 1
+owner: human SA
+groups:
+  checkpoint_context:
+    state_template: |
+      Checkpoint: {title}
+      Scope: {scope}
+      Candidate file: {path}
+      Defines: {defines_joined}
+    state_budget_tokens: 384
+    inputs:
+      title: {max_chars: 120}
+      scope: {max_chars: 400}
+      path: {max_chars: 300}
+      defines: {max_items: 20, max_chars: 80}
+    questions: [file_relevant]
+questions:
+  file_relevant:
+    type: noul
+    enabled: false
+    instructions: "Will a developer working on this checkpoint need to read or change this file?"
+    labels: {true: "relevant", false: "not_relevant"}
+    threshold: 0.5
+    fallback: {effective: "no_list", routed_to: fallback, note: "No suggested reading list; the agent searches as usual"}
+    labelled_set: labels/file_relevant.jsonl
+    min_labelled: 500
+    acceptance: {min_recall_at_k: 0.8, k: 15}
+    used_by: "The runner at prefetch, for files.md"

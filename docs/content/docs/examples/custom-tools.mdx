@@ -1,0 +1,182 @@
+---
+title: Custom Tools
+description: Define tools four ways (typed, builder, map and struct literal), register them and call them without an LLM.
+icon: Hammer
+---
+
+Tools are plain Go functions, so you can build and test them without a model. This program defines one tool of each kind, registers them and calls each through the registry exactly as an agent would.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "encoding/json"
+    "fmt"
+    "log"
+    "strings"
+
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+// 1. Typed tool: the JSON schema is inferred from the input struct.
+type WeatherInput struct {
+    City  string `json:"city" description:"City name, e.g. Tokyo"`
+    Units string `json:"units,omitempty" description:"Temperature units" enum:"celsius,fahrenheit"`
+}
+
+type WeatherOutput struct {
+    City        string  `json:"city"`
+    Temperature float64 `json:"temperature"`
+    Units       string  `json:"units"`
+    Conditions  string  `json:"conditions"`
+}
+
+func weatherTool() *tools.Tool {
+    return tools.NewTool("get_weather", "Get the current weather for a city.",
+        func(ctx context.Context, in WeatherInput) (WeatherOutput, error) {
+            if in.City == "" {
+                return WeatherOutput{}, fmt.Errorf("city is required")
+            }
+            units := in.Units
+            if units == "" {
+                units = "celsius"
+            }
+            // Call a real weather API here.
+            return WeatherOutput{City: in.City, Temperature: 21.5, Units: units, Conditions: "clear"}, nil
+        })
+}
+
+// 2. Map tool: every parameter is a required string.
+func slugTool() *tools.Tool {
+    return tools.MapTool("slugify", "Turn a title into a URL slug.",
+        map[string]string{"title": "The text to slugify"},
+        func(ctx context.Context, p map[string]any) (string, error) {
+            title, _ := p["title"].(string)
+            return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(title)), " ", "-"), nil
+        })
+}
+
+// 3. Builder tool with a single string parameter.
+func shoutTool() *tools.Tool {
+    return tools.Build("shout").
+        Description("Upper-case a piece of text.").
+        Param("text", "string", "Text to upper-case").
+        Example(`{"text": "hello"} -> "HELLO"`).
+        Handler(func(ctx context.Context, text string) (string, error) {
+            // For single-parameter builder tools the handler receives the
+            // parameter's string value, not the raw JSON object.
+            return strings.ToUpper(text), nil
+        }).
+        Create()
+}
+
+// 4. Hand-written tool with full control over parsing.
+func sumTool() *tools.Tool {
+    return &tools.Tool{
+        Name:        "sum",
+        Description: "Add a list of numbers.",
+        Parameters: tools.Schema{
+            Type: "object",
+            Properties: map[string]tools.Property{
+                "numbers": {Type: "array", Description: "Numbers to add"},
+            },
+            Required: []string{"numbers"},
+        },
+        Execute: func(ctx context.Context, input string) (string, error) {
+            var in struct {
+                Numbers []float64 `json:"numbers"`
+            }
+            if err := json.Unmarshal([]byte(input), &in); err != nil {
+                return "", fmt.Errorf("invalid input: %w", err)
+            }
+            var total float64
+            for _, n := range in.Numbers {
+                total += n
+            }
+            return fmt.Sprintf("%g", total), nil
+        },
+    }
+}
+
+func main() {
+    ctx := context.Background()
+
+    registry := tools.NewRegistry()
+    group := tools.NewToolGroup("text", "Text helpers").Add(slugTool()).Add(shoutTool())
+    if err := group.RegisterTo(registry); err != nil {
+        log.Fatal(err)
+    }
+    for _, t := range []*tools.Tool{weatherTool(), sumTool()} {
+        if err := registry.Register(t); err != nil {
+            log.Fatal(err)
+        }
+    }
+
+    // Exercise the tools directly, exactly as an agent would.
+    calls := []struct{ name, input string }{
+        {"get_weather", `{"city": "Tokyo"}`},
+        {"slugify", `{"title": "Hello GoFlow World"}`},
+        {"shout", `{"text": "tools are just functions"}`},
+        {"sum", `{"numbers": [1, 2, 3.5]}`},
+    }
+    for _, c := range calls {
+        out, err := registry.Execute(ctx, c.name, c.input)
+        if err != nil {
+            log.Fatalf("%s: %v", c.name, err)
+        }
+        fmt.Printf("%-12s %s\n", c.name, out)
+    }
+
+    // The schema the model sees for the typed tool.
+    schema, _ := json.MarshalIndent(weatherTool().Parameters, "", "  ")
+    fmt.Println(string(schema))
+}
+```
+
+## Output
+
+```text
+get_weather  {"city":"Tokyo","temperature":21.5,"units":"celsius","conditions":"clear"}
+slugify      hello-goflow-world
+shout        TOOLS ARE JUST FUNCTIONS
+sum          6.5
+{
+  "type": "object",
+  "properties": {
+    "city": {
+      "type": "string",
+      "description": "City name, e.g. Tokyo"
+    },
+    "units": {
+      "type": "string",
+      "description": "Temperature units",
+      "enum": [
+        "celsius",
+        "fahrenheit"
+      ]
+    }
+  },
+  "required": [
+    "city"
+  ]
+}
+```
+
+## Which style to use
+
+| Style | Use it for |
+| --- | --- |
+| `tools.NewTool` | Most tools: typed input and output, schema generated from struct tags (`description`, `enum`, `omitempty` for optional) |
+| `tools.MapTool` | Quick tools whose parameters are all strings |
+| `tools.Build(...).Handler` | Fluent definitions; with one `string` parameter the handler receives its value, otherwise the whole JSON object (or a decoded map with `HandlerFunc`) |
+| `&tools.Tool` literal | Full control over the schema and parsing |
+
+For builder tools with several parameters, unmarshal the JSON object the handler receives, or use `HandlerFunc(func(ctx context.Context, p map[string]any) (string, error))`. See [Tools](/docs/guide/tools#writing-tools).
+
+To give the tools to an agent, pass the registry: `agent.New(llm, registry)`. Errors returned from a tool are shown to the model as an observation so it can correct itself.
+
+<Cards>
+  <Card title="Tools guide" href="/docs/guide/tools" description="Toolkits, sandboxing and built-in tools." />
+  <Card title="Basic agent" href="/docs/examples/basic-agent" description="Hook tools up to an agent." />
+</Cards>

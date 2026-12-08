@@ -1,0 +1,177 @@
+---
+title: Integrations
+description: Connect agents to MCP servers, run code in E2B sandboxes and drive browsers with Browserbase.
+icon: Puzzle
+---
+
+`pkg/integrations` contains thin HTTP clients for three external services. None of them read environment variables: pass credentials explicitly.
+
+| Package | Service | Agent tool |
+| --- | --- | --- |
+| `integrations/mcp` | Any [Model Context Protocol](https://modelcontextprotocol.io/) server over WebSocket, SSE or HTTP | One tool per MCP tool via `ToGoFlowTool` |
+| `integrations/e2b` | [E2B](https://e2b.dev/) cloud code sandboxes | `e2b.NewGoFlowTool(apiKey, template)`, `e2b.SandboxToolkit(sb)` |
+| `integrations/browserbase` | [Browserbase](https://www.browserbase.com/) hosted browsers | `browserbase.NewGoFlowTool(apiKey, projectID)`, `browserbase.SessionToolkit(session)` |
+
+For OAuth-backed SaaS connectors with scoped tokens, see [Connect](/docs/guide/connect).
+
+## MCP servers
+
+```go
+import "github.com/nuulab/goflow/pkg/integrations/mcp"
+
+client, err := mcp.New(mcp.Config{
+    Name: "neon",
+    Transport: mcp.TransportConfig{
+        Type:    "http", // "ws", "sse" or "http"
+        URL:     "https://mcp.example.com/mcp",
+        Headers: map[string]string{"Authorization": "Bearer " + token},
+        Timeout: 30 * time.Second,
+    },
+})
+if err != nil {
+    log.Fatal(err) // unknown transport type
+}
+defer client.Close()
+
+if err := client.Connect(ctx); err != nil { // connects and calls tools/list
+    log.Fatal(err)
+}
+
+for _, t := range client.Tools() {
+    fmt.Println(t.Name, "-", t.Description) // t.Parameters is the raw inputSchema
+}
+
+out, err := client.Call(ctx, "create_database", map[string]any{"name": "mydb"})
+```
+
+<Callout type="warn">
+  `Connect` sends `tools/list` directly without the MCP `initialize` handshake. Servers that enforce the handshake reject the request; test against your server before relying on it.
+</Callout>
+
+## E2B code sandboxes
+
+```go
+import "github.com/nuulab/goflow/pkg/integrations/e2b"
+
+client := e2b.New(os.Getenv("E2B_API_KEY"))
+
+sb, err := client.CreateSandbox(ctx, e2b.CreateSandboxOptions{
+    Template: "base", // default "base"
+    Timeout:  5 * time.Minute,
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer sb.Kill(ctx)
+
+res, err := sb.RunPython(ctx, "print(sum(range(10)))")
+fmt.Println(res.Stdout, res.Stderr, res.ExitCode, res.Error)
+
+_, _ = sb.RunJavaScript(ctx, `console.log("hi")`)
+_, _ = sb.RunBash(ctx, "ls -la")
+_, _ = sb.InstallPackage(ctx, "pip", "pandas")
+
+_ = sb.WriteFile(ctx, "/home/user/data.json", []byte(`{"a":1}`))
+data, _ := sb.ReadFile(ctx, "/home/user/data.json")
+files, _ := sb.ListFiles(ctx, "/home/user")
+```
+
+`client.GetSandbox(ctx, id)` reattaches to an existing sandbox. The client calls `https://api.e2b.dev` with the `X-E2B-API-Key` header; `client.WithBaseURL(url)` points it elsewhere (a proxy or a test server).
+
+The one-shot agent tool `e2b_sandbox` (`e2b.NewGoFlowTool(apiKey, template)`, or `e2b.NewTool(...).AsTool()`) accepts `{"code": "...", "language": "python|javascript|bash"}` (or raw code, run as Python), creates a fresh sandbox with a 60-second timeout for every call and kills it afterwards, so files do not persist between calls. For a sandbox that keeps files and installed packages across calls, see [`SandboxToolkit`](#use-integrations-as-agent-tools).
+
+## Browserbase
+
+```go
+import "github.com/nuulab/goflow/pkg/integrations/browserbase"
+
+bb := browserbase.New(os.Getenv("BROWSERBASE_API_KEY"), os.Getenv("BROWSERBASE_PROJECT_ID"))
+
+session, err := bb.CreateSession(ctx, &browserbase.CreateSessionOptions{
+    Fingerprint: &browserbase.Fingerprint{Browsers: []string{"chrome"}, Devices: []string{"desktop"}},
+    Timeout:     300, // seconds
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer session.Close(ctx)
+
+_, _ = session.Navigate(ctx, "https://news.ycombinator.com")
+title, _ := session.ExtractText(ctx, ".titleline")
+html, _ := session.ExtractHTML(ctx, "#hnmain")
+png, _ := session.Screenshot(ctx)
+_, _ = session.Click(ctx, "a.morelink")
+_, _ = session.Type(ctx, "input[name=q]", "goflow")
+debugURL, _ := session.GetDebugURL(ctx)
+```
+
+`CreateSession(ctx, nil)` uses Browserbase defaults; `CreateSessionOptions` also takes a `Proxy` and `KeepAlive`. `bb.WithBaseURL(url)` overrides the API endpoint.
+
+The one-shot agent tool `browserbase` (`browserbase.NewGoFlowTool(apiKey, projectID)`, or `browserbase.NewTool(...).AsTool()`) takes `{"action": "navigate|click|type|screenshot|extract", "url", "selector", "text"}`. It opens and closes a new session on every call, so a `click` in one call does not happen on the page loaded by a `navigate` in a previous call. For multi-step browsing use [`SessionToolkit`](#use-integrations-as-agent-tools), which keeps one session.
+
+## Use integrations as agent tools
+
+The E2B and Browserbase packages return `*tools.Tool` values and `*tools.Toolkit`s with JSON schemas, so they register directly:
+
+```go
+import (
+    "github.com/nuulab/goflow/pkg/agent"
+    "github.com/nuulab/goflow/pkg/integrations/browserbase"
+    "github.com/nuulab/goflow/pkg/integrations/e2b"
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+registry := tools.NewRegistry()
+
+// One-shot tools: a fresh sandbox / browser session per call.
+_ = registry.Register(e2b.NewGoFlowTool(e2bKey, "base"))           // "e2b_sandbox"
+_ = registry.Register(browserbase.NewGoFlowTool(bbKey, bbProject)) // "browserbase"
+// or as toolkits: e2b.Toolkit(e2bKey, "base").RegisterTo(registry)
+```
+
+For multi-step work, bind tools to a sandbox or browser session you own. State carries over between calls, and you close the resource when the run ends:
+
+```go
+sb, err := e2b.New(e2bKey).CreateSandbox(ctx, e2b.CreateSandboxOptions{Template: "base"})
+if err != nil {
+    log.Fatal(err)
+}
+defer sb.Kill(ctx)
+// e2b_run_code, e2b_write_file, e2b_read_file, e2b_list_files, e2b_install_package
+_ = e2b.SandboxToolkit(sb).RegisterTo(registry)
+
+session, err := browserbase.New(bbKey, bbProject).CreateSession(ctx, nil)
+if err != nil {
+    log.Fatal(err)
+}
+defer session.Close(ctx)
+// browser_navigate, browser_click, browser_type, browser_extract_text,
+// browser_extract_html, browser_screenshot (returns size + base64 PNG)
+_ = browserbase.SessionToolkit(session).RegisterTo(registry)
+
+a := agent.New(llm, registry)
+```
+
+| Function | Returns |
+| --- | --- |
+| `e2b.NewGoFlowTool(apiKey, template string) *tools.Tool` | `e2b_sandbox` |
+| `(*e2b.Tool).AsTool() *tools.Tool` | the same, from an existing `e2b.Tool` |
+| `e2b.NewToolWithClient(client *e2b.Client, template string) *e2b.Tool` | tool using your client |
+| `e2b.Toolkit(apiKey, template string) *tools.Toolkit` | toolkit with `e2b_sandbox` |
+| `e2b.SandboxToolkit(s *e2b.Sandbox) *tools.Toolkit` | five tools bound to `s` |
+| `browserbase.NewGoFlowTool(apiKey, projectID string) *tools.Tool` | `browserbase` |
+| `(*browserbase.Tool).AsTool() *tools.Tool` | the same, from an existing `browserbase.Tool` |
+| `browserbase.NewToolWithClient(client *browserbase.Client) *browserbase.Tool` | tool using your client |
+| `browserbase.Toolkit(apiKey, projectID string) *tools.Toolkit` | toolkit with `browserbase` |
+| `browserbase.SessionToolkit(s *browserbase.Session) *tools.Toolkit` | six tools bound to `s` |
+
+`e2b_install_package` rejects package names containing shell metacharacters. The [agent](/docs/guide/agents) passes the model's JSON `action_input` straight to each tool. For MCP tools, see [MCP servers](#mcp-servers).
+
+## Next
+
+<Cards>
+  <Card title="Tools" href="/docs/guide/tools" description="Registries, toolkits and sandboxing." />
+  <Card title="Connect" href="/docs/guide/connect" description="Managed third-party connectors and tokens." />
+  <Card title="Workspace" href="/docs/guide/workspace" description="Filesystem-first durable agents with connectors." />
+  <Card title="Agents" href="/docs/guide/agents" description="Give the adapted tools to an agent." />
+</Cards>

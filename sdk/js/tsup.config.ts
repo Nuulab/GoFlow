@@ -1,10 +1,12 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/index.ts'],
+  entry: ['src/index.ts', 'src/ui.ts'],
   format: ['cjs', 'esm'],
   dts: true,
-  splitting: false,
+  // Share one copy of the UI classes between the `.` and `/ui` entries (ESM and CJS),
+  // so `instanceof ChatSession` works no matter which entry created the instance.
+  splitting: true,
   sourcemap: true,
   clean: true,
   minify: false,

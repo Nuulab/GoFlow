@@ -1,5 +1,18 @@
 {
   "title": "CLI",
-  "icon": "Terminal",
-  "pages": ["index", "agent", "jobs", "workflows"]
+  "description": "The goflow command-line tool",
+  "icon": "SquareTerminal",
+  "root": true,
+  "pages": [
+    "index",
+    "agent",
+    "jobs",
+    "workflows",
+    "connect",
+    "workspace",
+    "mcp",
+    "tools",
+    "ops",
+    "service"
+  ]
 }

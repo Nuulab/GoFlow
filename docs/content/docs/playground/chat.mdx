@@ -1,0 +1,36 @@
+---
+title: AI Chat
+description: Stream a conversation through POST /api/ai/stream and copy the equivalent ChatSession code for your framework.
+icon: MessagesSquare
+full: true
+---
+
+This is the same request `ChatSession` makes in `'ai'` mode: the full message history goes to `POST /api/ai/stream`, and the reply streams back as Server-Sent Events.
+
+<ChatPlayground />
+
+## How streaming works
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant UI as Browser (ChatSession)
+  participant API as GoFlow server
+  participant GW as Gateway / LLM
+  UI->>API: POST /api/ai/stream {model, system, messages}
+  API->>GW: ai.StreamText(...)
+  loop every token
+    GW-->>API: delta
+    API-->>UI: data: {"type":"text-delta","text":"…"}
+  end
+  API-->>UI: data: {"type":"result","text":"…","usage":{…}}`}
+/>
+
+- The `model` field accepts `provider/model` specs when the server has an AI Gateway, for example `anthropic/claude-sonnet-4-5`.
+- **Stop** aborts the `fetch`. On the server, the request context is cancelled.
+- The final `result` frame carries token usage, shown under the input.
+
+<Cards>
+  <Card title="UI primitives" href="/docs/sdk/ui" description="ChatSession and PlatformMonitor reference." />
+  <Card title="Streaming" href="/docs/sdk/streaming" description="Every streaming surface in the SDK." />
+  <Card title="AI SDK (Go)" href="/docs/guide/ai-sdk" description="GenerateText, StreamText and tool calling in Go." />
+</Cards>

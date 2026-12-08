@@ -8,6 +8,7 @@ import (
 
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/tools"
+	"github.com/nuulab/goflow/pkg/trace"
 )
 
 // Supervisor orchestrates multiple specialized agents.
@@ -184,7 +185,18 @@ func (s *Supervisor) CreateAgent(name string, registry *tools.Registry, opts ...
 }
 
 // Run executes a task by routing to the appropriate agent.
-func (s *Supervisor) Run(ctx context.Context, task string) (*SupervisorResult, error) {
+func (s *Supervisor) Run(ctx context.Context, task string) (res *SupervisorResult, err error) {
+	names := make([]string, 0, len(s.agents))
+	for name := range s.agents {
+		names = append(names, name)
+	}
+	ctx, span := startGroupSpan(ctx, "supervisor", names, task)
+	defer func() {
+		if res != nil {
+			span.SetOutput(res.Output)
+		}
+		span.End(err)
+	}()
 	result := &SupervisorResult{
 		Delegations: make([]Delegation, 0),
 	}
@@ -204,6 +216,8 @@ func (s *Supervisor) Run(ctx context.Context, task string) (*SupervisorResult, e
 	if err != nil {
 		return nil, fmt.Errorf("routing failed: %w", err)
 	}
+	span.SetAttr("routed_to", agentName)
+	span.AddEvent("route", map[string]any{"agent": agentName, "router": fmt.Sprintf("%T", s.router)})
 
 	agent, ok := s.agents[agentName]
 	if !ok {
@@ -212,7 +226,7 @@ func (s *Supervisor) Run(ctx context.Context, task string) (*SupervisorResult, e
 
 	// Execute
 	agentResult, err := agent.Run(ctx, task)
-	
+
 	result.Delegations = append(result.Delegations, Delegation{
 		Agent:  agentName,
 		Task:   task,
@@ -266,6 +280,12 @@ func (t *Team) AddAgent(name string, agent *Agent) *Team {
 
 // RunAll executes the task on all agents in parallel.
 func (t *Team) RunAll(ctx context.Context, task string) map[string]*RunResult {
+	names := make([]string, 0, len(t.agents))
+	for n := range t.agents {
+		names = append(names, n)
+	}
+	ctx, span := startGroupSpan(ctx, "team", names, task)
+	defer span.End(nil)
 	results := make(map[string]*RunResult)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -287,6 +307,8 @@ func (t *Team) RunAll(ctx context.Context, task string) map[string]*RunResult {
 
 // RunSelected executes the task on selected agents.
 func (t *Team) RunSelected(ctx context.Context, task string, names ...string) map[string]*RunResult {
+	ctx, span := startGroupSpan(ctx, "team", names, task)
+	defer span.End(nil)
 	results := make(map[string]*RunResult)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -327,11 +349,19 @@ func (p *Pipeline) Add(agent *Agent) *Pipeline {
 }
 
 // Run executes agents in sequence.
-func (p *Pipeline) Run(ctx context.Context, task string) (*RunResult, error) {
+func (p *Pipeline) Run(ctx context.Context, task string) (_ *RunResult, err error) {
+	stages := make([]string, len(p.agents))
+	for i, a := range p.agents {
+		stages[i] = a.ID()
+	}
+	ctx, span := startGroupSpan(ctx, "pipeline", nil, task)
+	span.SetAttr("stages", stages)
+	defer func() { span.End(err) }()
 	currentTask := task
 	var lastResult *RunResult
 
 	for i, agent := range p.agents {
+		span.AddEvent("stage", map[string]any{"index": i, trace.AttrAgentID: agent.ID()})
 		result, err := agent.Run(ctx, currentTask)
 		if err != nil {
 			return result, fmt.Errorf("agent %d failed: %w", i, err)

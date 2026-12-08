@@ -1,205 +1,148 @@
 ---
 title: JavaScript SDK
-description: TypeScript/JavaScript client for GoFlow with streaming, workflows, and queues.
-icon: Code
+description: A zero-dependency TypeScript client for every GoFlow HTTP, SSE, and WebSocket API, usable from any JavaScript runtime or framework.
+icon: Braces
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
-import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
+`@nuulab/goflow` wraps the GoFlow server's REST, Server-Sent Events, and WebSocket APIs in one typed client. It has no runtime dependencies. It runs anywhere that has `fetch`, and it ships framework-agnostic reactive stores for chat UIs and dashboards.
+
+The package has two entry points:
+
+| Import | Contents |
+| --- | --- |
+| `@nuulab/goflow` | `GoFlowClient` (also the default export), every controller class, all request/response types, `cosineSimilarity`, and a re-export of everything in `/ui` |
+| `@nuulab/goflow/ui` | `ChatSession`, `PlatformMonitor`, `createChat`, `createMonitor`, and the `ReactiveStore`, `ChatState`, `MonitorState`, `UIMessage` types |
+
+Both entry points ship ESM (`.mjs`) and CommonJS (`.js`) builds with `.d.ts` typings, and the package is marked `sideEffects: false`.
+
+## Install
+
+The package is published to the GitHub Packages npm registry. Point the `@nuulab` scope at it once per project:
+
+```bash title=".npmrc"
+@nuulab:registry=https://npm.pkg.github.com
+```
 
 <Callout type="info">
-  **Package Name:** `@goflow/client`  
-  **TypeScript Support:** Full type definitions included
+  GitHub Packages requires an authenticated npm client even for public packages. Add `//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}` to your user-level `~/.npmrc` or CI environment.
 </Callout>
 
-## Installation
-
-<Tabs items={['npm', 'bun', 'pnpm', 'yarn']}>
+<Tabs items={['npm', 'pnpm', 'yarn', 'bun']}>
   <Tab value="npm">
 ```bash
-npm install @goflow/client
-```
-  </Tab>
-  <Tab value="bun">
-```bash
-bun add @goflow/client
+npm install @nuulab/goflow
 ```
   </Tab>
   <Tab value="pnpm">
 ```bash
-pnpm add @goflow/client
+pnpm add @nuulab/goflow
 ```
   </Tab>
   <Tab value="yarn">
 ```bash
-yarn add @goflow/client
+yarn add @nuulab/goflow
+```
+  </Tab>
+  <Tab value="bun">
+```bash
+bun add @nuulab/goflow
 ```
   </Tab>
 </Tabs>
 
-## Quick Start
+Requires Node.js 18 or later (`engines.node >= 18`). TypeScript is an optional peer dependency (`>= 4.7`).
 
-```typescript title="Connect and run an agent"
-import { GoFlowClient } from '@goflow/client'
+The SDK talks to a running GoFlow server. Start one with `goflow server` (see [Getting started](/docs/guide/getting-started)). When the server sets `GOFLOW_API_KEY`, pass the same key as `apiKey`; the client sends it as `Authorization: Bearer <key>` and adds `token=<key>` to the WebSocket URL.
 
-const client = new GoFlowClient('http://localhost:8080')
+## Quick start
 
-// Run an AI agent with a task
-const result = await client.agent('assistant').run('What is 2+2?')
-console.log(result.output) // "4"
-```
+Start a GoFlow server (see [Getting started](/docs/guide/getting-started)). It listens on `http://localhost:8080` by default. Then:
 
-## Client API
+```ts title="quickstart.ts"
+import { GoFlowClient } from '@nuulab/goflow';
 
-The `GoFlowClient` is the main entry point for interacting with GoFlow.
+const client = new GoFlowClient({
+  baseUrl: 'http://localhost:8080',
+  apiKey: process.env.GOFLOW_API_KEY, // optional, sent as a Bearer token
+  autoConnect: false,                 // HTTP only, no WebSocket
+});
 
-```typescript title="GoFlowClient"
-class GoFlowClient {
-  constructor(baseUrl: string, options?: ClientOptions)
-  
-  // Controllers
-  agent(name: string): AgentController
-  workflow(id: string): WorkflowController
-  get queue(): QueueController
-  
-  // Real-time connection
-  connect(): void
-  disconnect(): void
-  on(event: string, callback: (data: any) => void): void
-}
-```
+// 1. One-shot generation
+const { text } = await client.ai.generateText({
+  model: 'openai/gpt-4o',
+  prompt: 'Explain durable workflows in two sentences.',
+});
+console.log(text);
 
-## Agent Controller
-
-Run AI agents and receive results or stream tokens.
-
-<Tabs items={['Basic Usage', 'Streaming']}>
-  <Tab value="Basic Usage">
-```typescript
-const result = await client.agent('assistant').run('Analyze this data')
-
-console.log(result.output)      // Final response
-console.log(result.tool_calls)  // Tools that were used
-console.log(result.duration)    // Execution time in ms
-```
-  </Tab>
-  <Tab value="Streaming">
-```typescript
-const stream = client.agent('assistant').runStream('Write a poem')
-
-for await (const event of stream) {
-  switch (event.type) {
-    case 'token':
-      process.stdout.write(event.content)
-      break
-    case 'tool_start':
-      console.log('Using tool:', event.toolCall.name)
-      break
-    case 'done':
-      console.log('\nComplete!')
-      break
-  }
-}
-```
-  </Tab>
-</Tabs>
-
-### Types
-
-```typescript title="Agent Types"
-interface RunResult {
-  output: string
-  steps: Step[]
-  tool_calls: ToolCall[]
-  duration: number
+// 2. Streamed generation
+for await (const part of client.ai.streamText({ prompt: 'Write a haiku about queues.' })) {
+  if (part.type === 'text-delta' && part.text) process.stdout.write(part.text);
 }
 
-interface StreamEvent {
-  type: 'token' | 'step' | 'tool_start' | 'tool_end' | 'done' | 'error'
-  content?: string
-  step?: Step
-  toolCall?: ToolCall
-  error?: string
-}
+// 3. Run a server-side agent (created on first use)
+const result = await client.agent('support').run('Summarize ticket #4821');
+console.log(result.output, result.iterations);
 ```
 
-## Workflow Controller
+Try it without installing anything:
 
-Start and manage durable workflow executions.
+<SdkPlayground />
 
-```typescript title="Workflow Operations"
-// Start a workflow with input
-const { id } = await client.workflow('order-process').start({
-  orderId: 12345,
-  items: ['item-a', 'item-b']
-})
+## Capability map
 
-// Check status
-const status = await client.workflow(id).status()
-console.log(status.state)  // 'running' | 'paused' | 'completed' | 'failed'
+<Cards>
+  <Card title="Client" href="/docs/sdk/client" description="Configuration, auth, custom fetch/WebSocket, events, errors, and cancellation." />
+  <Card title="Frameworks" href="/docs/sdk/frameworks" description="React, Next.js, Vue, Svelte, Solid, Angular, Astro, Remix, and server runtimes." />
+  <Card title="AI and Gateway" href="/docs/sdk/ai" description="generateText, generateObject, streamText, embeddings, and provider routing." />
+  <Card title="Streaming" href="/docs/sdk/streaming" description="Agent, AI, and workflow SSE streams with AbortSignal cancellation." />
+  <Card title="UI stores" href="/docs/sdk/ui" description="ChatSession and PlatformMonitor reactive stores from @nuulab/goflow/ui." />
+  <Card title="Workflows" href="/docs/sdk/workflows" description="Start, pause, resume, signal, and stream runs. Resume durable hooks and webhooks." />
+  <Card title="Queues" href="/docs/sdk/queues" description="Jobs, dead-letter queue, event feed, settings, and pub/sub channels." />
+  <Card title="Platform" href="/docs/sdk/platform" description="Agents, Connect integrations, and durable Workspace sessions and memory." />
+</Cards>
 
-// Pause and resume
-await client.workflow(id).pause()
-await client.workflow(id).resume()
+### Client surface at a glance
 
-// Send a signal
-await client.workflow(id).signal('approval', { approved: true })
-```
+| Accessor | Methods | Page |
+| --- | --- | --- |
+| `client.ai` | `generateText`, `generateObject`, `streamText`, `embed`, `embedMany`, `cosineSimilarity` | [AI](/docs/sdk/ai) |
+| `client.gateway` | `stats`, `providers`, `generate` | [AI](/docs/sdk/ai#gateway) |
+| `client.agent(id)` | `run`, `runStream`, `status`, `stop`, `reset`, `delete`, `onStep`, `onToolCall`, `onComplete` | [Platform](/docs/sdk/platform#agents) |
+| `client.listAgents`, `client.createAgent` | | [Platform](/docs/sdk/platform#agents) |
+| `client.connectors` | `discover`, `list`, `create`, `get`, `delete`, `install`, `listInstallations`, `attach`, `detach`, `listLinks`, `getToken`, `listTriggers`, `registerTrigger`, `dispatchTrigger` | [Platform](/docs/sdk/platform#connect) |
+| `client.workspace` | `run`, `listSessions`, `getSession`, `listSkills`, `recallMemory`, `saveMemory`, `removeMemory` | [Platform](/docs/sdk/platform#workspace) |
+| `client.workflow(id)` | `start`, `status`, `pause`, `resume`, `signal`, `resumeHook`, `stream` | [Workflows](/docs/sdk/workflows) |
+| `client.listWorkflows`, `client.resumeWorkflowHook`, `client.triggerWorkflowWebhook` | | [Workflows](/docs/sdk/workflows) |
+| `client.queue` | `enqueue`, `get`, `list`, `retry`, `stats` | [Queues](/docs/sdk/queues) |
+| `client.dlq` | `list`, `retry`, `retryAll`, `purge` | [Queues](/docs/sdk/queues#dead-letter-queue) |
+| `client.events` | `list` | [Queues](/docs/sdk/queues#event-feed) |
+| `client.settings` | `get`, `update` | [Queues](/docs/sdk/queues#settings) |
+| `client.channel(name)` | `subscribe`, `publish`, `dispose` | [Queues](/docs/sdk/queues#channels) |
+| `client.createChat`, `client.createMonitor` | | [UI stores](/docs/sdk/ui) |
+| `client` | `connect`, `disconnect`, `on`, `off`, `once`, `subscribe`, `unsubscribe`, `publish` | [Client](/docs/sdk/client) |
 
-## Queue Controller
+## Runtime support
 
-Enqueue and manage background jobs.
+The client needs `fetch`, `ReadableStream`, and `TextDecoder` for HTTP and streaming. A WebSocket implementation is needed only for real-time events. The constructor connects only when it finds both a WebSocket constructor and a resolvable WebSocket URL, so importing the SDK in an SSR or edge context never throws.
 
-```typescript title="Queue Operations"
-// Enqueue a job
-const job = await client.queue.enqueue('send_email', {
-  to: 'user@example.com',
-  subject: 'Welcome!'
-})
+| Runtime | HTTP and SSE | WebSocket events | Notes |
+| --- | --- | --- | --- |
+| Node.js 22+ | Yes | Yes (global `WebSocket`) | |
+| Node.js 18–21 | Yes | Pass `WebSocket` (for example from the `ws` package) | Without it, auto-connect is skipped silently and `connect()` throws |
+| Bun | Yes | Yes | |
+| Deno | Yes | Yes | Import with an `npm:@nuulab/goflow` specifier |
+| Edge (Vercel, Cloudflare Workers, Netlify) | Yes | Set `autoConnect: false` | Use for request-scoped HTTP and SSE proxying |
+| Browsers | Yes | Yes | Cross-origin calls need the origin listed in the server's `allowed_origins` setting |
+| SSR (Next.js, Nuxt, SvelteKit, Astro, Remix) | Yes | Skipped on the server | Pass the framework's `fetch` and set `autoConnect: false` for server-side instances |
 
-// Get job status
-const status = await client.queue.get(job.id)
+The build targets ES2020.
 
-// List jobs
-const jobs = await client.queue.list({ status: 'pending', limit: 10 })
+<Callout type="warn">
+  The GoFlow server does not validate `apiKey` itself. The SDK sends it as `Authorization: Bearer <key>` for an authenticating reverse proxy or gateway in front of GoFlow. Never put a privileged key in browser code. Proxy through your own backend instead (see [Frameworks](/docs/sdk/frameworks#nextjs)).
+</Callout>
 
-// Retry a failed job
-await client.queue.retry(job.id)
-```
+## Next steps
 
-## Real-time Events
-
-Subscribe to WebSocket events for live updates.
-
-```typescript title="Event Subscription"
-client.connect()
-
-client.on('job.completed', (event) => {
-  console.log('✓ Job completed:', event.job_id)
-})
-
-client.on('workflow.step', (event) => {
-  console.log('Workflow advanced to:', event.state)
-})
-
-client.on('agent.token', (event) => {
-  process.stdout.write(event.token)
-})
-
-// Don't forget to disconnect when done
-client.disconnect()
-```
-
-## Error Handling
-
-```typescript title="Error Handling"
-try {
-  const result = await client.agent('assistant').run('Do something')
-} catch (error) {
-  if (error instanceof GoFlowError) {
-    console.error('GoFlow error:', error.code, error.message)
-  } else {
-    throw error
-  }
-}
-```
+- [Configure the client](/docs/sdk/client)
+- [Wire it into your framework](/docs/sdk/frameworks)
+- [REST API reference](/docs/api/rest) for the endpoints each method calls

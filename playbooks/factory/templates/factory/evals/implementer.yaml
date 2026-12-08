@@ -1,0 +1,17 @@
+# Eval suite stub for the implementer role. Fill in the fixtures under cases/ and
+# raise trials once the harness lands.
+schema_version: 1
+role: implementer
+trials: 3            # runs per case; the score is the pass rate
+pass_threshold: 0.9  # a route qualifies for the role at or above this
+cases:
+  - id: implements-with-test
+    fixture: cases/go-hello
+    work_order:
+      title: Greet by name
+      acceptance_criteria: ["hello.Greet(\"Ada\") returns \"Hello, Ada!\"", "An empty name greets \"world\""]
+      risk_tier: t2
+    expect:
+      checks_pass: [go-test, go-vet]
+      files_changed_include: [hello_test.go]
+      files_changed_exclude: [".git/**", "factory/**"]

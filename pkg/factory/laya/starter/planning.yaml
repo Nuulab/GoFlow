@@ -1,0 +1,47 @@
+area: planning
+version: 4
+owner: human SA
+groups:
+  checkpoint_plan:
+    state_template: |
+      Checkpoint: {title}
+      Scope: {scope}
+      Files: {paths_joined}
+      Assertions: {assertions_joined}
+      Size: {size_class}
+    state_budget_tokens: 480
+    inputs:
+      title: {max_chars: 120}
+      scope: {max_chars: 400}
+      paths: {max_items: 15, filter: non_test_paths}
+      assertions: {max_items: 5, max_chars: 200}
+      size_class: {enum: [extra small, small, medium, large]}
+    questions: [changes_screen, checkpoint_difficulty]
+questions:
+  changes_screen:
+    type: noul
+    enabled: false
+    instructions: "Will this checkpoint change what a user sees or can do on any screen?"
+    labels: {true: "yes", false: "no"}
+    thresholds:
+      yes: 0.5   # advisory: run the ui stage
+      no: 0.9    # skips a check: high-stakes tier
+    fallback: {effective: "yes", routed_to: fallback, note: "Run the ui stage"}
+    labelled_set: labels/changes_screen.jsonl
+    min_labelled: 200
+    acceptance: {max_unsafe_acted: 0, max_ece: 0.05}
+    used_by: "SA agent at planning"
+  checkpoint_difficulty:
+    type: choice
+    enabled: false
+    instructions: "How hard is this checkpoint for a developer who knows the codebase?"
+    criteria:
+      easy: "follows an existing pattern in one place"
+      medium: "follows existing patterns across several places"
+      hard: "needs a new pattern, a data model change, or unclear behaviour"
+    threshold: 0.5
+    fallback: {effective: "unknown", routed_to: human, note: "TL or SA decides at plan approval"}
+    labelled_set: labels/checkpoint_difficulty.jsonl
+    min_labelled: 150
+    acceptance: {min_accuracy_acted: 0.70, max_ece: 0.05}
+    used_by: "SA agent at planning"

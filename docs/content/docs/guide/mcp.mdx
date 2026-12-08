@@ -1,0 +1,241 @@
+---
+title: MCP
+description: Connect Claude, ChatGPT/OpenAI, Cursor and Codex to GoFlow, aggregate other MCP servers, and build your own MCP servers in Go.
+icon: Cable
+---
+
+GoFlow speaks the [Model Context Protocol](https://modelcontextprotocol.io) in three directions, all built on the official MCP Go SDK:
+
+<Cards>
+  <Card title="Serve GoFlow to AI clients" href="#connect-an-ai-client" description="Claude, OpenAI, Cursor and Codex drive agents, workflows, queues and AI through MCP." />
+  <Card title="Aggregate MCP servers" href="#aggregate-other-mcp-servers" description="Attach GitHub, Slack, Graphiti or any MCP server; agents and clients see one tool API." />
+  <Card title="Build MCP servers" href="#build-your-own-mcp-server" description="Typed tools in a few lines, served over stdio or Streamable HTTP." />
+</Cards>
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Clients
+    C1["Claude Desktop / Code"]
+    C2["OpenAI Responses API"]
+    C3["Cursor · Codex"]
+  end
+  subgraph GoFlow
+    GW["MCP gateway<br/>search · describe · call_tools · run_code"]
+    HUB["Tool hub (/api/tools)"]
+    P1["goflow: agents, AI, workflows, queues"]
+    P2["custom: HTTP + script tools"]
+    P3["upstream MCP servers"]
+  end
+  C1 -- stdio --> GW
+  C2 -- Streamable HTTP --> GW
+  C3 -- stdio/HTTP --> GW
+  GW --> HUB
+  HUB --> P1 & P2 & P3
+  P3 --> U1["GitHub MCP"] & U2["Graphiti MCP"] & U3["your servers"]`}
+/>
+
+## Gateway mode: why the MCP server talks to a tool API
+
+Classic MCP servers register every tool directly. Each tool's schema is sent to the model on every turn, and each call is a separate model round trip that pastes the raw result back into context. With dozens of tools and multi-step tasks, most of the tokens go to schemas and intermediate data.
+
+GoFlow's default **gateway mode** puts a tool API (the [tool hub](/docs/guide/tool-hub)) between the MCP server and the tools, and exposes four meta-tools instead:
+
+| Tool | What it does |
+| --- | --- |
+| `search_tools` | Keyword search over every tool; returns one-line summaries and argument names. |
+| `describe_tools` | Full JSON schemas, only for the tools the model is about to call. |
+| `call_tools` | Many calls in **one** request. Independent calls run in parallel, `$ref` chains outputs into inputs, and `select` returns only the fields the model needs. |
+| `run_code` | JavaScript in a sandbox for loops, filters and joins across tool results. Only the final value comes back. |
+
+The model's schema cost stays constant no matter how many tools sit behind the hub, and a five-call task becomes one round trip whose output is trimmed to what was asked for. This is the same "code mode / programmatic tool calling" pattern popularized for large tool catalogs. Prefer **direct mode** (one MCP tool per hub tool) when you only have a handful of tools.
+
+## Connect an AI client
+
+<Steps>
+<Step>
+### Run GoFlow
+
+```bash title="terminal"
+export OPENAI_API_KEY=sk-...        # or ANTHROPIC_API_KEY / GEMINI_API_KEY
+export GOFLOW_API_KEY=$(openssl rand -hex 24)
+goflow server --port 8080   # or: go run ./cmd/server -port 8080
+```
+
+The server serves MCP at `http://localhost:8080/mcp` (Streamable HTTP, gateway mode). `GOFLOW_API_KEY` protects it and the REST API with a bearer token.
+</Step>
+<Step>
+### Add it to your client
+
+<Tabs items={['Claude Code', 'Claude Desktop', 'Cursor', 'Codex', 'OpenAI API']}>
+<Tab value="Claude Code">
+```bash
+# Local stdio bridge (talks to your GoFlow server's REST API)
+claude mcp add goflow -e GOFLOW_URL=http://localhost:8080 -e GOFLOW_API_KEY=$GOFLOW_API_KEY -- goflow mcp serve
+
+# …or connect straight to the HTTP endpoint
+claude mcp add --transport http goflow http://localhost:8080/mcp --header "Authorization: Bearer $GOFLOW_API_KEY"
+```
+</Tab>
+<Tab value="Claude Desktop">
+```json title="claude_desktop_config.json"
+{
+  "mcpServers": {
+    "goflow": {
+      "command": "goflow",
+      "args": ["mcp", "serve"],
+      "env": { "GOFLOW_URL": "http://localhost:8080", "GOFLOW_API_KEY": "…" }
+    }
+  }
+}
+```
+</Tab>
+<Tab value="Cursor">
+```json title=".cursor/mcp.json"
+{
+  "mcpServers": {
+    "goflow": {
+      "url": "http://localhost:8080/mcp",
+      "headers": { "Authorization": "Bearer …" }
+    }
+  }
+}
+```
+</Tab>
+<Tab value="Codex">
+```toml title="~/.codex/config.toml"
+[mcp_servers.goflow]
+command = "goflow"
+args = ["mcp", "serve"]
+env = { GOFLOW_URL = "http://localhost:8080", GOFLOW_API_KEY = "…" }
+```
+</Tab>
+<Tab value="OpenAI API">
+Remote MCP needs a public HTTPS URL for your GoFlow server.
+
+```ts title="openai.ts"
+const response = await openai.responses.create({
+  model: 'gpt-6.2-sol',
+  tools: [{
+    type: 'mcp',
+    server_label: 'goflow',
+    server_url: 'https://goflow.example.com/mcp',
+    headers: { Authorization: `Bearer ${process.env.GOFLOW_API_KEY}` },
+    require_approval: 'never',
+  }],
+  input: 'How many jobs failed in the last hour? Retry them.',
+});
+```
+</Tab>
+</Tabs>
+
+`goflow mcp config <claude|cursor|codex|openai>` prints these snippets with your URL filled in.
+</Step>
+<Step>
+### Ask for something
+
+> "Start the `refund` workflow for order 42, then tell me what the queue looks like."
+
+The model calls `search_tools("refund workflow queue")`, then a single `call_tools` with `goflow.workflow_start` and `goflow.queue_stats` running in parallel.
+</Step>
+</Steps>
+
+### What the `goflow` source exposes
+
+Agents (`agents_list`, `agent_create`, `agent_run`, `agent_status`, `agent_stop`), AI (`ai_generate`, `ai_embed`, `gateway_providers`), workflows (`workflows_list`, `workflow_start`, `workflow_status`, `workflow_signal`, `workflow_resume_hook`), queues (`queue_stats`, `queue_enqueue`, `jobs_list`, `job_get`, `job_retry`, `dlq_list`, `dlq_retry`, `events_list`), Connect (`connect_discover`, `connectors_list`) and workspace (`workspace_run`, `workspace_memory_recall`, `workspace_memory_save`). Pass `--read-only` to `goflow mcp serve` to hide everything that changes state.
+
+## Aggregate other MCP servers
+
+Attach any MCP server, local or remote. Its tools join the hub under the server's name, become searchable through the gateway, and can be imported into agents.
+
+<Tabs items={['CLI', 'REST', 'Go']}>
+<Tab value="CLI">
+```bash
+goflow mcp add github --command npx --args -y,@modelcontextprotocol/server-github --env GITHUB_TOKEN=$GITHUB_TOKEN
+goflow mcp add docs --url https://mcp.example.com/mcp --header "Authorization=Bearer $TOKEN"
+goflow mcp list
+goflow mcp remove docs
+```
+</Tab>
+<Tab value="REST">
+```bash
+curl -X POST http://localhost:8080/api/mcp/servers \
+  -H "Authorization: Bearer $GOFLOW_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"github","command":"npx","args":["-y","@modelcontextprotocol/server-github"],"env":{"GITHUB_TOKEN":"…"}}'
+```
+</Tab>
+<Tab value="Go">
+```go title="agent_with_mcp.go"
+gh, err := mcp.Connect(ctx, mcp.ServerConfig{
+	Name:    "github",
+	Command: "npx",
+	Args:    []string{"-y", "@modelcontextprotocol/server-github"},
+	Env:     map[string]string{"GITHUB_TOKEN": os.Getenv("GITHUB_TOKEN")},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer gh.Close()
+
+registry := tools.BuiltinTools()
+if err := gh.RegisterTools(ctx, registry, "github_"); err != nil { // github_search_issues, ...
+	log.Fatal(err)
+}
+a := agent.New(llm, registry)
+```
+</Tab>
+</Tabs>
+
+Servers added at runtime are saved to `.goflow/mcp.json` (mode `0600`, because configs can contain tokens) and reconnected on restart. The file also accepts the Claude-style `{"mcpServers": {...}}` shape, so you can reuse an existing config. API responses redact `env` and `headers` values.
+
+<Callout type="idea" title="Graphiti knowledge-graph memory">
+  Graphiti ships an MCP server. Attach it with `goflow mcp add graphiti --url http://localhost:8000/mcp/` and its temporal knowledge-graph tools appear next to GoFlow's own [memory](/docs/guide/memory).
+</Callout>
+
+## Build your own MCP server
+
+`goflow mcp new` scaffolds a server with typed tools, tests, a Dockerfile and client configs:
+
+```bash
+goflow mcp new weather-mcp && cd weather-mcp
+go mod tidy && go test ./...
+go run .            # stdio
+go run . -http :3333  # http://localhost:3333/mcp
+```
+
+Tools are plain functions. Input and output schemas are inferred from struct tags, arguments are validated, and results are returned as structured content:
+
+```go title="tools.go"
+type forecastIn struct {
+	City string `json:"city" jsonschema:"city name"`
+	Days int    `json:"days,omitempty" jsonschema:"1-7, default 3"`
+}
+
+type forecastOut struct {
+	City  string    `json:"city"`
+	Highs []float64 `json:"highs_c"`
+}
+
+srv := mcp.NewServer("weather", "1.0.0", &mcp.ServerOptions{Instructions: "Weather data."})
+mcp.AddTool(srv, "forecast", "Daily high temperatures for a city",
+	func(ctx context.Context, in forecastIn) (forecastOut, error) {
+		return lookup(ctx, in.City, in.Days)
+	}, mcp.ReadOnly())
+
+srv.ServeStdio(ctx)                                          // local clients
+http.Handle("/mcp", srv.Handler(&mcp.HTTPOptions{BearerToken: token})) // remote clients
+```
+
+You can also expose an existing GoFlow registry (`srv.AddRegistry(registry)`), or any tool hub through the gateway (`mcp.NewGatewayServer(hub, codemode.New(hub, codemode.Options{}), nil)`).
+
+## Security
+
+- **Authentication.** Set `GOFLOW_API_KEY` (or `--api-key`). `/mcp`, `/api/tools`, `/api/mcp` and the REST API then require `Authorization: Bearer <key>`. Standalone servers use `HTTPOptions.BearerToken`.
+- **Least privilege.** `goflow mcp serve --read-only` exposes only read-only tools. Custom-tool management is off unless you pass `--manage-tools`.
+- **Sandboxing.** `run_code` and script tools run in an isolated JavaScript VM with no filesystem, network or timers, a call budget and a timeout. HTTP custom tools can't reach private networks and can only read allow-listed environment variables. See [Tool hub](/docs/guide/tool-hub#guardrails).
+- **Local transport safety.** The HTTP transport rejects DNS-rebinding requests to localhost by default.
+
+<Cards>
+  <Card title="Tool hub & code mode" href="/docs/guide/tool-hub" description="Batch syntax, code mode API and custom tools." />
+  <Card title="MCP reference" href="/docs/api/mcp" description="pkg/mcp, toolhub, codemode, customtools, platform." />
+  <Card title="CLI: goflow mcp" href="/docs/cli/mcp" description="serve, new, add, list, config, tools." />
+</Cards>

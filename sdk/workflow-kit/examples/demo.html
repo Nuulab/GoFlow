@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Workflow Kit demo</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <style>
+      :root { color-scheme: light dark; --bg: #fafafa; --fg: #09090b; --muted: #71717a; --line: #e4e4e7; }
+      @media (prefers-color-scheme: dark) { :root { --bg: #09090b; --fg: #fafafa; --muted: #a1a1aa; --line: #26262b; } }
+      :root[data-theme='light'] { --bg: #fafafa; --fg: #09090b; --muted: #71717a; --line: #e4e4e7; color-scheme: light; }
+      :root[data-theme='dark'] { --bg: #09090b; --fg: #fafafa; --muted: #a1a1aa; --line: #26262b; color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 14px/1.5 Geist, ui-sans-serif, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+      header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+      header b { font-size: 15px; }
+      header .sp { flex: 1; }
+      nav button, header select { height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+      nav button[aria-current='page'] { background: var(--fg); color: var(--bg); }
+      main { padding: 16px; }
+      .hint { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+      goflow-workflow-editor, goflow-workflow-runs, goflow-workflow-list { --gf-height: calc(100vh - 120px); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <b>Acme · Automations</b>
+      <nav>
+        <button data-view="list" aria-current="page">Workflows</button>
+        <button data-view="editor">Editor</button>
+        <button data-view="runs">Runs</button>
+      </nav>
+      <span class="sp"></span>
+      <label>Theme <select id="theme"><option value="auto">Auto</option><option>light</option><option>dark</option></select></label>
+    </header>
+    <main>
+      <p class="hint" id="status">Connecting…</p>
+      <div id="view"></div>
+    </main>
+    <script type="module">
+      import { KitClient, sharedMock } from '/dist/workflow-kit.js';
+
+      const params = new URLSearchParams(location.search);
+      const mock = params.has('mock');
+      const view = document.getElementById('view');
+      const status = document.getElementById('status');
+      let workflowId = params.get('workflow') ?? '';
+
+      // The browser never sees the API key: it asks OUR backend for a tenant token.
+      let adapter = sharedMock();
+      if (!mock) {
+        try {
+          const first = await fetch('/token').then((r) => (r.ok ? r.json() : Promise.reject(new Error('token endpoint failed'))));
+          adapter = new KitClient({ baseUrl: first.goflow_url, token: first.token, getToken: async () => (await fetch('/token').then((r) => r.json())).token });
+          status.textContent = `Connected to ${first.goflow_url} as tenant “acme” with a 15-minute tenant token.`;
+        } catch (e) {
+          status.textContent = `No GoFlow server (${e.message}); using the in-memory demo.`;
+        }
+      } else status.textContent = 'Mock mode: everything runs in your browser.';
+
+      const theme = params.get('theme') ?? 'auto';
+      document.getElementById('theme').value = theme;
+      const applyTheme = (t) => {
+        document.documentElement.dataset.theme = t === 'auto' ? '' : t;
+        for (const el of view.children) el.setAttribute('theme', t);
+      };
+
+      function show(name) {
+        document.querySelectorAll('nav button').forEach((b) => b.setAttribute('aria-current', b.dataset.view === name ? 'page' : 'false'));
+        view.replaceChildren();
+        const el = document.createElement(`goflow-workflow-${name}`);
+        el.adapter = adapter;
+        if (workflowId && name !== 'list') el.setAttribute('workflow-id', workflowId);
+        el.addEventListener('goflow-open', (e) => {
+          e.preventDefault();
+          workflowId = e.detail.id;
+          show('editor');
+        });
+        el.addEventListener('goflow-save', (e) => (workflowId = e.detail.workflow.id));
+        view.append(el);
+        applyTheme(document.getElementById('theme').value);
+        history.replaceState(null, '', `?${new URLSearchParams({ ...Object.fromEntries(params), view: name, ...(workflowId ? { workflow: workflowId } : {}) })}`);
+      }
+      document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+      document.getElementById('theme').addEventListener('change', (e) => applyTheme(e.target.value));
+      show(params.get('view') ?? 'list');
+    </script>
+  </body>
+</html>

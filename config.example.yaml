@@ -1,46 +1,90 @@
-# GoFlow Configuration
-# Copy to config.yaml and customize
+# GoFlow configuration for the goflow CLI.
+#
+#   cp config.example.yaml goflow.yaml
+#
+# The CLI reads --config, else ./goflow.yaml (or .yml), else ~/.goflow/goflow.yaml.
+# ${VAR} and ${VAR:-default} are replaced with environment variables before
+# parsing ($${VAR} keeps a literal "${VAR}").
+#
+# Every key can also be set with an environment variable: GOFLOW_ + the key in
+# upper case with dots as underscores, e.g. api.url -> GOFLOW_API_URL,
+# server.port -> GOFLOW_SERVER_PORT. Precedence: flags > env > this file > defaults.
+# (The standalone cmd/server binary reads flags and env only.)
 
+# Client settings: goflow job/workflow/tools/mcp commands talk to this server.
+api:
+  url: "http://localhost:8080"   # --url, GOFLOW_API_URL or GOFLOW_URL
+  key: "${GOFLOW_API_KEY}"        # --api-key, GOFLOW_API_KEY. `goflow server` also requires it when set.
+  timeout: "60s"
+
+# goflow server
 server:
-  port: 8080
+  port: 8080                      # --port, GOFLOW_PORT
+  mode: "all"                     # all | api | worker | scheduler (--mode)
   cors:
     allowed_origins:
       - "*"
 
-# LLM Provider Configuration
+# Queue backend for goflow server/worker/scheduler. Leave redis empty for an
+# in-memory queue (single process, jobs lost on restart).
+queue:
+  redis: ""                       # e.g. "localhost:6379"; --redis, GOFLOW_REDIS
+  password: ""                    # GOFLOW_REDIS_PASSWORD
+  database: 0
+
+# goflow worker (and server in mode all)
+worker:
+  concurrency: 5                  # --concurrency
+
+# Default chat model for goflow agent and goflow server.
 llm:
-  provider: "openai"  # openai, anthropic, google
-  api_key: "${OPENAI_API_KEY}"
-  model: "gpt-4"
-  
-# Agent Settings
+  provider: ""                    # openai | anthropic (or claude) | gemini (or google).
+                                  # Empty: the first of OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY that is set.
+  api_key: ""                     # e.g. "${OPENAI_API_KEY}"; empty: the provider's environment variable
+  model: ""                       # empty: the provider default (OpenAI: gpt-6.2-sol)
+  base_url: ""                    # OpenAI- or Anthropic-compatible endpoint (also OPENAI_BASE_URL)
+
+# Agent defaults (goflow agent, API agents, agent_task jobs).
 agent:
   max_iterations: 10
   default_timeout: "5m"
   verbose: false
 
-# Cache/Queue (DragonflyDB or Redis)
-cache:
-  enabled: false
-  address: "localhost:6379"
-  password: ""
-  database: 0
-
-# Workflow Settings
+# Workflow runs persist to Redis when queue.redis is set.
 workflow:
   persistence: true
-  checkpoint_interval: "30s"
 
-# Cron Jobs (optional)
+# Cron schedules (goflow server in mode all, or goflow scheduler).
+# Built-in workflows: agent_task and ai_generate. Add your own with
+# app.RegisterWorkflow (see the CLI docs).
 cron:
   enabled: true
   jobs: []
-    # - id: "daily-sync"
-    #   workflow: "sync_workflow"
-    #   schedule: "@daily"
-    #   input: {}
+    # - id: "daily-summary"
+    #   workflow: "agent_task"
+    #   schedule: "@daily"            # cron syntax, @hourly/@daily/@weekly, or "@every 15m"
+    #   input:
+    #     task: "Summarize yesterday's failed jobs"
+    #     tools: ["web"]
 
-# Logging
-logging:
-  level: "info"  # debug, info, warn, error
-  format: "json" # json, text
+# MCP endpoint (/mcp), tool API (/api/tools) and MCP server management (/api/mcp).
+mcp:
+  enabled: true                   # --no-mcp
+  mode: "gateway"                 # gateway | direct (--mcp-mode)
+  manage_tools: false             # --mcp-manage-tools
+  allow_script_tools: false       # --mcp-allow-script-tools
+  read_only: false                # --mcp-read-only
+  code_mode: true                 # false = --no-code-mode
+  upstreams_file: ".goflow/mcp.json"
+  tools_file: ".goflow/tools.json"
+
+# Custom tool guardrails.
+tools:
+  allowed_env: []                 # env vars HTTP tools may read via {{env.NAME}} (--tools-allowed-env, GOFLOW_TOOLS_ALLOWED_ENV)
+  allow_private_network: false    # --tools-allow-private-network
+
+connect:
+  store: ".goflow/connect.json"
+
+workspace:
+  dir: "."

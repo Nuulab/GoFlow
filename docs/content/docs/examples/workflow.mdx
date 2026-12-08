@@ -1,0 +1,157 @@
+---
+title: Workflow
+description: An order-processing workflow with validation, retries, conditional human approval, compensation and parallel fulfilment.
+icon: GitBranch
+---
+
+This program runs entirely in memory: no Redis, no LLM. It starts a run, approves it from a goroutine (standing in for an HTTP handler), waits for the result and prints every step's output.
+
+<Mermaid
+  chart={`flowchart LR
+  v[validate] --> i[check_inventory<br/>retry x3, 10s timeout]
+  i --> c{total > 1000}
+  c -- yes --> a[manager_approval]
+  c -- no --> auto[auto_approve]
+  a --> ch[charge_card<br/>compensate: refund]
+  auto --> ch
+  ch --> p{{fulfill}}
+  p --> s[ship_order]
+  p --> e[send_confirmation]`}
+/>
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "time"
+
+    "github.com/nuulab/goflow/pkg/workflow"
+)
+
+func orderWorkflow() *workflow.Workflow {
+    return workflow.New("order-process").
+        Step("validate", func(ctx context.Context, s *workflow.State) (any, error) {
+            total, ok := s.Value("total").(float64)
+            if !ok || total <= 0 {
+                // Fatal errors are never retried.
+                return nil, workflow.NewFatalError("order total must be a positive number")
+            }
+            return "ok", nil
+        }).Then().
+        Step("check_inventory", func(ctx context.Context, s *workflow.State) (any, error) {
+            return map[string]any{"in_stock": true}, nil
+        }).
+        Retry(workflow.NewRetryPolicy().Attempts(3).Exponential(200*time.Millisecond, 2*time.Second)).
+        Timeout(10 * time.Second).
+        Then().
+        If("needs_approval", func(s *workflow.State) bool {
+            total, _ := s.Value("total").(float64)
+            return total > 1000
+        }).
+        Then(workflow.AwaitApproval("manager_approval", []string{"manager"}).Timeout(24 * time.Hour)).
+        Else(workflow.Action("auto_approve", func(ctx context.Context, s *workflow.State) (any, error) {
+            return "auto-approved", nil
+        })).
+        End().
+        Step("charge_card", func(ctx context.Context, s *workflow.State) (any, error) {
+            return "txn-" + time.Now().Format("150405"), nil
+        }).
+        Compensate(func(ctx context.Context, s *workflow.State) error {
+            txn, _ := s.GetResult("charge_card")
+            fmt.Println("compensating: refunding", txn)
+            return nil
+        }).
+        Then().
+        Parallel("fulfill",
+            workflow.Action("ship_order", func(ctx context.Context, s *workflow.State) (any, error) {
+                return "TRACK123456", nil
+            }),
+            workflow.Action("send_confirmation", func(ctx context.Context, s *workflow.State) (any, error) {
+                return "email queued", nil
+            }),
+        ).WaitFor(workflow.WaitAll).Then().
+        OnComplete(func(ctx context.Context, s *workflow.State) {
+            fmt.Println("finished with status", s.Status)
+        }).
+        Build()
+}
+
+func main() {
+    ctx := context.Background()
+
+    engine := workflow.NewEngine(nil) // nil = in-memory only
+    engine.Register(orderWorkflow())
+
+    run, err := engine.StartRun(ctx, "order-process", map[string]any{
+        "order_id": "ord-123",
+        "total":    1500.0,
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println("started run", run.ID)
+
+    // Simulate a manager approving from an HTTP handler or CLI.
+    go func() {
+        for {
+            if err := engine.Approve(ctx, run.ID, "manager"); err == nil {
+                fmt.Println("manager approved")
+                return
+            }
+            time.Sleep(50 * time.Millisecond) // approval not requested yet
+        }
+    }()
+
+    waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+    defer cancel()
+    final, err := run.Wait(waitCtx)
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    fmt.Println("status:", final.Status)
+    for _, name := range []string{"validate", "check_inventory", "manager_approval", "charge_card", "ship_order", "send_confirmation"} {
+        fmt.Printf("  %-18s %v\n", name, final.StepResults[name])
+    }
+    if len(final.Errors) > 0 {
+        fmt.Println("errors:", final.Errors)
+    }
+}
+```
+
+## Output
+
+```text
+started run order-process-...
+manager approved
+finished with status completed
+status: completed
+  validate           ok
+  check_inventory    map[in_stock:true]
+  manager_approval   <nil>
+  charge_card        txn-122857
+  ship_order         TRACK123456
+  send_confirmation  email queued
+```
+
+Change `total` to `500.0` and the run takes the `auto_approve` branch instead. Make `ship_order` return an error and the refund compensation runs; the run then ends with status `compensated` (or `failed` if the compensation itself returns an error) and the error in `Errors`.
+
+## What to notice
+
+- **Step constructors.** `workflow.Action` and `workflow.AwaitApproval` build the standalone steps that `If`/`Else` and `Parallel` take, with the same options (`Retry`, `Timeout`, `Compensate`, ...) as the builder.
+- **Results and accessors.** Each handler returns its result, stored under its step name. Handlers read state with `s.Value`, `s.Get` and `s.GetResult`, which are safe even while parallel branches run.
+- **`NewFatalError`** stops retries immediately; other errors are retried by the policy.
+- **Approval by run ID.** `engine.Approve(ctx, run.ID, "manager")` succeeds only once the run is waiting, which is why the goroutine retries.
+- **`run.Wait`** blocks until the run finishes and returns a snapshot.
+
+<Callout type="info">
+  To survive restarts, create the engine with `workflow.NewPersistence(redisClient)` and call `engine.Resume(ctx, runID)` after a restart. Compensations are persisted by step name and rebuilt from the registered workflow on resume (see [Workflows](/docs/guide/workflows#persistence-and-resume)).
+</Callout>
+
+<Cards>
+  <Card title="Workflows guide" href="/docs/guide/workflows" description="Every step type, retries, signals and cron." />
+  <Card title="Queues" href="/docs/guide/queues" description="Hand heavy steps to background workers." />
+</Cards>

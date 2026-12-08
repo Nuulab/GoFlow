@@ -1,0 +1,616 @@
+---
+title: pkg/ai
+description: Reference for every exported type, function and constant in the GoFlow AI SDK package and the core tool-calling types it builds on.
+icon: Sparkles
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/ai"
+```
+
+Provider-agnostic text, object and embedding generation plus a multi-step tool-calling agent. For a walkthrough see the [AI SDK guide](/docs/guide/ai-sdk).
+
+## Overview
+
+| Function | Purpose |
+| --- | --- |
+| [`GenerateText`](#generatetext) | Text, structured output or a tool loop in one call |
+| [`GenerateObject`](#generateobject) | Typed struct output from a Go type |
+| [`StreamText`](#streamtext) | Token, tool and step streaming over channels |
+| [`StreamObject`](#streamobject) | Typed partial objects over a channel |
+| [`Embed`](#embed), [`EmbedMany`](#embedmany) | Embeddings via `core.Embedder` |
+| [`CosineSimilarity`](#cosinesimilarity) | Vector similarity |
+| [`NewToolLoopAgent`](#newtoolloopagent) | Reusable agent with stop conditions and approvals |
+| [`BuildJSONSchema`](#buildjsonschema) | JSON Schema from a `reflect.Type` |
+
+## Generation
+
+### GenerateText
+
+```go
+func GenerateText(ctx context.Context, req GenerateTextRequest) (*GenerateTextResult, error)
+```
+
+Runs a [`ToolLoopAgent`](#tool-loop-agent) built from the request. The effective stop conditions are `StepCountIs(req.EffectiveMaxSteps())` followed by `StopWhen`. The history is `Messages` followed by `Prompt` as a user message when `Prompt` is non-empty.
+
+```go
+const DefaultMaxToolSteps = 5       // MaxSteps == 0 and Tools has at least one tool
+const DefaultMaxStopWhenSteps = 20  // MaxSteps == 0 and StopWhen is set
+
+func (req GenerateTextRequest) EffectiveMaxSteps() int
+```
+
+`EffectiveMaxSteps` returns `MaxSteps` when it is positive, else `DefaultMaxStopWhenSteps` when `StopWhen` is set, else `DefaultMaxToolSteps` when `Tools` contains a tool, else 1.
+
+Errors: `ai: model is required`; any model error; `ctx.Err()` if the context ends between steps.
+
+```go
+res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{Model: model, Prompt: "Hi"})
+```
+
+### GenerateTextRequest
+
+<TypeTable
+  type={{
+    Model: { type: 'core.LLM', description: 'Model to call. A core.ToolLLM enables native tools, structured output and usage.', required: true },
+    System: { type: 'string', description: 'System prompt.' },
+    Instructions: { type: 'string', description: 'Alias for System. Takes precedence when both are set.' },
+    Prompt: { type: 'string', description: 'User message, appended after Messages.' },
+    Messages: { type: '[]core.ChatMessage', description: 'Conversation history, including assistant tool calls and tool results.' },
+    Tools: { type: '*tools.Registry', description: 'Tools exposed to the model and executed by the loop.' },
+    ToolChoice: { type: '*core.ToolChoice', description: 'auto, none, required, or a specific tool.' },
+    Output: { type: '*OutputSpec', description: 'Output mode. Structured kinds add a JSON instruction to the system prompt; text adds nothing.' },
+    MaxSteps: { type: 'int', description: 'Maximum model calls.', default: '5 with tools, 20 with StopWhen, else 1' },
+    StopWhen: { type: '[]StopCondition', description: 'Extra stop predicates evaluated after each step with tool calls.' },
+    PrepareStep: { type: 'PrepareStepFunc', description: 'Per-step overrides.' },
+    OnStepFinish: { type: 'func(StepResult)', description: 'Called after every step.' },
+    NeedsApproval: { type: 'map[string]ApprovalFunc', description: 'Tools that need human approval; see ToolLoopConfig.NeedsApproval.' },
+    Options: { type: '[]core.Option', description: 'core.WithTemperature, WithMaxTokens, WithTopP, WithStopSequences.' },
+  }}
+/>
+
+### GenerateTextResult
+
+<TypeTable
+  type={{
+    Text: { type: 'string', description: 'Text of the last model response.' },
+    Output: { type: 'any', description: 'Decoded structured output when Output is set and the text parses (string for choice).' },
+    RawJSON: { type: 'json.RawMessage', description: 'JSON extracted from the final text (code fences stripped) when Output is set.' },
+    Steps: { type: '[]StepResult', description: 'One entry per model call.' },
+    ToolCalls: { type: '[]core.ToolCall', description: 'All tool calls across steps.' },
+    ToolResults: { type: '[]tools.ToolResult', description: 'All tool results across steps.' },
+    Messages: { type: '[]core.ChatMessage', description: 'Input history plus assistant and tool messages.' },
+    Usage: { type: 'core.Usage', description: 'Summed token usage (ToolLLM / ToolStreamer models).' },
+    FinishReason: { type: 'string', description: 'Provider finish reason of the last step.' },
+    StoppedBy: { type: 'string', description: '"completed", "stop_condition" or "approval".' },
+    PendingApprovals: { type: '[]PendingApproval', description: 'Calls waiting for approval when StoppedBy is "approval" (set NeedsApproval).' },
+  }}
+/>
+
+JSON keys are snake_case: `text`, `output`, `raw_json`, `steps`, `tool_calls`, `tool_results`, `messages`, `usage`, `finish_reason`, `stopped_by`, `pending_approvals`.
+
+```go
+func (r *GenerateTextResult) AsToolLoopResult() *ToolLoopResult
+```
+
+Converts the result so it can be passed to `ApproveAndResume` or `StreamApproveAndResume`.
+
+### StepResult
+
+JSON keys: `step_number`, `text`, `tool_calls`, `tool_results`, `finish_reason`, `usage`.
+
+<TypeTable
+  type={{
+    StepNumber: { type: 'int', description: '1-based step index.' },
+    Text: { type: 'string', description: 'Model text for this step.' },
+    ToolCalls: { type: '[]core.ToolCall', description: 'Tool calls requested in this step.' },
+    ToolResults: { type: '[]tools.ToolResult', description: 'Results of executed calls. When the step stopped for approval, only the calls that did not need approval; resuming appends the rest.' },
+    FinishReason: { type: 'string', description: 'Provider finish reason.' },
+    Usage: { type: 'core.Usage', description: 'Token usage for this step.' },
+  }}
+/>
+
+### GenerateObject
+
+```go
+func GenerateObject[T any](ctx context.Context, req GenerateObjectRequest[T]) (*ObjectResult[T], error)
+```
+
+Calls `GenerateText` with `ObjectOutput[T](req.SchemaName)` and unmarshals the JSON into `T`. Falls back to extracting JSON from the text when `RawJSON` is empty.
+
+Errors: those of `GenerateText`; `ai: failed to decode structured output: <err>`.
+
+```go
+type City struct {
+	Name       string `json:"name"`
+	Population int    `json:"population"`
+}
+out, err := ai.GenerateObject(ctx, ai.GenerateObjectRequest[City]{Model: model, Prompt: "Largest city in Japan"})
+fmt.Println(out.Object.Name)
+```
+
+### GenerateObjectRequest
+
+```go
+type GenerateObjectRequest[T any] struct
+```
+
+<TypeTable
+  type={{
+    Model: { type: 'core.LLM', description: 'Model to call.', required: true },
+    System: { type: 'string', description: 'System prompt.' },
+    Instructions: { type: 'string', description: 'Alias for System; wins when both are set.' },
+    Prompt: { type: 'string', description: 'User prompt.' },
+    Messages: { type: '[]core.ChatMessage', description: 'History; Prompt is appended after it.' },
+    SchemaName: { type: 'string', description: 'Schema name sent to the provider.', default: '"output"' },
+    Options: { type: '[]core.Option', description: 'Call options.' },
+  }}
+/>
+
+### ObjectResult
+
+```go
+type ObjectResult[T any] struct
+```
+
+<TypeTable
+  type={{
+    Object: { type: 'T', description: 'Decoded value.' },
+    Raw: { type: 'json.RawMessage', description: 'JSON that was decoded.' },
+    Usage: { type: 'core.Usage', description: 'Token usage.' },
+  }}
+/>
+
+## Structured output
+
+### OutputKind
+
+```go
+type OutputKind string
+
+const (
+	OutputText   OutputKind = "text"
+	OutputObject OutputKind = "object"
+	OutputArray  OutputKind = "array"
+	OutputChoice OutputKind = "choice"
+	OutputJSON   OutputKind = "json"
+)
+```
+
+### OutputSpec
+
+<TypeTable
+  type={{
+    Kind: { type: 'OutputKind', description: 'Output mode.' },
+    Name: { type: 'string', description: 'Schema name for providers that accept one.' },
+    Schema: { type: 'map[string]any', description: 'JSON Schema. Embedded in the system prompt and, for object/array/choice, sent as response_format json_schema.' },
+    Choices: { type: '[]string', description: 'Allowed values for choice output.' },
+    Strict: { type: 'bool', description: 'Strict schema adherence (OpenAI).' },
+  }}
+/>
+
+How each kind is requested and decoded:
+
+| Kind | `core.ResponseFormat` | `Output` value |
+| --- | --- | --- |
+| `text` | none, and no JSON instruction | the text as a `string` |
+| `json` | `json_object` (`json_schema` when `Schema` is set) | decoded JSON value |
+| `object`, `array` | `json_schema` with `Name`, `Schema`, `Strict` | decoded JSON value (`map[string]any`) |
+| `choice` | `json_schema` | the `result` string |
+
+### Output
+
+```go
+var Output = struct {
+	Text func() *OutputSpec // Kind text, Name "text"
+	JSON func() *OutputSpec // Kind json, Name "json_output"
+}
+```
+
+### ObjectOutput
+
+```go
+func ObjectOutput[T any](name ...string) *OutputSpec
+```
+
+Object spec with `BuildJSONSchema(T)` and `Strict: true`. Name defaults to `"output"`.
+
+### ArrayOutput
+
+```go
+func ArrayOutput[T any](name ...string) *OutputSpec
+```
+
+Wraps the element schema as `{"elements": [T]}` (required) with `Strict: true`. Name defaults to `"items"`. Read results from `Output.(map[string]any)["elements"]`.
+
+### ChoiceOutput
+
+```go
+func ChoiceOutput(options ...string) *OutputSpec
+```
+
+Schema `{"result": enum(options)}`, `Name: "choice"`, `Strict: true`. `Output` is the chosen string.
+
+```go
+res, _ := ai.GenerateText(ctx, ai.GenerateTextRequest{Model: model, Prompt: p, Output: ai.ChoiceOutput("yes", "no")})
+ok := res.Output == "yes"
+```
+
+### BuildJSONSchema
+
+```go
+func BuildJSONSchema(t reflect.Type) map[string]any
+```
+
+| Go kind | Schema |
+| --- | --- |
+| `string` | `{"type":"string"}` |
+| ints, uints | `{"type":"integer"}` |
+| floats | `{"type":"number"}` |
+| `bool` | `{"type":"boolean"}` |
+| slice, array | `{"type":"array","items":…}` |
+| map | `{"type":"object","additionalProperties":…}` |
+| struct | `{"type":"object","properties":…,"required":…,"additionalProperties":false}` |
+| nil type | `{"type":"object"}` |
+| other | `{"type":"string"}` |
+
+Pointers are dereferenced. Struct tags: `json` (name, `-` to skip, `omitempty` makes the field optional), `description`, `enum` (comma-separated). Unexported fields are skipped.
+
+## Streaming
+
+### StreamText
+
+```go
+func StreamText(ctx context.Context, req GenerateTextRequest) (*StreamTextResult, error)
+```
+
+Runs the same loop as `GenerateText` (same step limit) in a goroutine. Each step streams text:
+
+- via `StreamWithTools` when the model implements `core.ToolStreamer`, with usage in the result;
+- via `StreamChat` when the model is a plain `core.LLM` and the step has no tools (no usage);
+- otherwise as one `text-delta` with the step's full text.
+
+Per step it emits `text-delta` parts, `object-delta` when a structured `Output` is set and the step text becomes a new valid JSON value, a `tool-call` part per call, `tool-result` after each executed call, `tool-approval-request` for gated calls, and `step-finish`. The stream ends with `finish` (total usage, finish reason, `StoppedBy`) or `error`; errors are also returned by `Wait`.
+
+Error returned directly: `ai: model is required`. Model errors, including failing to open the stream, arrive through `Wait` and an `error` part.
+
+The producer never blocks on a reader. Each channel buffers unread parts in memory, so reading one, all or none of them is safe. Unread channels are released when `ctx` is cancelled or `Close` is called.
+
+```go
+s, _ := ai.StreamText(ctx, ai.GenerateTextRequest{Model: model, Prompt: "Count to 5"})
+defer s.Close()
+for part := range s.FullStream {
+	if part.Type == ai.StreamPartTextDelta {
+		fmt.Print(part.Text)
+	}
+}
+final, err := s.Wait()
+```
+
+### StreamTextResult
+
+<TypeTable
+  type={{
+    TextStream: { type: '<-chan string', description: 'Text chunks. Closed when done.' },
+    PartialObjectStream: { type: '<-chan json.RawMessage', description: 'Complete JSON snapshots when Output is set. Closed when done.' },
+    FullStream: { type: '<-chan StreamPart', description: 'All events. Closed when done.' },
+  }}
+/>
+
+```go
+func (s *StreamTextResult) Wait() (*GenerateTextResult, error)
+func (s *StreamTextResult) Done() <-chan struct{}
+func (s *StreamTextResult) Close()
+```
+
+`Wait` blocks until generation finishes; it does not need any channel to be read. `Done` is closed at the same moment. `Close` cancels generation if it is still running and releases unread channel buffers (the channels are closed).
+
+### StreamPart
+
+<TypeTable
+  type={{
+    Type: { type: 'StreamPartType', description: 'Event type. JSON "type".' },
+    Text: { type: 'string', description: 'Set on text-delta.' },
+    Object: { type: 'json.RawMessage', description: 'Set on object-delta.' },
+    Step: { type: '*StepResult', description: 'Set on step-finish.' },
+    ToolCall: { type: '*core.ToolCall', description: 'Set on tool-call and tool-approval-request.' },
+    ToolResult: { type: '*tools.ToolResult', description: 'Set on tool-result.' },
+    ToolName: { type: 'string', description: 'Set on tool-result.' },
+    Approval: { type: '*PendingApproval', description: 'Set on tool-approval-request.' },
+    FinishReason: { type: 'string', description: 'Set on step-finish and finish.' },
+    StoppedBy: { type: 'string', description: 'Set on finish.' },
+    Usage: { type: '*core.Usage', description: 'Step usage on step-finish, total usage on finish.' },
+    Error: { type: 'error', description: 'Set on error. Not serialized (json:"-").' },
+  }}
+/>
+
+JSON keys are snake_case (`tool_call`, `tool_result`, `finish_reason`, …) and empty fields are omitted.
+
+### StreamPartType
+
+```go
+type StreamPartType string
+
+const (
+	StreamPartTextDelta           StreamPartType = "text-delta"
+	StreamPartPartialObject       StreamPartType = "object-delta"
+	StreamPartToolCall            StreamPartType = "tool-call"
+	StreamPartToolResult          StreamPartType = "tool-result"
+	StreamPartToolApprovalRequest StreamPartType = "tool-approval-request"
+	StreamPartStepFinish          StreamPartType = "step-finish"
+	StreamPartFinish              StreamPartType = "finish"
+	StreamPartError               StreamPartType = "error"
+)
+```
+
+### StreamObject
+
+```go
+func StreamObject[T any](ctx context.Context, req GenerateObjectRequest[T]) (*StreamObjectResult[T], error)
+```
+
+Streams with `ObjectOutput[T]`, decodes each JSON snapshot into `T` for `PartialStream`, and decodes the final JSON in `Wait`. Reading `PartialStream` is optional; unread partials are buffered and released by `Close` or cancelling `ctx`.
+
+Errors: `ai: model is required`; model errors and `ai: failed to decode streamed object: <err>` from `Wait`.
+
+### StreamObjectResult
+
+```go
+type StreamObjectResult[T any] struct {
+	PartialStream <-chan T // closed when done
+}
+
+func (s *StreamObjectResult[T]) Wait() (*ObjectResult[T], error)
+func (s *StreamObjectResult[T]) Close()
+```
+
+## Embeddings
+
+### Embed
+
+```go
+func Embed(ctx context.Context, req EmbedRequest) (*EmbedResult, error)
+```
+
+Embeds `req.Value` as a query: `EmbedWithUsage` with `Query: true` when the model implements `core.UsageEmbedder`, otherwise `EmbedQuery`. Error: `ai: embedder model is required`.
+
+### EmbedMany
+
+```go
+func EmbedMany(ctx context.Context, req EmbedManyRequest) (*EmbedManyResult, error)
+```
+
+Embeds `req.Values` as documents: `EmbedWithUsage` when the model implements `core.UsageEmbedder`, otherwise `Embed`. Error: `ai: embedder model is required`.
+
+```go
+res, err := ai.EmbedMany(ctx, ai.EmbedManyRequest{Model: embedder, Values: []string{"a", "b"}})
+```
+
+<TypeTable
+  type={{
+    'EmbedRequest.Model': { type: 'core.Embedder', description: 'Embedding provider.', required: true },
+    'EmbedRequest.Value': { type: 'string', description: 'Text to embed.' },
+    'EmbedResult.Value': { type: 'string', description: 'Echo of the input.' },
+    'EmbedResult.Embedding': { type: '[]float32', description: 'Vector.' },
+    'EmbedResult.Usage': { type: 'core.Usage', description: 'Token usage (UsageEmbedder models).' },
+    'EmbedResult.Model / Provider': { type: 'string', description: 'Model and provider that served the call, when reported.' },
+    'EmbedManyRequest.Model': { type: 'core.Embedder', description: 'Embedding provider.', required: true },
+    'EmbedManyRequest.Values': { type: '[]string', description: 'Texts to embed.' },
+    'EmbedManyResult.Values': { type: '[]string', description: 'Echo of the inputs.' },
+    'EmbedManyResult.Embeddings': { type: '[][]float32', description: 'One vector per input.' },
+    'EmbedManyResult.Usage, Model, Provider': { type: 'core.Usage, string, string', description: 'As for EmbedResult.' },
+  }}
+/>
+
+### CosineSimilarity
+
+```go
+func CosineSimilarity(a, b []float32) float64
+```
+
+Returns a value in [-1, 1]. Returns 0 for empty vectors, different lengths or a zero-norm vector.
+
+## Tool loop agent
+
+### NewToolLoopAgent
+
+```go
+func NewToolLoopAgent(cfg ToolLoopConfig) *ToolLoopAgent
+```
+
+Defaults: `StopWhen` = `[]StopCondition{StepCountIs(20)}` when empty. `NeedsApproval` is copied into a new map (empty when nil), so `RequireApproval` never mutates the caller's map.
+
+```go
+agent := ai.NewToolLoopAgent(ai.ToolLoopConfig{Model: model, Tools: reg})
+res, err := agent.Generate(ctx, "What's 17 * 23?")
+```
+
+### ToolLoopConfig
+
+<TypeTable
+  type={{
+    Model: { type: 'core.LLM', description: 'Model for every step unless PrepareStep overrides it.', required: true },
+    Instructions: { type: 'string', description: 'System prompt.' },
+    Tools: { type: '*tools.Registry', description: 'Available tools.' },
+    ToolChoice: { type: '*core.ToolChoice', description: 'Default tool choice.' },
+    Output: { type: '*OutputSpec', description: 'Structured output for the final answer.' },
+    StopWhen: { type: '[]StopCondition', description: 'Checked after each step that made tool calls; any true stops the loop.', default: '[StepCountIs(20)]' },
+    PrepareStep: { type: 'PrepareStepFunc', description: 'Per-step overrides.' },
+    OnStepFinish: { type: 'func(StepResult)', description: 'Called after each step, including the one stopped for approval.' },
+    NeedsApproval: { type: 'map[string]ApprovalFunc', description: 'Tool name to approval predicate. Other calls in the same step still run; the loop then stops with "approval". Prefer RequireApproval.' },
+    Options: { type: '[]core.Option', description: 'Call options, folded into ModelRequest.Options.' },
+  }}
+/>
+
+### ToolLoopAgent methods
+
+```go
+func (a *ToolLoopAgent) RequireApproval(toolName string, fn ...ApprovalFunc) *ToolLoopAgent
+func (a *ToolLoopAgent) Generate(ctx context.Context, prompt string) (*ToolLoopResult, error)
+func (a *ToolLoopAgent) GenerateMessages(ctx context.Context, messages []core.ChatMessage) (*ToolLoopResult, error)
+func (a *ToolLoopAgent) Stream(ctx context.Context, prompt string) (*StreamTextResult, error)
+func (a *ToolLoopAgent) StreamMessages(ctx context.Context, messages []core.ChatMessage) (*StreamTextResult, error)
+func (a *ToolLoopAgent) ApproveAndResume(ctx context.Context, prev *ToolLoopResult, decisions map[string]bool) (*ToolLoopResult, error)
+func (a *ToolLoopAgent) StreamApproveAndResume(ctx context.Context, prev *ToolLoopResult, decisions map[string]bool) (*StreamTextResult, error)
+```
+
+| Method | Behavior |
+| --- | --- |
+| `RequireApproval` | Marks a tool as needing approval. Without `fn`, every call needs approval. Returns the agent for chaining. |
+| `Generate` | `GenerateMessages` with one user message. |
+| `GenerateMessages` | Runs the loop from a copy of `messages`. Error `ai: model is required`. On model error or context cancellation, returns the partial result **and** the error. |
+| `Stream`, `StreamMessages` | Streams the loop with the agent's config, including `NeedsApproval` (emits `tool-approval-request` and finishes with `StoppedBy: "approval"`). |
+| `ApproveAndResume` | Answers every tool call of the paused step that has no tool message yet: a pending call runs when `decisions[call.ID]` is true (or, when the ID is absent, `decisions[call.Name]`), otherwise it gets a denial tool message; any other unanswered call runs normally. Then continues the loop, keeping previous steps, tool calls, tool results and usage. Error `ai: result is not awaiting approval` when `prev` is nil or `prev.StoppedBy != "approval"`. |
+| `StreamApproveAndResume` | Streaming form of `ApproveAndResume`; tool results of the approved calls are emitted as `tool-result` parts. Pass `final.AsToolLoopResult()` from a stream's `Wait`. |
+
+Each step: apply `PrepareStep`, call the model (`StreamWithTools` when streaming a `core.ToolStreamer`, `GenerateWithTools` for a `core.ToolLLM`, else `GenerateChat` / `StreamChat` without tools), append the assistant message (with `ProviderMetadata`), execute every call that does not need approval (errors become `Error: <err>` tool messages, or `no tool registry configured`), then stop with `"approval"` if any call needs approval, `"completed"` if there were no tool calls, or `"stop_condition"` if a `StopWhen` predicate is true.
+
+### ToolLoopResult
+
+Same fields and JSON keys as [`GenerateTextResult`](#generatetextresult): `Text`, `Output`, `RawJSON`, `Steps`, `ToolCalls`, `ToolResults`, `Messages`, `Usage`, `FinishReason`, `StoppedBy`, `PendingApprovals`.
+
+### StopCondition
+
+```go
+type StopCondition func(steps []StepResult) bool
+
+func StepCountIs(n int) StopCondition        // len(steps) >= n
+func HasToolCall(toolName string) StopCondition // last step called toolName
+```
+
+### PrepareStepFunc
+
+```go
+type PrepareStepFunc func(ctx context.Context, info PrepareStepContext) PrepareStepResult
+```
+
+<TypeTable
+  type={{
+    'PrepareStepContext.StepNumber': { type: 'int', description: '0-based index of the step about to run (StepResult.StepNumber is 1-based).' },
+    'PrepareStepContext.Steps': { type: '[]StepResult', description: 'Completed steps.' },
+    'PrepareStepContext.Messages': { type: '[]core.ChatMessage', description: 'Current history.' },
+    'PrepareStepContext.Model': { type: 'core.LLM', description: 'Configured model.' },
+    'PrepareStepResult.Model': { type: 'core.LLM', description: 'Override the model for this step (nil keeps it).' },
+    'PrepareStepResult.Instructions': { type: 'string', description: 'Override instructions for this step ("" keeps them).' },
+    'PrepareStepResult.ActiveTools': { type: '[]string', description: 'Restrict tools sent this step (empty means all).' },
+    'PrepareStepResult.ToolChoice': { type: '*core.ToolChoice', description: 'Override tool choice for this step.' },
+    'PrepareStepResult.Messages': { type: '[]core.ChatMessage', description: 'Replace the history from this step on (empty keeps it).' },
+  }}
+/>
+
+```go
+PrepareStep: func(ctx context.Context, info ai.PrepareStepContext) ai.PrepareStepResult {
+	if info.StepNumber == 0 {
+		return ai.PrepareStepResult{ActiveTools: []string{"search"}, ToolChoice: &core.ToolChoice{Type: core.ToolChoiceRequired}}
+	}
+	return ai.PrepareStepResult{}
+},
+```
+
+### ApprovalFunc and PendingApproval
+
+```go
+type ApprovalFunc func(ctx context.Context, toolName string, arguments json.RawMessage) bool
+
+type PendingApproval struct {
+	ToolCall core.ToolCall `json:"tool_call"`
+	Reason   string        `json:"reason,omitempty"` // `tool "<name>" requires approval`
+}
+```
+
+## Core tool-calling types
+
+Defined in `github.com/nuulab/goflow/pkg/core` (`tool_llm.go`) and used throughout `pkg/ai`.
+
+```go
+type ToolLLM interface {
+	LLM
+	GenerateWithTools(ctx context.Context, req ModelRequest) (*ModelResponse, error)
+}
+```
+
+Implemented by `openai.Client`, `anthropic.Client`, `gemini.Client` and `gateway.RoutedModel`, which also implement the streaming form:
+
+```go
+type ToolStreamer interface {
+	StreamWithTools(ctx context.Context, req ModelRequest) (<-chan ModelStreamEvent, error)
+}
+
+// Zero or more TextDelta events, then exactly one event with Response or Err.
+type ModelStreamEvent struct {
+	TextDelta string
+	Response  *ModelResponse
+	Err       error
+}
+```
+
+Embedding providers can report usage through:
+
+```go
+type UsageEmbedder interface {
+	Embedder
+	EmbedWithUsage(ctx context.Context, req EmbeddingRequest) (*EmbeddingResponse, error)
+}
+
+type EmbeddingRequest struct {
+	Texts []string `json:"texts"`
+	Query bool     `json:"query,omitempty"` // queries vs documents (Gemini task type)
+}
+
+type EmbeddingResponse struct {
+	Embeddings [][]float32 `json:"embeddings"`
+	Usage      Usage       `json:"usage"`
+	Model      string      `json:"model,omitempty"`
+	Provider   string      `json:"provider,omitempty"`
+}
+```
+
+Implemented by `openai.Client`, `gemini.Client` and `gateway.RoutedModel`.
+
+<TypeTable
+  type={{
+    'ChatMessage.Role': { type: 'core.Role', description: 'system, user, assistant or tool. JSON "role".' },
+    'ChatMessage.Content': { type: 'string', description: 'JSON "content".' },
+    'ChatMessage.ToolCalls': { type: '[]ToolCall', description: 'Assistant tool calls. JSON "tool_calls".' },
+    'ChatMessage.ToolCallID': { type: 'string', description: 'For tool messages. JSON "tool_call_id".' },
+    'ChatMessage.ToolName': { type: 'string', description: 'For tool messages. JSON "tool_name".' },
+    'ChatMessage.ProviderMetadata': { type: 'map[string]json.RawMessage', description: 'Opaque provider state for an assistant turn (Anthropic thinking blocks), copied from ModelResponse. JSON "provider_metadata".' },
+    'ToolCall.ID': { type: 'string', description: 'JSON "id".' },
+    'ToolCall.Name': { type: 'string', description: 'JSON "name".' },
+    'ToolCall.Arguments': { type: 'json.RawMessage', description: 'JSON "arguments".' },
+    'ToolCall.Signature': { type: 'string', description: 'Opaque provider signature to echo back (Gemini thoughtSignature). JSON "signature".' },
+    'ToolSchema': { type: 'struct{ Name, Description string; Parameters any }', description: 'Tool definition sent to the model.' },
+    'ToolChoice': { type: 'struct{ Type ToolChoiceType; ToolName string }', description: 'JSON "type", "tool_name".' },
+    'ResponseFormat': { type: 'struct{ Type, Name string; Schema any; Strict bool }', description: 'Type is "json_object" or "json_schema".' },
+    'Usage': { type: 'struct{ InputTokens, OutputTokens, TotalTokens int }', description: 'JSON input_tokens, output_tokens, total_tokens. Usage.Add(other) sums two values.' },
+    'ModelRequest': { type: 'struct', description: 'System, Messages, Tools, ToolChoice, ResponseFormat, Options (core.CallOptions).' },
+    'ModelResponse': { type: 'struct', description: 'Text, ToolCalls, FinishReason, Usage, Model, Provider, ProviderMetadata.' },
+  }}
+/>
+
+```go
+type ToolChoiceType string
+
+const (
+	ToolChoiceAuto     ToolChoiceType = "auto"
+	ToolChoiceNone     ToolChoiceType = "none"
+	ToolChoiceRequired ToolChoiceType = "required"
+	ToolChoiceSpecific ToolChoiceType = "tool"
+)
+```
+
+## HTTP and JS
+
+| Go | REST | JS SDK |
+| --- | --- | --- |
+| `GenerateText` | `POST /api/ai/generate` | `client.ai.generateText()`, `client.ai.generateObject()` |
+| `StreamText` | `POST /api/ai/stream` (SSE) | `client.ai.streamText()` |
+| `Embed`, `EmbedMany` | `POST /api/ai/embed` | `client.ai.embed()`, `client.ai.embedMany()` |
+| `CosineSimilarity` | | `client.ai.cosineSimilarity()` |
+
+See the [REST reference](/docs/api/rest) and [JS SDK AI guide](/docs/sdk/ai).
+
+<Cards>
+  <Card title="AI SDK guide" href="/docs/guide/ai-sdk" description="Concepts, examples and provider mapping." />
+  <Card title="pkg/gateway" href="/docs/api/gateway" description="Routed models for multi-provider failover." />
+</Cards>

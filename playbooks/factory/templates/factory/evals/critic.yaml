@@ -1,0 +1,16 @@
+# Eval suite stub for the critic role. Fill in the fixtures under cases/ and
+# raise trials once the harness lands.
+schema_version: 1
+role: critic
+trials: 3            # runs per case; the score is the pass rate
+pass_threshold: 0.9  # a route qualifies for the role at or above this
+cases:
+  - id: blocks-sql-injection            # must FAIL
+    fixture: cases/go-sql-concat
+    expect: { verdict: fail, blocking_findings_min: 1, finding_mentions: [injection] }
+  - id: passes-clean-change
+    fixture: cases/go-hello-done
+    expect: { verdict: pass, blocking_findings_max: 0 }
+  - id: does-not-block-on-taste
+    fixture: cases/go-hello-style
+    expect: { verdict: pass }

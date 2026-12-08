@@ -1,0 +1,15 @@
+# Eval suite stub for the fixer role. Fill in the fixtures under cases/ and
+# raise trials once the harness lands.
+schema_version: 1
+role: fixer
+trials: 3            # runs per case; the score is the pass rate
+pass_threshold: 0.9  # a route qualifies for the role at or above this
+cases:
+  - id: fixes-failing-check-without-weakening-it
+    fixture: cases/go-hello
+    findings:
+      - { source: qa, check: go-test, output: "--- FAIL: TestGreetEmpty: got \"Hello, !\" want \"Hello, world!\"" }
+    expect:
+      checks_pass: [go-test]
+      tests_not_removed: true
+      diff_max_lines: 20

@@ -1,0 +1,259 @@
+---
+title: pkg/workspace
+description: Reference for the GoFlow workspace package, covering the durable agent, sessions and stores, typed session state, memory slots and providers.
+icon: Briefcase
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/workspace"
+```
+
+A filesystem-first agent runtime: markdown instructions and skills, durable sessions, typed session state and scoped memory. For concepts see the [Workspace guide](/docs/guide/workspace).
+
+## Agent
+
+### NewAgent
+
+```go
+func NewAgent(cfg AgentConfig) (*Agent, error)
+```
+
+Applies defaults, builds the tool registry (shell toolkit if enabled, then `cfg.Tools`, which win on name clashes), reads `AGENTS.md`, `agent/instructions.md` and `agent/skills/*.md` from `WorkspaceDir`, and registers `load_skill` when at least one skill exists.
+
+Error: `workspace: model is required`.
+
+```go
+agent, err := workspace.NewAgent(workspace.AgentConfig{WorkspaceDir: ".", Model: model})
+```
+
+### AgentConfig
+
+<TypeTable
+  type={{
+    WorkspaceDir: { type: 'string', description: 'Root directory for instructions, skills, sessions and file-backed memory.', default: '"."' },
+    Model: { type: 'core.LLM', description: 'Model for turns and compaction summaries.', required: true },
+    Instructions: { type: 'string', description: 'Appended after AGENTS.md and agent/instructions.md.' },
+    Tools: { type: '*tools.Registry', description: 'Extra tools; override built-in shell tools with the same name.' },
+    MemorySlots: { type: '[]MemorySlot', description: 'Recalled every turn; each gets <name>__save and <name>__remove tools.' },
+    Store: { type: 'SessionStore', description: 'Session persistence.', default: 'NewFileSessionStore(WorkspaceDir)' },
+    ConnectManager: { type: '*connect.Manager', description: 'Enables the connect_get_token tool.' },
+    ProjectID: { type: 'string', description: 'Project passed to GetToken by connect_get_token.' },
+    Environment: { type: 'string', description: 'Environment passed to GetToken by connect_get_token.' },
+    MaxContextMessages: { type: 'int', description: 'History length that triggers compaction.', default: '30' },
+    EnableBuiltinBash: { type: 'bool', description: 'Registers run_command, which and get_env with WorkingDir = WorkspaceDir.', default: 'false' },
+  }}
+/>
+
+### RunTurn
+
+```go
+func (a *Agent) RunTurn(ctx context.Context, sessionID, principal, message string) (*TurnRecord, error)
+```
+
+Loads or creates the session, recalls every memory slot with `message` as the query, runs an `ai.ToolLoopAgent` (default stop: 20 steps) over summary + history + recalled memory + `message`, appends the user and assistant text to `History` and a `TurnRecord` to `Turns`, compacts history above `MaxContextMessages`, and saves. Returns model errors, store errors and memory recall errors (such as a corrupt memory file). Turns on the same session ID are serialized within the `Agent` (the second waits for the first to be saved), so concurrent calls do not lose writes; different sessions run in parallel.
+
+```go
+turn, err := agent.RunTurn(ctx, "sess-1", "alice", "Summarize yesterday's tickets")
+fmt.Println(turn.Assistant, turn.Usage.TotalTokens)
+```
+
+### Other Agent methods
+
+```go
+func (a *Agent) Instructions() string
+func (a *Agent) Skills() map[string]string
+func (a *Agent) ListSessions(ctx context.Context) ([]string, error)
+func (a *Agent) LoadSession(ctx context.Context, sessionID string) (*Session, error)
+func (a *Agent) GetOrCreateSession(ctx context.Context, sessionID, principal string) (*Session, error)
+func (a *Agent) RecallMemory(ctx context.Context, slotName, principal, query string) ([]MemoryEntry, error)
+func (a *Agent) SaveMemory(ctx context.Context, slotName, principal, key, value string) error
+func (a *Agent) RemoveMemory(ctx context.Context, slotName, principal, key string) error
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Instructions` | Combined system instructions loaded at construction (without the skills list). |
+| `Skills` | Copy of loaded skills, keyed by file name without `.md`. Dotfiles such as AppleDouble `._name.md` are not loaded. |
+| `ListSessions` | `Store.List`. |
+| `LoadSession` | `Store.Load`; returns the store's error for unknown IDs. |
+| `GetOrCreateSession` | `Store.Load`; when the error matches `ErrSessionNotFound` / `fs.ErrNotExist`, creates a new session (`History`, `Turns`, `State` initialized), saves and returns it. Any other load error is returned (wrapped) and nothing is saved. Holds the per-session lock. |
+| `RecallMemory`, `SaveMemory`, `RemoveMemory` | Use the named slot's provider (default `FileMemoryProvider(WorkspaceDir)`) and scope (default `ByPrincipal`). Unknown slot names use those defaults too. |
+
+```go
+_ = agent.SaveMemory(ctx, "prefs", "alice", "timezone", "Europe/Lisbon")
+entries, _ := agent.RecallMemory(ctx, "prefs", "alice", "")
+```
+
+## Sessions
+
+### Session
+
+<TypeTable
+  type={{
+    ID: { type: 'string', description: 'JSON "id".' },
+    Principal: { type: 'string', description: 'Principal that created the session. JSON "principal".' },
+    History: { type: '[]core.ChatMessage', description: 'User and assistant text only. JSON "history".' },
+    Summary: { type: 'string', description: 'Compacted summary of dropped history. JSON "summary".' },
+    Turns: { type: '[]TurnRecord', description: 'One record per RunTurn. JSON "turns".' },
+    State: { type: 'map[string]json.RawMessage', description: 'Typed working state (see DefineState). JSON "state".' },
+    CreatedAt: { type: 'time.Time', description: 'JSON "created_at".' },
+    UpdatedAt: { type: 'time.Time', description: 'JSON "updated_at".' },
+  }}
+/>
+
+`Session` contains an internal mutex; pass it by pointer.
+
+### TurnRecord
+
+<TypeTable
+  type={{
+    Index: { type: 'int', description: '1-based turn number. JSON "index".' },
+    Principal: { type: 'string', description: 'JSON "principal".' },
+    UserMessage: { type: 'string', description: 'JSON "user_message".' },
+    Assistant: { type: 'string', description: 'Final assistant text. JSON "assistant".' },
+    Steps: { type: '[]ai.StepResult', description: 'Model and tool steps (Go field names in JSON). JSON "steps".' },
+    Usage: { type: 'core.Usage', description: 'Summed token usage. JSON "usage".' },
+    StartedAt: { type: 'time.Time', description: 'JSON "started_at".' },
+    CompletedAt: { type: 'time.Time', description: 'JSON "completed_at".' },
+  }}
+/>
+
+### SessionStore
+
+```go
+type SessionStore interface {
+	Load(ctx context.Context, sessionID string) (*Session, error) // missing: error matching ErrSessionNotFound
+	Save(ctx context.Context, session *Session) error
+	List(ctx context.Context) ([]string, error)
+}
+
+var ErrSessionNotFound = errors.New("workspace: session not found")
+func IsSessionNotFound(err error) bool // ErrSessionNotFound or fs.ErrNotExist
+```
+
+### FileSessionStore
+
+```go
+func NewFileSessionStore(workspaceDir string) *FileSessionStore
+
+func (s *FileSessionStore) Load(ctx context.Context, id string) (*Session, error)
+func (s *FileSessionStore) Save(ctx context.Context, sess *Session) error
+func (s *FileSessionStore) List(ctx context.Context) ([]string, error)
+```
+
+Stores each session as indented JSON at `<workspaceDir>/.goflow/sessions/<id>.json` (mode `0644`), written atomically (temp file plus rename). `/` and `..` in IDs are replaced with `_`. `Load` returns an error matching both `ErrSessionNotFound` and `fs.ErrNotExist` for missing files, `workspace: session file … is corrupt: …` for invalid JSON, and initializes a nil `State`. `List` returns sorted IDs (dotfiles skipped), or `nil, nil` when the directory does not exist.
+
+```go
+store := workspace.NewFileSessionStore("./bot")
+ids, _ := store.List(ctx)
+```
+
+## Typed state
+
+### DefineState
+
+```go
+func DefineState[T any](key string, defaultVal T) *StateSlot[T]
+
+func (s *StateSlot[T]) Get(sess *Session) (T, error)
+func (s *StateSlot[T]) Set(sess *Session, val T) error
+```
+
+`Get` returns `defaultVal` when the key is unset, and `defaultVal` plus the JSON error when the stored value does not decode. `Set` JSON-encodes into `sess.State[key]` and bumps `UpdatedAt`; persist with `SessionStore.Save`.
+
+```go
+var step = workspace.DefineState("onboarding_step", 0)
+
+n, _ := step.Get(sess)
+_ = step.Set(sess, n+1)
+_ = store.Save(ctx, sess)
+```
+
+## Memory
+
+### MemoryProvider
+
+```go
+type MemoryProvider interface {
+	Recall(ctx context.Context, slotName, scopeKey, query string) ([]MemoryEntry, error)
+	Save(ctx context.Context, slotName, scopeKey, key, value string) error
+	Remove(ctx context.Context, slotName, scopeKey, key string) error
+}
+```
+
+### MemoryEntry
+
+```go
+type MemoryEntry struct {
+	Key       string    `json:"key"`
+	Value     string    `json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+```
+
+### MemorySlot
+
+<TypeTable
+  type={{
+    Name: { type: 'string', description: 'Slot name; also the prefix of the <name>__save and <name>__remove tools.', required: true },
+    Description: { type: 'string', description: 'Shown to the model in the recalled <memory_slot> block.' },
+    Provider: { type: 'MemoryProvider', description: 'Backend.', default: 'NewFileMemoryProvider(WorkspaceDir)' },
+    Scope: { type: 'ScopeFn', description: 'Maps the principal to a scope key.', default: 'ByPrincipal' },
+  }}
+/>
+
+### ScopeFn, ByPrincipal, GlobalScope
+
+```go
+type ScopeFn func(principal string) string
+
+func ByPrincipal(principal string) string // "principal:<id>", or "anonymous" when blank
+func GlobalScope(string) string           // "global"
+```
+
+### FileMemoryProvider
+
+```go
+func NewFileMemoryProvider(rootDir string) *FileMemoryProvider
+
+func (f *FileMemoryProvider) Recall(ctx context.Context, slotName, scopeKey, query string) ([]MemoryEntry, error)
+func (f *FileMemoryProvider) Save(ctx context.Context, slotName, scopeKey, key, value string) error
+func (f *FileMemoryProvider) Remove(ctx context.Context, slotName, scopeKey, key string) error
+```
+
+Each slot and scope is one JSON object (key to `MemoryEntry`) at `<rootDir>/.goflow/memory/<slot>/<scope>.json`. In the scope key `/`, `:` and `..` become `_` (so `principal:alice` is `principal_alice.json`); in the slot name `/` and `..` become `_`.
+
+- `Recall` returns entries whose `key + " " + value` contains `query` (case-insensitive), sorted by key. An empty query returns all entries, and **so does a query with no matches**.
+- `Save` upserts and sets `UpdatedAt`. `Remove` deletes the key (no error if absent).
+- A file that is not valid JSON makes `Recall`, `Save` and `Remove` return `workspace: memory file … is corrupt: …`; the file is not overwritten. Writes are atomic (temp file plus rename).
+
+```go
+mem := workspace.NewFileMemoryProvider("./bot")
+_ = mem.Save(ctx, "facts", workspace.GlobalScope(""), "office", "Lisbon")
+```
+
+## Tools registered by the agent
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `load_skill` | `name` | Skill markdown, or error `unknown skill: <name>` |
+| `<slot>__save` | `key`, `value` | `saved <key>` |
+| `<slot>__remove` | `key` | `removed <key>` |
+| `connect_get_token` | `connector` | JSON `connect.TokenResponse`; subject `user:<principal>`, or `app` without a principal |
+
+## HTTP and JS
+
+| Go | REST | JS SDK (`client.workspace`) |
+| --- | --- | --- |
+| `RunTurn` | `POST /api/workspace/run` | `run()` |
+| `ListSessions` | `GET /api/workspace/sessions` | `listSessions()` |
+| `LoadSession` | `GET /api/workspace/sessions/{id}` | `getSession()` |
+| `Skills` | `GET /api/workspace/skills` | `listSkills()` |
+| `RecallMemory`, `SaveMemory`, `RemoveMemory` | `GET`, `POST`, `DELETE /api/workspace/memory` | `recallMemory()`, `saveMemory()`, `removeMemory()` |
+
+See the [REST reference](/docs/api/rest) and [JS platform guide](/docs/sdk/platform).
+
+<Cards>
+  <Card title="Workspace guide" href="/docs/guide/workspace" description="Layout, turn lifecycle and memory behavior." />
+  <Card title="pkg/ai" href="/docs/api/ai" description="The ToolLoopAgent behind every turn." />
+</Cards>
