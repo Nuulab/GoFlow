@@ -1,0 +1,160 @@
+---
+title: goflow connect
+description: Manage Connect connectors, project links, and runtime tokens in the local .goflow/connect.json store.
+icon: Plug
+---
+
+`goflow connect` manages third-party OAuth, API-key, and MCP connectors. It does **not** call the API server: every command opens `.goflow/connect.json` relative to the current directory with `connect.NewManager`, applies the change, and saves it.
+
+```bash title="Usage"
+goflow connect <command> [flags]
+```
+
+| Command | Description |
+| --- | --- |
+| `goflow connect discover [query]` | Search the built-in provider catalog. |
+| `goflow connect create <provider>` | Create a connector, optionally with an app-level token. |
+| `goflow connect list` | List connectors. |
+| `goflow connect token <connector-ref>` | Print a runtime token as JSON. |
+| `goflow connect attach <connector-ref>` | Link a connector to a project and environment. |
+| `goflow connect detach <connector-ref>` | Remove project links. |
+| `goflow connect delete <connector-ref>` | Delete a connector and its installations, links, and triggers. |
+
+A connector ref is `<provider>/<name>`, for example `github/gh-app`.
+
+<Callout type="info">
+`goflow server` and `cmd/server` use the same file (`connect.store`, default `.goflow/connect.json`, relative to their working directory). Every change takes an exclusive lock on `connect.json.lock`, reloads the file and writes it atomically, and reads reload it when it changed, so connectors created here appear on a running server started from the same directory without a restart.
+</Callout>
+
+## connect discover
+
+```bash title="Usage"
+goflow connect discover [query]
+```
+
+Searches provider, display name, and category (case-insensitive). With no query, prints the whole catalog: `github`, `slack`, `linear`, `notion`, `stripe`, `snowflake`, `salesforce`, and `mcp`.
+
+```bash title="Example"
+goflow connect discover code
+```
+
+```text title="Output"
+PROVIDER  NAME    CATEGORY  AUTH
+github    GitHub  code      oauth2
+```
+
+## connect create
+
+```bash title="Usage"
+goflow connect create <provider> --name <name> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--name` | | | Connector name. Required. |
+| `--auth` | | `oauth2` | Auth type: `oauth2`, `api_key`, or `mcp`. |
+| `--token` | | `""` | Initial access token or API key, installed for subject type `app`. |
+
+```bash title="Examples"
+goflow connect create github --name gh-app
+goflow connect create stripe --name billing --auth api_key --token sk_test_123
+```
+
+```text title="Output"
+✓ Created connector stripe/billing (conn_3f9a1c27b84e5d60)
+```
+
+The provider is lowercased. Scopes cannot be set from the CLI; use `POST /api/connect/connectors` with `scopes` instead.
+
+## connect list
+
+```bash title="Usage"
+goflow connect list
+```
+
+```text title="Output"
+REF             ID                     PROVIDER  AUTH
+github/gh-app   conn_7c1e0a93f25b4d68  github    oauth2
+stripe/billing  conn_3f9a1c27b84e5d60  stripe    api_key
+```
+
+## connect token
+
+Resolve the installation for a subject and print the token response.
+
+```bash title="Usage"
+goflow connect token <connector-ref> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--subject-type` | | `app` | Subject type: `app`, `user`, or `org`. |
+| `--subject-id` | | `""` | Subject ID. |
+| `--project` | | `""` | Project ID. When set, the connector must be attached to it. |
+| `--env` | | `production` | Environment used for the project link check. |
+
+```bash title="Example"
+goflow connect token stripe/billing
+```
+
+```json title="Output"
+{
+  "token": "sk_test_123",
+  "token_type": "Bearer",
+  "expires_at": "2026-12-07T10:30:00Z",
+  "scopes": null,
+  "connector": "stripe/billing"
+}
+```
+
+Tokens without an expiry report `expires_at` 15 minutes from now. Expired tokens cannot be refreshed from the CLI because no refresher is configured.
+
+## connect attach
+
+```bash title="Usage"
+goflow connect attach <connector-ref> --project <id> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--project` | | | Project ID. Required. |
+| `--env` | | `production` | Environment, for example `production`, `preview`, or `development`. |
+
+```bash title="Example"
+goflow connect attach github/gh-app --project web-app --env preview
+```
+
+```text title="Output"
+✓ Attached github/gh-app to web-app (preview)
+```
+
+## connect detach
+
+```bash title="Usage"
+goflow connect detach <connector-ref> --project <id> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--project` | | | Project ID. Required. |
+| `--env` | | `""` | Environment to detach. Empty removes the link in every environment. |
+
+```bash title="Example"
+goflow connect detach github/gh-app --project web-app
+```
+
+## connect delete
+
+```bash title="Usage"
+goflow connect delete <connector-ref>
+```
+
+Requires the exact ref (`<provider>/<name>`). Deletes the connector with its installations, links, and triggers.
+
+```bash title="Example"
+goflow connect delete stripe/billing
+```
+
+## Not available in the CLI
+
+Installing per-user credentials, listing installations or links, and managing triggers are API-only. See the [Connect REST endpoints](/docs/api/rest#connect) and the [Connect guide](/docs/guide/connect).

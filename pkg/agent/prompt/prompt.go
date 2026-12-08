@@ -23,13 +23,13 @@ type Section struct {
 
 // PromptContext provides data for prompt generation.
 type PromptContext struct {
-	AgentName    string
-	Input        string
-	History      []HistoryItem
-	State        map[string]any
-	Metadata     map[string]string
-	CallCount    int
-	Custom       map[string]any
+	AgentName string
+	Input     string
+	History   []HistoryItem
+	State     map[string]any
+	Metadata  map[string]string
+	CallCount int
+	Custom    map[string]any
 }
 
 // HistoryItem represents a conversation turn.

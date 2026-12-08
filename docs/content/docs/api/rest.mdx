@@ -1,0 +1,654 @@
+---
+title: REST API
+description: Every HTTP endpoint exposed by the GoFlow API server, with live request playgrounds.
+icon: Globe
+---
+
+The GoFlow API server (`pkg/api`) exposes agents, workflows, the AI SDK, the AI Gateway, Connect, the durable workspace, queues, events, the tool API, and an MCP endpoint over plain JSON HTTP. Every endpoint below has a playground: switch it to **Live** to send the request to your own server, or use **Mock** to see the example response.
+
+## Base URL and running the server
+
+All paths are relative to the server root. The default base URL is `http://localhost:8080`.
+
+There are two ways to run the server:
+
+<Tabs items={['cmd/server (full platform)', 'goflow server (CLI)']}>
+<Tab value="cmd/server (full platform)">
+
+```bash title="Terminal"
+go run ./cmd/server -port 8080
+```
+
+`cmd/server` wires every subsystem: the LLM, AI Gateway, Connect (persisted to `.goflow/connect.json`), the workspace agent (rooted at the current directory), the workflow engine, cron, and, when Redis is configured, the queue, worker pool, DLQ, and event store.
+
+| Flag | Env override | Default | Description |
+| --- | --- | --- | --- |
+| `-mode` | `GOFLOW_MODE` | `all` | `all`, `api`, `worker`, or `scheduler`. Only `all` and `api` start the HTTP server. |
+| `-port` | `GOFLOW_PORT` | `8080` | HTTP port. |
+| `-redis` | `GOFLOW_REDIS` | empty | Redis/DragonflyDB address. Empty means an in-memory queue (no persistence, Redis DLQ, or event store). |
+| `-concurrency` | `GOFLOW_WORKER_CONCURRENCY` | `5` | Queue worker goroutines (`all`/`worker` modes with Redis). |
+| `-verbose` | `GOFLOW_VERBOSE` | `false` | Initial `verbose_logging` setting. |
+| `-api-key` | `GOFLOW_API_KEY` | empty | Require this key on every request. See [Authentication](#authentication). |
+| `-no-mcp` | `GOFLOW_NO_MCP` | `false` | Disable `/mcp`, `/api/tools`, and `/api/mcp`. |
+
+LLM selection: `GOFLOW_LLM_PROVIDER` (`openai`, `anthropic`, `gemini`) and `GOFLOW_LLM_MODEL`; otherwise the first of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY` that is set. With no key, a stub LLM answers every request. The gateway registers a provider for each of those keys, plus `vercel` when `AI_GATEWAY_API_KEY` is set (`AI_GATEWAY_URL` overrides the endpoint).
+
+</Tab>
+<Tab value="goflow server (CLI)">
+
+```bash title="Terminal"
+goflow server -p 8080
+```
+
+The CLI server wires the LLM, tools, workflow engine, and (if reachable) Redis, but **not** the AI Gateway, workspace, or persisted Connect store. On that server `/api/gateway/generate` and `/api/workspace/run` return 503, and connectors live in memory only. See [goflow server](/docs/cli/service).
+
+</Tab>
+</Tabs>
+
+To embed the API in your own Go program, build a server with `api.NewServer(api.Config{...})` and either call `Start(port)` or mount `Handler()` on your own `http.Server`; building the handler starts the WebSocket hub. Without `Config.Queue`, jobs go to an in-memory queue (`Server.Queue()`). Call `Server.AttachWorker(worker)` (or `AttachPartitionedWorker` / `AttachBatchProcessor`) so worker status updates reach job records, events, and [queue stats](#get-apiqueuestats).
+
+## Authentication
+
+Authentication is off unless the server has an API key: `Config.APIKey` in Go, or `GOFLOW_API_KEY` / `--api-key` for `cmd/server` and `goflow server`. With a key set, every request must carry it in one of these forms:
+
+| Form | Example |
+| --- | --- |
+| Bearer token | `Authorization: Bearer <key>` |
+| API key header | `X-API-Key: <key>` |
+| Query parameter (WebSocket only) | `ws://localhost:8080/ws?token=<key>` |
+
+The `token` query parameter is accepted only on `/ws`, because browsers cannot set headers on a WebSocket handshake. Keys are compared in constant time.
+
+These routes never require the key:
+
+- `OPTIONS` requests (CORS preflights).
+- `GET /health`.
+- `/.well-known/workflow/v1/webhook/:token`, where the unguessable token is the credential.
+
+A missing or wrong key returns 401 with CORS headers and `WWW-Authenticate: Bearer realm="goflow"`:
+
+```json title="401 Unauthorized"
+{ "error": "unauthorized: missing or invalid API key" }
+```
+
+The SDK sends `Authorization: Bearer <apiKey>` on HTTP requests and appends `?token=<apiKey>` to the WebSocket URL. The playgrounds on this page send the key you enter in the connection panel.
+
+## CORS
+
+Every route is wrapped by the CORS middleware, including `/health` and the workflow webhook route:
+
+- `Access-Control-Allow-Origin` echoes the request `Origin` when it is listed in the `allowed_origins` setting or when that list contains `*`. Requests without an `Origin` header get `*`. `Vary: Origin` is always sent.
+- `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`.
+- `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, Last-Event-ID, X-Connect-Event, X-Connect-Signature, X-Connect-Environment`.
+- `Access-Control-Max-Age: 600`.
+- `OPTIONS` preflights return 204 immediately, without authentication.
+
+The default is `["*"]`. Change it at runtime with [`PUT /api/settings`](#put-apisettings). Disallowed origins are not rejected over HTTP: the server processes the request and omits the allow-origin header, so the browser blocks the response. `/ws` does reject them; see [WebSocket](/docs/api/websocket#connect).
+
+## Errors
+
+Handler errors use a single JSON shape with an appropriate status code:
+
+```json title="Error response"
+{ "error": "agent not found" }
+```
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Invalid JSON body, missing required field, or invalid value. |
+| 401 | Missing or invalid API key, or invalid Connect trigger signature. |
+| 403 | Connect token request rejected (not installed, not attached to the project). |
+| 404 | Unknown resource or sub-action (agent, job, workflow, run, hook token, connector, tool). |
+| 405 | `method not allowed` for the route. |
+| 409 | Conflict: agent exists or is running, agent run stopped, job still pending or running, workflow run not active / already running / finished, ambiguous connector reference, name taken. |
+| 413 | Request body over 1 MiB (webhooks, hooks, trigger dispatch). |
+| 429 | Workflow signal buffer full. |
+| 501 | Feature unavailable: no embedding model, queue cannot delay jobs, code mode disabled. |
+| 502 | Upstream failure: model call, agent run, workspace turn, tool call, trigger handler. |
+| 503 | Required subsystem (model, gateway, workspace, workflow engine) not configured. |
+| 504 | Agent run or tool call timed out. |
+
+A failed agent run returns its `RunResponse` (`success: false`, `error`, partial `output` and `iterations`) with the error status instead of `{ error }` alone.
+
+## Server-Sent Events
+
+Three endpoints stream: [`POST /api/agents/:id/stream`](#post-apiagentsidstream), [`POST /api/ai/stream`](#post-apiaistream), and [`GET /api/workflows/:id/stream`](#get-apiworkflowsidstream). They respond with `Content-Type: text/event-stream` and write one JSON object per event, without `event:` or `id:` fields:
+
+```text title="SSE wire format"
+data: {"type":"text-delta","text":"Goroutines whisper"}
+
+data: {"type":"finish","finish_reason":"stop","stopped_by":"completed","usage":{"input_tokens":14,"output_tokens":19,"total_tokens":33}}
+
+data: [DONE]
+
+```
+
+The AI and workflow streams end with a literal `data: [DONE]` line; the agent stream ends after its `done` or `error` frame. Request validation errors (and 404 for an unknown workflow run) are returned as normal JSON errors before the stream starts. In the SDK, `runStream`, `streamText`, and `workflow(id).stream()` parse these events for you. See [Streaming](/docs/sdk/streaming).
+
+## Health
+
+### GET /health
+
+Liveness probe. Always returns `{"status":"ok"}` while the process serves HTTP, and never requires the API key.
+
+<ApiPlayground endpoint="health.check" />
+
+## Agents
+
+Managed agents live in server memory and are lost on restart. Each one is a ReAct agent built from the server LLM and tool registry. Agent lifecycle events (`agent.started`, `agent.step`, `agent.tool_call`, `agent.completed`) are published over the [WebSocket](/docs/api/websocket) on the topic `agent:<id>`.
+
+### GET /api/agents
+
+List all agents with their status (`idle`, `running`, or `stopped`).
+
+<ApiPlayground endpoint="agents.list" />
+
+### POST /api/agents
+
+Create an agent.
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Agent ID. Generated when omitted.' },
+    max_iterations: { type: 'number', description: 'Iteration cap for this agent.', default: 'max_iterations setting' },
+  }}
+/>
+
+<ApiPlayground endpoint="agents.create" />
+
+### GET /api/agents/:id
+
+<ApiPlayground endpoint="agents.get" />
+
+### DELETE /api/agents/:id
+
+<ApiPlayground endpoint="agents.delete" />
+
+### POST /api/agents/:id/run
+
+Run a task and wait for the result. Unknown IDs are created automatically.
+
+A failed run is not reported as 200. The body is still a `RunResponse` with `success: false` and `error`, and the status says why:
+
+| Status | Cause |
+| --- | --- |
+| 504 | The run exceeded `timeout` (or `default_timeout`). |
+| 409 | The run was stopped (`POST /stop`, `DELETE`) or the client disconnected. Also returned before the run when the agent is already running. |
+| 502 | Any other failure: LLM or tool error, or `max_iterations` reached without a final answer. |
+
+The SDK throws a `GoFlowError` with that `status` and the `RunResponse` as `body`.
+
+<TypeTable
+  type={{
+    task: { type: 'string', description: 'Task for the agent.', required: true },
+    timeout: { type: 'number', description: 'Timeout in seconds.', default: 'default_timeout setting (5m)' },
+  }}
+/>
+
+<ApiPlayground endpoint="agents.run" />
+
+### POST /api/agents/:id/stream
+
+Same body as `/run`. Streams the run as it happens: `start`, then per iteration `token` (raw LLM output chunks), `thought`, `tool_call`, `tool_result`, and `step`, and finally one `done` (with `output` and `iterations`) or `error` (with `status`, the code `/run` would have returned) frame. In the SDK, `runStream()` yields the final answer and `streamEvents()` yields every frame.
+
+<ApiPlayground endpoint="agents.stream" />
+
+### POST /api/agents/:id/stop
+
+<ApiPlayground endpoint="agents.stop" />
+
+### POST /api/agents/:id/reset
+
+<ApiPlayground endpoint="agents.reset" />
+
+## Workflows
+
+Workflows must be registered with the server engine in Go (`engine.Register(...)`) before they can be started; the stock `cmd/server` registers none. Run records are kept in server memory, while run state comes from the engine (persisted to Redis when configured). Engine errors map to statuses: unknown run 404; run not active, already running, or finished 409; signal buffer full 429. See [Durable workflows](/docs/guide/durable-workflows).
+
+### GET /api/workflows
+
+<ApiPlayground endpoint="workflows.list" />
+
+### GET /api/workflows/:id
+
+<ApiPlayground endpoint="workflows.get" />
+
+### POST /api/workflows/:name/start
+
+| Param | In | Description |
+| --- | --- | --- |
+| `name` | path | Registered workflow name. |
+| `input` | body | Object passed to the workflow as initial state data. Defaults to `{}`. Any other JSON type returns 400. |
+
+Returns 201 with the run record, or 404 when no workflow with that name is registered.
+
+<ApiPlayground endpoint="workflows.start" />
+
+### POST /api/workflows/:id/pause
+
+Pausing is cooperative: the step in progress finishes first, then the run waits until it is resumed.
+
+<ApiPlayground endpoint="workflows.pause" />
+
+### POST /api/workflows/:id/resume
+
+<ApiPlayground endpoint="workflows.resume" />
+
+### POST /api/workflows/:id/signal
+
+<TypeTable
+  type={{
+    signal: { type: 'string', description: 'Signal name the workflow waits on.', required: true },
+    data: { type: 'any', description: 'Arbitrary JSON delivered with the signal.' },
+  }}
+/>
+
+The signal goes to this run only. If the run is not waiting on it yet, it is buffered and consumed by the run's next await on that name.
+
+<ApiPlayground endpoint="workflows.signal" />
+
+### GET /api/workflows/:id/stream
+
+Streams `StreamChunk` objects (`run_id`, `step_name`, `data`, `timestamp`) written by steps. The run's retained history (up to 1024 chunks) is replayed first, then live chunks follow until the run ends and `data: [DONE]` is sent. Finished runs replay their history and end immediately. An unknown run ID returns 404 before the stream starts.
+
+<ApiPlayground endpoint="workflows.stream" />
+
+### POST /api/workflows/hooks/:token
+
+Resume a workflow suspended on a hook. The raw JSON body is the hook payload; typed hooks decode and validate it (400 on failure, and the hook stays open).
+
+<ApiPlayground endpoint="workflows.hookResume" />
+
+### POST /.well-known/workflow/v1/webhook/:token
+
+Public webhook endpoint for third-party callbacks. The run receives the raw method, headers, query, and body. It never requires the API key, sends CORS headers, and returns `{ "ok": true }` or a JSON `{ "error" }`.
+
+<ApiPlayground endpoint="workflows.webhook" />
+
+## AI SDK
+
+These endpoints expose `pkg/ai`. See [AI SDK](/docs/guide/ai-sdk) for the Go API and [AI in the JS SDK](/docs/sdk/ai).
+
+### POST /api/ai/generate
+
+<TypeTable
+  type={{
+    model: { type: 'string', description: 'Gateway model ID such as openai/gpt-4o-mini, a bare model name, or "default". Routed through the gateway when one is configured; otherwise the server LLM is used.' },
+    system: { type: 'string', description: 'System prompt.' },
+    instructions: { type: 'string', description: 'Alias for system.' },
+    prompt: { type: 'string', description: 'User prompt. Required unless messages is set.' },
+    messages: { type: 'ChatMessage[]', description: 'Chat history: role, content, tool_calls, tool_call_id, tool_name.' },
+    tools: { type: 'string[]', description: 'Names of tools from the server registry. Unknown names are skipped.' },
+    tool_choice: { type: 'object', description: 'type: auto | none | required | tool, plus tool_name when type is tool.' },
+    output: { type: 'object', description: 'Structured output: kind (text, object, array, choice, json), name, schema, choices, strict.' },
+    max_steps: { type: 'number', description: 'Maximum model/tool round-trips.' },
+    gateway: { type: 'object', description: 'Routing: order, only, sort (default, latency, cost, uptime), fallbacks, allow_byok_fallback.' },
+    routing: { type: 'object', description: 'Alias for gateway; used only when gateway is absent.' },
+  }}
+/>
+
+When `output.kind` is omitted it is inferred: `choice` if `choices` is set, `object` if `schema` is set, else `json`. The response `model` is the `provider/model` the gateway tries first (or the requested spec for the server LLM).
+
+<ApiPlayground endpoint="ai.generate" />
+
+Structured output uses the same endpoint:
+
+<ApiPlayground endpoint="ai.generateObject" />
+
+### POST /api/ai/stream
+
+Same request body as `/api/ai/generate`. Event types: `text-delta`, `object-delta`, `tool-call`, `tool-result`, `tool-approval-request`, `step-finish`, `finish` (with `usage`), and `error`, then a final `result` (the `/api/ai/generate` body) and `data: [DONE]`.
+
+<ApiPlayground endpoint="ai.stream" />
+
+### POST /api/ai/embed
+
+<TypeTable
+  type={{
+    model: { type: 'string', description: 'Embedding model spec (openai/text-embedding-3-small, a bare name, or default). Used with the AI Gateway.' },
+    value: { type: 'string', description: 'Single value to embed.' },
+    values: { type: 'string[]', description: 'Batch of values. Takes precedence over value.' },
+    gateway: { type: 'object', description: 'Routing options, as for /api/ai/generate. routing is an alias.' },
+  }}
+/>
+
+With an AI Gateway, embeddings fail over across providers that support them. Without one, the server LLM is used when it implements embeddings; otherwise the endpoint returns 501.
+
+<ApiPlayground endpoint="ai.embed" />
+
+<ApiPlayground endpoint="ai.embedMany" />
+
+## AI Gateway
+
+See [AI Gateway](/docs/guide/gateway) for routing semantics.
+
+### GET /api/gateway/stats
+
+<ApiPlayground endpoint="gateway.stats" />
+
+### GET /api/gateway/providers
+
+<ApiPlayground endpoint="gateway.providers" />
+
+### POST /api/gateway/generate
+
+Same body and response as `/api/ai/generate`, but requires a configured gateway.
+
+<ApiPlayground endpoint="gateway.generate" />
+
+## Connect
+
+Connectors are addressed by ref, `<provider>/<name>` (for example `github/gh-app`), by connector ID, or by bare name when it is unique. Unknown references return 404 and a bare name shared by several providers returns 409. `cmd/server` persists Connect state to `.goflow/connect.json` in its working directory, the same file the [`goflow connect`](/docs/cli/connect) commands use. See [Connect](/docs/guide/connect).
+
+### GET /api/connect/discover
+
+<ApiPlayground endpoint="connect.discover" />
+
+### GET /api/connect/connectors
+
+<ApiPlayground endpoint="connect.list" />
+
+### POST /api/connect/connectors
+
+<TypeTable
+  type={{
+    provider: { type: 'string', description: 'Provider slug, lowercased.', required: true },
+    name: { type: 'string', description: 'Connector name, unique per provider.', required: true },
+    auth_type: { type: 'string', description: 'oauth2, api_key, or mcp.', default: 'oauth2' },
+    scopes: { type: 'string[]', description: 'Default scopes.' },
+  }}
+/>
+
+<ApiPlayground endpoint="connect.create" />
+
+### GET /api/connect/connectors/:ref
+
+<ApiPlayground endpoint="connect.get" />
+
+### DELETE /api/connect/connectors/:ref
+
+<ApiPlayground endpoint="connect.delete" />
+
+### GET /api/connect/installations
+
+<ApiPlayground endpoint="connect.installations.list" />
+
+### POST /api/connect/installations
+
+<TypeTable
+  type={{
+    connector: { type: 'string', description: 'Connector ref.', required: true },
+    subject: { type: 'object', description: 'type (app, user, org) and optional id.' },
+    access_token: { type: 'string', description: 'Access token or API key.', required: true },
+    refresh_token: { type: 'string', description: 'Optional refresh token.' },
+    token_type: { type: 'string', description: 'Token type reported by token requests.', default: 'Bearer' },
+    scopes: { type: 'string[]', description: 'Granted scopes.' },
+    expires_at: { type: 'string', description: 'RFC 3339 expiry of access_token. Omit for tokens that do not expire.' },
+  }}
+/>
+
+<ApiPlayground endpoint="connect.installations.create" />
+
+### GET /api/connect/links
+
+<ApiPlayground endpoint="connect.links.list" />
+
+### POST /api/connect/links
+
+<ApiPlayground endpoint="connect.links.attach" />
+
+### DELETE /api/connect/links
+
+<ApiPlayground endpoint="connect.links.detach" />
+
+### POST /api/connect/tokens
+
+<TypeTable
+  type={{
+    connector: { type: 'string', description: 'Connector ref.', required: true },
+    subject: { type: 'object', description: 'type and id of the installation to use. Empty type falls back to the first installation.' },
+    project_id: { type: 'string', description: 'When set, the connector must be attached to this project.' },
+    environment: { type: 'string', description: 'Environment for the link check.', default: 'production' },
+    scopes: { type: 'string[]', description: 'Scopes to report; defaults to installation, then connector scopes.' },
+  }}
+/>
+
+<ApiPlayground endpoint="connect.tokens" />
+
+### GET /api/connect/triggers
+
+<ApiPlayground endpoint="connect.triggers.list" />
+
+### POST /api/connect/triggers
+
+The signing secret is write-only: responses carry `has_signing_secret` instead.
+
+<ApiPlayground endpoint="connect.triggers.create" />
+
+### POST /api/connect/triggers/:ref
+
+| Header | Description |
+| --- | --- |
+| `X-Connect-Event` | Event name matched against each trigger's `event`. |
+| `X-Connect-Signature` | `sha256=<hex>` HMAC-SHA256 of the raw body with the trigger's `signing_secret`. Required for signed triggers. |
+| `X-Connect-Environment` | Optional. Only triggers whose `environment` is empty, `*`, or equal are dispatched. `?environment=` works too. |
+
+<ApiPlayground endpoint="connect.triggers.dispatch" />
+
+### DELETE /api/connect/triggers/:id
+
+<ApiPlayground endpoint="connect.triggers.delete" />
+
+## Workspace
+
+The durable workspace agent stores sessions and memory on disk under its workspace directory. See [Workspace](/docs/guide/workspace).
+
+### POST /api/workspace/run
+
+<TypeTable
+  type={{
+    session_id: { type: 'string', description: 'Session to continue or create. Generated when omitted.' },
+    principal: { type: 'string', description: 'Caller identity used to scope memory.' },
+    message: { type: 'string', description: 'User message for this turn.', required: true },
+  }}
+/>
+
+<ApiPlayground endpoint="workspace.run" />
+
+### GET /api/workspace/sessions
+
+<ApiPlayground endpoint="workspace.sessions.list" />
+
+### GET /api/workspace/sessions/:id
+
+<ApiPlayground endpoint="workspace.sessions.get" />
+
+### GET /api/workspace/skills
+
+<ApiPlayground endpoint="workspace.skills" />
+
+### GET /api/workspace/memory
+
+<ApiPlayground endpoint="workspace.memory.recall" />
+
+### POST /api/workspace/memory
+
+<ApiPlayground endpoint="workspace.memory.save" />
+
+### DELETE /api/workspace/memory
+
+<ApiPlayground endpoint="workspace.memory.remove" />
+
+## Queue and jobs
+
+Job routes are served under both `/api/jobs` and `/api/queue/jobs`, and stats under both `/api/stats` and `/api/queue/stats`. The job list is the server's in-memory record (latest 10,000) of jobs enqueued through this API. Workers attached with `Server.AttachWorker` write their status changes back to it, record `job.*` events, and supply the worker counters in stats. See [Queues](/docs/guide/queues).
+
+### GET /api/queue/stats
+
+<ApiPlayground endpoint="queue.stats" />
+
+### POST /api/queue/enqueue
+
+<TypeTable
+  type={{
+    name: { type: 'string', description: 'Job type. Required unless type is set.' },
+    type: { type: 'string', description: 'Alias for name.' },
+    data: { type: 'any', description: 'Job payload.', default: '{}' },
+    payload: { type: 'any', description: 'Alias for data; used when data is absent.' },
+    priority: { type: 'number', description: 'Job priority.', default: '0' },
+    max_retries: { type: 'number', description: 'Retry budget.', default: '3' },
+    metadata: { type: 'Record<string, string>', description: 'String metadata attached to the job.' },
+    delay_ms: { type: 'number', description: 'Hold the job this many milliseconds. The record is scheduled with run_at set. 501 if the queue cannot delay jobs.' },
+  }}
+/>
+
+<ApiPlayground endpoint="queue.enqueue" />
+
+### GET /api/jobs
+
+<ApiPlayground endpoint="queue.jobs.list" />
+
+### GET /api/jobs/:id
+
+<ApiPlayground endpoint="queue.jobs.get" />
+
+### POST /api/jobs/:id/retry
+
+Only finished jobs can be retried: a pending, scheduled, or running job returns 409.
+
+<ApiPlayground endpoint="queue.jobs.retry" />
+
+## Dead-letter queue
+
+DLQ routes are served under both `/api/dlq` and `/api/queue/dlq`.
+
+### GET /api/dlq
+
+<ApiPlayground endpoint="dlq.list" />
+
+### POST /api/dlq/:id/retry
+
+<ApiPlayground endpoint="dlq.retry" />
+
+### POST /api/dlq/retry-all
+
+<ApiPlayground endpoint="dlq.retryAll" />
+
+### POST /api/dlq/purge
+
+<ApiPlayground endpoint="dlq.purgePost" />
+
+### DELETE /api/dlq
+
+<ApiPlayground endpoint="dlq.purge" />
+
+## Events
+
+Event types recorded by the API: `job.queued`, `job.retried`, `workflow.started`, `workflow.paused`, `workflow.resumed`, and `workflow.signal`. Attached workers add `job.started`, `job.completed`, `job.retried`, and `job.dlq`. Durations are in milliseconds (`duration_ms`). Each recorded event is also pushed to WebSocket clients on `job:<id>` / `jobs` or `workflow:<id>` / `workflows`.
+
+### GET /api/events
+
+<ApiPlayground endpoint="events.list" />
+
+## Settings and channels
+
+Settings are held in memory and reset on restart.
+
+### GET /api/settings
+
+<ApiPlayground endpoint="settings.get" />
+
+### PUT /api/settings
+
+A partial update: omitted fields keep their current value. `PATCH` is accepted too. Returns the full settings.
+
+<TypeTable
+  type={{
+    max_iterations: { type: 'number', description: 'Agent iteration cap for newly created agents. Must be greater than 0.' },
+    default_timeout: { type: 'number | string', description: 'Run timeout in seconds (120) or a duration string ("90s", "5m"). Must be greater than 0.' },
+    verbose_logging: { type: 'boolean', description: 'Verbose agent logging for new agents.' },
+    allowed_origins: { type: 'string[]', description: 'CORS and WebSocket origin allow-list. Replaces the list.' },
+  }}
+/>
+
+<ApiPlayground endpoint="settings.update" />
+
+### POST /api/channels
+
+<ApiPlayground endpoint="channels.publish" />
+
+## Tools
+
+The tool API serves every tool the server exposes under qualified names `<source>.<tool>`: `goflow.*` (this REST API as tools), `server.*` (the Go tool registry), `custom.*` (custom definitions), and one namespace per upstream MCP server. These routes, `/mcp`, and `/api/mcp/servers` are mounted only when MCP is enabled (`Config.MCP`; on by default in `cmd/server`, off with `-no-mcp`).
+
+### GET /api/tools
+
+<ApiPlayground endpoint="tools.search" />
+
+### GET /api/tools/:name
+
+<ApiPlayground endpoint="tools.describe" />
+
+### POST /api/tools/:name/call
+
+<ApiPlayground endpoint="tools.call" />
+
+### POST /api/tools/batch
+
+<ApiPlayground endpoint="tools.batch" />
+
+### POST /api/tools/run
+
+<ApiPlayground endpoint="tools.run" />
+
+### GET /api/tools/definitions
+
+<ApiPlayground endpoint="tools.definitions.list" />
+
+### POST /api/tools/definitions
+
+<ApiPlayground endpoint="tools.definitions.create" />
+
+### GET /api/tools/definitions/:name
+
+<ApiPlayground endpoint="tools.definitions.get" />
+
+### PUT /api/tools/definitions/:name
+
+<ApiPlayground endpoint="tools.definitions.update" />
+
+### DELETE /api/tools/definitions/:name
+
+<ApiPlayground endpoint="tools.definitions.delete" />
+
+### POST /api/tools/definitions/:name/test
+
+<ApiPlayground endpoint="tools.definitions.test" />
+
+## MCP
+
+### /mcp
+
+The Model Context Protocol endpoint (Streamable HTTP) accepts `POST`, `GET`, and `DELETE`. Connect an MCP client to `http://localhost:8080/mcp` with `Authorization: Bearer <key>` when an API key is set.
+
+<ApiPlayground endpoint="mcp.endpoint" />
+
+### GET /api/mcp/servers
+
+<ApiPlayground endpoint="mcp.servers.list" />
+
+### POST /api/mcp/servers
+
+<ApiPlayground endpoint="mcp.servers.add" />
+
+### DELETE /api/mcp/servers/:name
+
+<ApiPlayground endpoint="mcp.servers.remove" />
+
+## Next steps
+
+<Cards>
+  <Card title="WebSocket" href="/docs/api/websocket" description="Real-time agent, job, and channel events over /ws." />
+  <Card title="JavaScript SDK" href="/docs/sdk" description="Typed client for every endpoint on this page." />
+  <Card title="CLI" href="/docs/cli" description="Drive the API from the terminal." />
+</Cards>

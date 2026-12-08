@@ -273,16 +273,17 @@ func jsonFormatTool() *Tool {
 		Description("Format/prettify JSON").
 		Param("json", "string", "JSON to format").
 		Handler(func(ctx context.Context, input string) (string, error) {
-			var params struct {
-				JSON string `json:"json"`
-			}
-			if err := json.Unmarshal([]byte(input), &params); err != nil {
-				params.JSON = input
-			}
-
+			// Single string parameter: the builder passes the "json" value
+			// directly (or the raw input when it was not wrapped).
 			var data any
-			if err := json.Unmarshal([]byte(params.JSON), &data); err != nil {
-				return "", err
+			if err := json.Unmarshal([]byte(input), &data); err != nil {
+				return "", fmt.Errorf("invalid JSON: %w", err)
+			}
+			// {"json": <object>} (value not sent as a string) arrives raw.
+			if m, ok := data.(map[string]any); ok && len(m) == 1 {
+				if inner, ok := m["json"]; ok {
+					data = inner
+				}
 			}
 
 			formatted, err := json.MarshalIndent(data, "", "  ")
@@ -449,12 +450,12 @@ func conversionTool() *Tool {
 
 			// Length conversions
 			conversionFactors := map[string]map[string]float64{
-				"meters":     {"feet": 3.28084, "inches": 39.3701, "km": 0.001, "miles": 0.000621371},
-				"feet":       {"meters": 0.3048, "inches": 12, "miles": 0.000189394},
-				"km":         {"miles": 0.621371, "meters": 1000},
-				"miles":      {"km": 1.60934, "meters": 1609.34, "feet": 5280},
-				"kg":         {"lbs": 2.20462, "grams": 1000},
-				"lbs":        {"kg": 0.453592, "grams": 453.592},
+				"meters": {"feet": 3.28084, "inches": 39.3701, "km": 0.001, "miles": 0.000621371},
+				"feet":   {"meters": 0.3048, "inches": 12, "miles": 0.000189394},
+				"km":     {"miles": 0.621371, "meters": 1000},
+				"miles":  {"km": 1.60934, "meters": 1609.34, "feet": 5280},
+				"kg":     {"lbs": 2.20462, "grams": 1000},
+				"lbs":    {"kg": 0.453592, "grams": 453.592},
 			}
 
 			if factors, ok := conversionFactors[params.From]; ok {

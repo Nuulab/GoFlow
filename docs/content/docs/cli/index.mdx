@@ -1,0 +1,226 @@
+---
+title: CLI Overview
+description: Install the goflow command-line tool and learn its global flags, configuration, environment variables, and command map.
+icon: SquareTerminal
+---
+
+`goflow` is a Cobra-based CLI (`cmd/goflow`) for running the GoFlow platform (server, workers, scheduler), running agents locally, operating a GoFlow API server (jobs, workflows, DLQ, events, tools, MCP servers), serving GoFlow to AI clients over MCP, managing Connect connectors, and scaffolding durable workspaces.
+
+## Install
+
+Go 1.26 or newer is required (see `go.mod`).
+
+```bash title="Terminal"
+go install github.com/nuulab/goflow/cmd/goflow@latest
+goflow --version
+```
+
+From a clone of the repository:
+
+```bash title="Terminal"
+git clone https://github.com/nuulab/goflow
+cd goflow
+go install ./cmd/goflow
+```
+
+`goflow --version` prints the module version when installed with `go install ...@<version>`, `dev` for local builds, or the value set at build time with `-ldflags "-X github.com/nuulab/goflow/cmd/goflow/cmd.Version=v1.2.3"` (the Docker image does this).
+
+## Global flags
+
+These persistent flags apply to every command.
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--config` | | `""` | Config file path. When empty, `goflow.yaml` (or `goflow.yml`) is searched in `.` then `~/.goflow`. |
+| `--verbose` | `-v` | `false` | Verbose output. Prints the config file used (to stderr); `goflow server` also enables verbose API logging. |
+| `--url` | | `http://localhost:8080` | GoFlow server URL for API-backed commands (`api.url`, `GOFLOW_API_URL` or `GOFLOW_URL`). |
+| `--api-key` | | `""` | API key (`api.key`, `GOFLOW_API_KEY`). Clients send it as `Authorization: Bearer <key>`; `goflow server` requires it on every request when set. |
+| `--redis` | | `""` | Redis/DragonflyDB address for `server`, `worker`, and `scheduler` (`queue.redis`, `GOFLOW_REDIS`). Empty uses an in-memory queue. |
+| `--help` | `-h` | | Help for any command. |
+| `--version` | | | Print the CLI version. |
+
+<Callout type="info">
+Two subcommands define a local flag with the same name as a global one, and the local flag wins:
+
+- On `goflow mcp add`, `--url` is the upstream MCP server's URL. Point the command at your GoFlow server with `GOFLOW_URL` or `api.url` instead.
+- On `goflow mcp serve`, `--config` is the upstream MCP servers file (default `.goflow/mcp.json`), not `goflow.yaml`. `goflow.yaml` is still found in the default locations.
+</Callout>
+
+## Configuration
+
+The CLI reads an optional YAML file: the `--config` path, else `./goflow.yaml` (or `.yml`), else `~/.goflow/goflow.yaml`. Copy the repository's `config.example.yaml` to start:
+
+```bash title="Terminal"
+cp config.example.yaml goflow.yaml
+```
+
+Before parsing, `${VAR}` and `${VAR:-default}` are replaced with environment variables, so secrets can stay out of the file. Bare `$VAR` is left as is, and `$${VAR}` produces a literal `${VAR}`.
+
+```yaml title="goflow.yaml"
+# Client settings: job, workflow, dlq, queue, events, tools and mcp commands
+api:
+  url: "http://localhost:8080"   # --url, GOFLOW_API_URL or GOFLOW_URL
+  key: "${GOFLOW_API_KEY}"        # --api-key, GOFLOW_API_KEY
+  timeout: "60s"                  # HTTP client timeout
+
+# goflow server
+server:
+  port: 8080                      # --port, GOFLOW_PORT
+  mode: "all"                     # all | api | worker | scheduler (--mode, GOFLOW_MODE)
+  cors:
+    allowed_origins: ["*"]
+
+# Queue backend for server/worker/scheduler. Empty redis = in-memory queue.
+queue:
+  redis: ""                       # --redis, GOFLOW_REDIS
+  password: ""                    # GOFLOW_REDIS_PASSWORD
+  database: 0                     # GOFLOW_REDIS_DATABASE
+
+worker:
+  concurrency: 5                  # --concurrency
+
+# Default chat model for goflow agent and goflow server
+llm:
+  provider: ""                    # openai | anthropic (claude) | gemini (google)
+  api_key: ""                     # e.g. "${OPENAI_API_KEY}"
+  model: ""                       # empty: provider default (OpenAI: gpt-6.2-sol)
+  base_url: ""                    # OpenAI- or Anthropic-compatible endpoint
+
+# Agent defaults (goflow agent, API agents, agent_task jobs)
+agent:
+  max_iterations: 10
+  default_timeout: "5m"
+  verbose: false
+
+workflow:
+  persistence: true               # persist runs to Redis when queue.redis is set
+
+cron:
+  enabled: true
+  jobs: []                        # see /docs/cli/service#cron-jobs
+
+mcp:
+  enabled: true                   # --no-mcp
+  mode: "gateway"                 # gateway | direct (--mcp-mode)
+  manage_tools: false             # --mcp-manage-tools
+  allow_script_tools: false       # --mcp-allow-script-tools
+  read_only: false                # --mcp-read-only
+  code_mode: true                 # false = --no-code-mode
+  upstreams_file: ".goflow/mcp.json"
+  tools_file: ".goflow/tools.json"
+
+tools:
+  allowed_env: []                 # --tools-allowed-env, GOFLOW_TOOLS_ALLOWED_ENV
+  allow_private_network: false    # --tools-allow-private-network
+
+connect:
+  store: ".goflow/connect.json"
+
+workspace:
+  dir: "."
+```
+
+The file is validated when it loads. An unknown `llm.provider` (accepted values: `openai`, `anthropic`, `claude`, `gemini`, `google`), an invalid `mcp.mode`, or an invalid `server.mode` makes every command fail with an error that names the file.
+
+### Environment overrides
+
+Every key can be set with an environment variable named `GOFLOW_` plus the key in upper case, with dots and dashes turned into underscores: `api.url` is `GOFLOW_API_URL`, `server.port` is `GOFLOW_SERVER_PORT`, `mcp.read_only` is `GOFLOW_MCP_READ_ONLY`. List keys such as `tools.allowed_env` accept a comma-separated value.
+
+Some keys also have a shorter alias, checked after the canonical name:
+
+| Key | Aliases |
+| --- | --- |
+| `api.url` | `GOFLOW_URL` |
+| `queue.redis` | `GOFLOW_REDIS` |
+| `queue.password` | `GOFLOW_REDIS_PASSWORD` |
+| `queue.database` | `GOFLOW_REDIS_DATABASE` |
+| `server.port` | `GOFLOW_PORT` |
+| `server.mode` | `GOFLOW_MODE` |
+| `llm.provider` | `GOFLOW_LLM_PROVIDER` |
+| `llm.model` | `GOFLOW_LLM_MODEL` |
+
+Precedence is: command-line flag, then environment variable, then config file, then the built-in default.
+
+## Environment variables
+
+| Variable | Used by | Description |
+| --- | --- | --- |
+| `GOFLOW_API_KEY` | all API-backed commands, `server`, `mcp serve` | API key. Clients send it; the server requires it when set. |
+| `GOFLOW_URL`, `GOFLOW_API_URL` | API-backed commands, `mcp serve` | GoFlow server URL. |
+| `GOFLOW_REDIS` | `server`, `worker`, `scheduler` | Redis/DragonflyDB address. |
+| `GOFLOW_TOOLS_ALLOWED_ENV` | `server`, `mcp serve` | Comma-separated env vars custom HTTP tools may read via `{{env.NAME}}`. |
+| `OPENAI_API_KEY` | `agent`, `server`, `dev` | Selects and authenticates OpenAI when no provider is configured. |
+| `OPENAI_BASE_URL` | `agent`, `server` | OpenAI-compatible endpoint when `llm.base_url` is empty. |
+| `ANTHROPIC_API_KEY` | `agent`, `server`, `dev` | Selects and authenticates Anthropic. |
+| `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `agent`, `server`, `dev` | Selects and authenticates Gemini (`GEMINI_API_KEY` first). |
+| `AI_GATEWAY_API_KEY`, `AI_GATEWAY_URL` | `server`, `dev` | Registers the `vercel` AI Gateway provider. |
+| `NO_COLOR` | all | Disables colored output. |
+
+## API-backed vs local commands
+
+Commands that talk to a running API server use `api.url` with the `api.timeout` HTTP timeout (default 60s) and send the API key when one is set. A failed request prints `API error (<status>): <message>`; a 401 adds a hint to set `--api-key` or `GOFLOW_API_KEY`.
+
+| Talks to the API server | Runs locally |
+| --- | --- |
+| `job`, `workflow`, `dlq`, `queue`, `events`, `tools`, `mcp add`, `mcp list`, `mcp remove` | `agent`, `connect`, `init`, `dev`, `server`, `worker`, `scheduler`, `mcp new`, `mcp config` |
+
+`goflow mcp serve` runs locally and calls the API server for its `goflow` tools.
+
+## Exit status
+
+Every command exits with status 1 on failure (invalid arguments or JSON, an unreachable server, an API error, a failed agent run, a failed tool batch or script) and prints the error to stderr. Success exits 0.
+
+## Command map
+
+| Command | Subcommands | Page |
+| --- | --- | --- |
+| `goflow server`, `goflow worker`, `goflow scheduler` | | [Services](/docs/cli/service) |
+| `goflow agent [task]` | | [Agent](/docs/cli/agent) |
+| `goflow job` | `list`, `enqueue`, `retry`, `status` | [Jobs](/docs/cli/jobs) |
+| `goflow workflow` | `list`, `start`, `status`, `signal`, `pause`, `resume` | [Workflows](/docs/cli/workflows) |
+| `goflow mcp` | `serve`, `new`, `add`, `list`, `remove`, `config` | [MCP](/docs/cli/mcp) |
+| `goflow tools` | `search`, `describe`, `call`, `batch`, `run`, `definitions`, `create`, `update`, `delete`, `test` | [Tools](/docs/cli/tools) |
+| `goflow connect` | `discover`, `create`, `list`, `token`, `attach`, `detach`, `delete` | [Connect](/docs/cli/connect) |
+| `goflow init [dir]`, `goflow dev [dir]` | | [Workspace](/docs/cli/workspace) |
+| `goflow dlq` | `list`, `retry`, `retry-all`, `purge` | [Operations](/docs/cli/ops) |
+| `goflow queue` | `stats` | [Operations](/docs/cli/ops) |
+| `goflow events` | | [Operations](/docs/cli/ops) |
+| `goflow completion` | `bash`, `zsh`, `fish`, `powershell` | Cobra built-in |
+| `goflow help [command]` | | Cobra built-in |
+
+## Shell completion
+
+```bash title="Terminal"
+# zsh
+goflow completion zsh > "${fpath[1]}/_goflow"
+
+# bash
+goflow completion bash > /etc/bash_completion.d/goflow
+```
+
+## Quick tour
+
+```bash title="Terminal"
+# Start the platform in one terminal
+export OPENAI_API_KEY=sk-...
+export GOFLOW_API_KEY=$(openssl rand -hex 24)
+goflow server
+
+# In another (with the same GOFLOW_API_KEY): enqueue a job and inspect the queue
+goflow job enqueue -t ai_generate -d '{"prompt":"Write a haiku about queues"}'
+goflow queue stats
+goflow events -f
+
+# Use the tool API
+goflow tools search queue
+goflow tools call goflow.queue_stats
+
+# Run an agent directly against your LLM, with tools
+goflow agent "What is 15% of 240?" --tools math
+```
+
+<Cards>
+  <Card title="Services" href="/docs/cli/service" description="Run the server, workers, and scheduler." />
+  <Card title="MCP" href="/docs/cli/mcp" description="Serve GoFlow to Claude, Cursor, Codex and OpenAI." />
+  <Card title="REST API" href="/docs/api/rest" description="The endpoints behind the API-backed commands." />
+</Cards>

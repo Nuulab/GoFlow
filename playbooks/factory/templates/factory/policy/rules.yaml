@@ -1,0 +1,109 @@
+# Permit rules and merge policy (read by pkg/factory/policy).
+#
+# Evaluation: rules are read top to bottom; the first rule whose `when`
+# matches decides, and a `deny` anywhere above an `allow` wins. Anything no
+# rule allows is denied. Project overlays may only TIGHTEN these defaults
+# (remove a tier from auto_merge_tiers, add a deny, lower a limit); a looser
+# overlay is refused. The rules hash (sha256 of the canonical form) is
+# recorded with every decision.
+schema_version: 1
+
+# Risk tiers. The tier is a structured field of the work order (and, once the
+# gate reads policy/risk.toml, the highest tier any changed path maps to).
+tiers:
+  t0:
+    covers: Documentation and new tests
+    merge: auto
+  t1:
+    covers: Display-only UI
+    merge: auto
+  t2:
+    covers: Business logic (the default tier)
+    merge: auto
+  t3:
+    covers: Money, sign-in, access control, secrets, infrastructure, migrations, the pipeline
+    merge: person   # exactly one person approves the receipt and the diff
+
+default_tier: t2
+
+# Tiers that may merge on a passing, verified receipt with no person.
+# Narrow it to make more work wait for a person. t3 can never be listed.
+auto_merge_tiers: [t0, t1, t2]
+
+qa_gate:
+  retry_limit: 3        # counted failures before the mission is blocked (qa_retries_exhausted)
+  stage_attempts: 2     # runs of a stage that errors before stage_error
+  check_timeout_seconds: 600
+
+permits:
+  # ── Merging ─────────────────────────────────────────────────────────
+  - id: merge.receipt-not-pass
+    action: merge
+    effect: deny
+    when: { receipt: [fail, error, stale, unverifiable, missing] }
+    reason: Never relabel a failure; a receipt is valid only for its exact head.
+  - id: merge.force
+    action: merge
+    effect: deny
+    when: { force: true }
+    reason: Never force-merge; the merge is a compare-and-swap at the receipt's head.
+  - id: merge.auto
+    action: merge
+    effect: allow
+    when: { tier_in: auto_merge_tiers, receipt: [pass] }
+  - id: merge.t3
+    action: merge
+    effect: require_approval
+    when: { tier: [t3] }
+    approval:
+      kind: merge_t3
+      count: 1
+      by: person
+      excludes: [author, commit_author]   # a requester never approves their own change
+
+  # ── Approvals ──────────────────────────────────────────────────────
+  - id: approve.person-only
+    action: approve
+    effect: deny
+    when: { actor_kind: [agent, system, bot] }
+    reason: Only a person approves; names like agent:…, system or …[bot] are refused.
+
+  # ── Git ────────────────────────────────────────────────────────────
+  - id: git.agents-never-push
+    action: git.push
+    effect: deny
+    when: { actor_kind: [agent] }
+    reason: The factory commits, pushes and merges; agents only edit files.
+  - id: git.no-dotgit
+    action: file.write
+    effect: deny
+    when: { path_glob: [".git/**", "**/.git/**"] }
+
+  # ── The factory's own files ─────────────────────────────────────────
+  - id: factory.agents-never-edit-factory
+    action: file.write
+    effect: deny
+    when: { actor_kind: [agent], path_glob: ["factory/**", ".factory/**", "CODEOWNERS", ".github/CODEOWNERS"] }
+    reason: Skills, prompts, evals and policy change only through a reviewed pull request.
+
+  # ── Commands, network, tools ────────────────────────────────────────
+  - id: command.no-shells
+    action: command.run
+    effect: deny
+    when: { executable: [sh, bash, zsh, env, xargs, sudo, su, nohup, timeout, nice] }
+  - id: command.shell-allow
+    action: command.run
+    effect: allow
+    when: { executable_in: project.settings.shell_allow }
+  - id: network.default-deny
+    action: network.connect
+    effect: deny
+    when: { egress_profile: [none] }
+  - id: network.egress-profile
+    action: network.connect
+    effect: allow
+    when: { host_in: egress.allow }
+  - id: mcp.grants
+    action: mcp.call
+    effect: allow
+    when: { tool_in: role.mcpGrants }

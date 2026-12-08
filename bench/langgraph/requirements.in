@@ -1,0 +1,4 @@
+# Top-level pins (all released before 2026-11-23). Full lock: requirements.txt
+langgraph==1.2.24
+langchain==1.5.2
+langchain-core==1.8.4

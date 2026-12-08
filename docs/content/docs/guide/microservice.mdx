@@ -1,0 +1,436 @@
+---
+title: Microservice Architecture
+description: Split a GoFlow application into API, worker and scheduler processes that share DragonflyDB, with your own job handlers and workflows.
+icon: Boxes
+---
+
+A production GoFlow system usually runs three kinds of process against one DragonflyDB/Redis instance:
+
+<Mermaid
+  chart={`flowchart TB
+  LB[Load balancer] --> API1[API replica]
+  LB --> API2[API replica]
+  EXT[Webhook senders] --> API1
+  API1 & API2 -->|enqueue jobs,<br/>start workflows| DB[(DragonflyDB)]
+  DB --> W1[Worker]
+  DB --> W2[Worker]
+  DB --> W3[Worker]
+  SCH[Scheduler<br/>single instance] -->|cron runs,<br/>delayed jobs| DB`}
+/>
+
+| Process | Responsibility | Scale |
+| --- | --- | --- |
+| API | REST/WebSocket, webhooks, enqueues jobs, runs agents and workflows started over HTTP | Horizontally, with the caveats below |
+| Worker | Dequeues jobs and runs your handlers | Horizontally, by queue depth |
+| Scheduler | Cron-triggered workflows, moves delayed jobs to the queue | Exactly one instance |
+
+## goflow-server modes or your own binaries
+
+`goflow-server -mode api|worker|scheduler` (or `goflow server|worker|scheduler`) splits the stock server into these roles. Both share one wiring (`internal/app` in the GoFlow repository): the LLM and AI Gateway, workspace agent, file-locked Connect store, Redis queue, workers attached to the API, workflow engine and cron, MCP at `/mcp`, `GOFLOW_API_KEY` auth and graceful shutdown. Worker mode requires Redis.
+
+The stock roles handle built-in work only:
+
+| Built-in | Kind | Payload / input |
+| --- | --- | --- |
+| `agent_task` | Job type and workflow | `{"task", "tools", "max_iterations", "system_prompt", "model"}`; tools limited to the `web`, `data` and `math` toolkits |
+| `ai_generate` | Job type and workflow | `{"prompt", "system", "model", "temperature", "max_tokens"}` |
+| `workflow_start` | Job type | `{"workflow", "input"}` starts a registered workflow |
+
+`goflow scheduler` runs `cron.jobs` from `goflow.yaml` against these workflows. Inside the GoFlow repository you can add your own with registration hooks, which every entry point picks up:
+
+```go title="internal/app/myhooks.go (in the GoFlow repository)"
+func init() {
+    app.RegisterWorkflow("daily-report", func(a *app.App) (*workflow.Workflow, error) {
+        return workflow.New("daily-report").
+            Step("run", func(ctx context.Context, s *workflow.State) (any, error) {
+                return a.RunAgentTask(ctx, app.AgentTask{Task: "Summarize yesterday's orders", Tools: []string{"web"}})
+            }).Then().Build(), nil
+    })
+    app.RegisterJobHandler("send_email", func(a *app.App) queue.Handler {
+        return func(ctx context.Context, job *queue.Job) error { /* ... */ return nil }
+    })
+}
+```
+
+`internal/app` can't be imported from other modules. For an application in its own module, build your own three binaries on the library, sharing one package that defines job handlers and workflows. The rest of this page does that.
+
+## Project layout
+
+```text title="Layout"
+myapp/
+├── cmd/
+│   ├── api/main.go
+│   ├── worker/main.go
+│   └── scheduler/main.go
+├── internal/app/app.go
+├── Dockerfile
+├── docker-compose.yml
+└── go.mod
+```
+
+<Steps>
+<Step>
+
+### Shared code
+
+Configuration comes from environment variables, and every process registers the same workflows and handlers.
+
+```go title="internal/app/app.go"
+package app
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "os"
+    "strconv"
+
+    "github.com/nuulab/goflow/pkg/queue"
+    "github.com/nuulab/goflow/pkg/workflow"
+)
+
+type Config struct {
+    RedisAddr   string
+    QueueName   string
+    Port        int
+    Concurrency int
+}
+
+func LoadConfig() Config {
+    return Config{
+        RedisAddr:   getenv("REDIS_ADDR", "localhost:6379"),
+        QueueName:   getenv("QUEUE_NAME", "myapp:jobs"),
+        Port:        atoi(getenv("PORT", "8080")),
+        Concurrency: atoi(getenv("WORKER_CONCURRENCY", "10")),
+    }
+}
+
+func Queue(cfg Config) *queue.DragonflyQueue {
+    q, err := queue.NewDragonflyQueue(queue.Config{Address: cfg.RedisAddr, QueueName: cfg.QueueName})
+    if err != nil {
+        log.Fatalf("queue: %v", err)
+    }
+    return q
+}
+
+// Workflows returns every workflow the system can run.
+func Workflows() []*workflow.Workflow {
+    return []*workflow.Workflow{
+        workflow.New("daily-report").
+            Step("collect", func(ctx context.Context, s *workflow.State) (any, error) {
+                return map[string]any{"orders": 42}, nil
+            }).Then().
+            Step("send", func(ctx context.Context, s *workflow.State) (any, error) {
+                log.Printf("report: %v", s.StepResults["collect"])
+                return nil, nil
+            }).Then().
+            Build(),
+    }
+}
+
+type EmailPayload struct {
+    To      string `json:"to"`
+    Subject string `json:"subject"`
+}
+
+// RegisterHandlers attaches every job handler to a worker.
+func RegisterHandlers(w *queue.Worker) {
+    w.Handle("send_email", func(ctx context.Context, job *queue.Job) error {
+        var p EmailPayload
+        if err := job.UnmarshalPayload(&p); err != nil {
+            return fmt.Errorf("bad payload: %w", err)
+        }
+        log.Printf("sending %q to %s", p.Subject, p.To)
+        return nil
+    })
+    w.Handle("process_order", func(ctx context.Context, job *queue.Job) error {
+        log.Printf("order job %s: %s", job.ID, job.Payload)
+        return nil
+    })
+}
+
+func getenv(k, def string) string {
+    if v := os.Getenv(k); v != "" {
+        return v
+    }
+    return def
+}
+
+func atoi(s string) int {
+    n, err := strconv.Atoi(s)
+    if err != nil {
+        log.Fatalf("invalid number %q", s)
+    }
+    return n
+}
+```
+
+</Step>
+<Step>
+
+### API process
+
+Serves the REST API, WebSocket and MCP endpoint on `PORT`, and webhooks on `:8081`. With `APIKey` set, every route except `/health`, CORS preflights and the workflow webhook route requires the key.
+
+```go title="cmd/api/main.go"
+package main
+
+import (
+    "context"
+    "log"
+    "net/http"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+
+    "github.com/nuulab/goflow/pkg/api"
+    "github.com/nuulab/goflow/pkg/llm/openai"
+    "github.com/nuulab/goflow/pkg/queue"
+    "github.com/nuulab/goflow/pkg/tools"
+    "github.com/nuulab/goflow/pkg/webhook"
+    "github.com/nuulab/goflow/pkg/workflow"
+
+    "example.com/myapp/internal/app"
+)
+
+func main() {
+    cfg := app.LoadConfig()
+    q := app.Queue(cfg)
+    defer q.Close()
+
+    engine := workflow.NewEngine(workflow.NewPersistence(q.Client()))
+    for _, wf := range app.Workflows() {
+        engine.Register(wf)
+    }
+
+    registry := tools.BuiltinTools()
+    _ = registry.Register(tools.CalculatorTool())
+
+    srv := api.NewServer(api.Config{
+        LLM:        openai.New(""), // default model gpt-6.2-sol
+        APIKey:     os.Getenv("API_KEY"), // require "Authorization: Bearer <key>"
+        MCP:        &api.MCPConfig{},    // MCP at /mcp, tool API at /api/tools (gateway mode)
+        Registry:   registry,
+        Engine:     engine,
+        Queue:      q,
+        DLQ:        queue.NewDLQ(q.Client(), "jobs"),
+        EventStore: queue.NewEventStore(q.Client()),
+        Settings: &api.Settings{
+            MaxIterations:  10,
+            DefaultTimeout: 5 * time.Minute,
+            AllowedOrigins: []string{"https://app.example.com"},
+        },
+    })
+
+    wh := webhook.NewWebhookHandler(q, engine)
+    wh.SetGlobalSecret(os.Getenv("WEBHOOK_SECRET"))
+    wh.RegisterJobWebhook("/orders", "process_order")
+    hooks := http.NewServeMux()
+    hooks.Handle("/webhooks/", wh.Handler())
+    go func() { log.Fatal(http.ListenAndServe(":8081", hooks)) }()
+
+    go func() {
+        sig := make(chan os.Signal, 1)
+        signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+        <-sig
+        ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+        defer cancel()
+        _ = srv.Stop(ctx)
+    }()
+
+    if err := srv.Start(cfg.Port); err != nil && err != http.ErrServerClosed {
+        log.Fatal(err)
+    }
+}
+```
+
+</Step>
+<Step>
+
+### Worker process
+
+```go title="cmd/worker/main.go"
+package main
+
+import (
+    "context"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+
+    "github.com/nuulab/goflow/pkg/queue"
+
+    "example.com/myapp/internal/app"
+)
+
+func main() {
+    cfg := app.LoadConfig()
+    q := app.Queue(cfg)
+    defer q.Close()
+
+    hostname, _ := os.Hostname()
+    dlq := queue.NewDLQ(q.Client(), "jobs")
+    dlq.AddAlerter(queue.NewLogAlerter(log.Printf))
+
+    worker := queue.NewWorker(q).WithDLQ(dlq, hostname)
+    app.RegisterHandlers(worker)
+
+    ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+    defer stop()
+
+    worker.Start(ctx, cfg.Concurrency)
+    log.Printf("worker %s started with %d goroutines", hostname, cfg.Concurrency)
+
+    <-ctx.Done()
+    worker.Stop()
+}
+```
+
+`worker.Stop()` stops dequeuing but does not wait for running handlers, so `main` returning ends any in-flight job (and the job is lost, since it was already dequeued). If that matters, track running handlers with a `sync.WaitGroup` and wait on it before exiting.
+
+</Step>
+<Step>
+
+### Scheduler process
+
+```go title="cmd/scheduler/main.go"
+package main
+
+import (
+    "context"
+    "log"
+    "os/signal"
+    "syscall"
+
+    "github.com/nuulab/goflow/pkg/queue"
+    "github.com/nuulab/goflow/pkg/workflow"
+
+    "example.com/myapp/internal/app"
+)
+
+func main() {
+    cfg := app.LoadConfig()
+    q := app.Queue(cfg)
+    defer q.Close()
+
+    engine := workflow.NewEngine(workflow.NewPersistence(q.Client()))
+    for _, wf := range app.Workflows() {
+        engine.Register(wf)
+    }
+
+    cron := workflow.NewCron(engine)
+    if err := cron.Add("daily-report", "daily-report", workflow.At(9, 0), nil); err != nil {
+        log.Fatal(err)
+    }
+
+    ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+    defer stop()
+
+    // Move delayed jobs (queue.Scheduler) to the main queue as they come due.
+    delayed := queue.NewScheduler(q)
+    delayed.Start(ctx)
+
+    cron.Start(ctx)
+    log.Println("scheduler started")
+
+    <-ctx.Done()
+    cron.Stop()
+    delayed.Stop()
+}
+```
+
+Cron-triggered workflows run inside the scheduler process. If they are heavy, make their steps enqueue jobs and let workers do the work.
+
+</Step>
+<Step>
+
+### Container image and local stack
+
+```dockerfile title="Dockerfile"
+FROM golang:1.26-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/api ./cmd/api \
+ && CGO_ENABLED=0 go build -o /out/worker ./cmd/worker \
+ && CGO_ENABLED=0 go build -o /out/scheduler ./cmd/scheduler
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata \
+ && addgroup -S app && adduser -S -G app -h /app app
+COPY --from=build /out/ /app/
+USER app:app
+EXPOSE 8080 8081
+ENTRYPOINT ["/app/api"]
+```
+
+```yaml title="docker-compose.yml"
+services:
+  api:
+    build: .
+    ports: ["8080:8080", "8081:8081"]
+    environment:
+      REDIS_ADDR: dragonfly:6379
+      API_KEY: ${API_KEY:?set API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+    depends_on: [dragonfly]
+  worker:
+    build: .
+    entrypoint: ["/app/worker"]
+    environment:
+      REDIS_ADDR: dragonfly:6379
+      WORKER_CONCURRENCY: "10"
+    depends_on: [dragonfly]
+    deploy:
+      replicas: 3
+  scheduler:
+    build: .
+    entrypoint: ["/app/scheduler"]
+    environment:
+      REDIS_ADDR: dragonfly:6379
+      TZ: UTC
+    depends_on: [dragonfly]
+  dragonfly:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly
+    ports: ["6379:6379"]
+    volumes: [dragonfly_data:/data]
+volumes:
+  dragonfly_data:
+```
+
+```bash
+docker compose up --build
+curl http://localhost:8080/health
+```
+
+</Step>
+</Steps>
+
+## Things to know before scaling the API
+
+<Callout type="warn" title="The API server keeps state in memory">
+  `api.Server` stores agents, job records, workflow-run records, events and settings in process memory, and runs workflows and agents started over HTTP inside the process that received the request. With several replicas, a run started on one replica is not visible from another, and `/api/agents/{id}` refers to a different agent on each replica. Use a single API replica, sticky sessions keyed on agent or run ID, or put cross-replica work on the queue.
+</Callout>
+
+<Callout type="error" title="Set an API key">
+  Without `api.Config.APIKey` (`GOFLOW_API_KEY` for the stock server), the REST API, `/ws`, `/mcp` and `/api/settings` (which can change CORS origins and limits) accept anyone who can reach them. Set the key, and keep the service on a private network or behind TLS.
+</Callout>
+
+Other notes:
+
+- Run exactly one scheduler. Cron schedules are in memory and every instance fires every schedule.
+- Jobs are removed from Redis when dequeued; a worker crash loses in-flight jobs (see [Queues](/docs/guide/queues#process-jobs-with-a-worker)).
+- `/health` only reports that the HTTP server is up; it does not check Redis.
+
+## Next
+
+<Cards>
+  <Card title="Deployment" href="/docs/guide/deployment" description="Docker Swarm and Kubernetes manifests." />
+  <Card title="Scaling" href="/docs/guide/scaling" description="Sharding, locks, semaphores and metrics." />
+  <Card title="Queues" href="/docs/guide/queues" description="Job options, retries and the DLQ." />
+  <Card title="REST API" href="/docs/api/rest" description="Endpoints exposed by api.Server." />
+</Cards>

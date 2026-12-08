@@ -13,7 +13,7 @@ import (
 
 // Parser forces an LLM to output JSON and unmarshals it into a specific struct T.
 type Parser[T any] struct {
-	llm         core.LLM
+	llm          core.LLM
 	systemPrompt string
 }
 
@@ -21,14 +21,14 @@ type Parser[T any] struct {
 func NewParser[T any](llm core.LLM) *Parser[T] {
 	var zero T
 	schema := generateJSONSchema(zero)
-	
+
 	systemPrompt := fmt.Sprintf(`You must respond with valid JSON that matches this schema:
 %s
 
 Only output the JSON, no additional text or explanation.`, schema)
-	
+
 	return &Parser[T]{
-		llm:         llm,
+		llm:          llm,
 		systemPrompt: systemPrompt,
 	}
 }
@@ -101,7 +101,7 @@ func generateJSONSchema(v any) string {
 		if jsonTag == "" || jsonTag == "-" {
 			jsonTag = field.Name
 		}
-		
+
 		fieldType := goTypeToJSONType(field.Type)
 		fields = append(fields, fmt.Sprintf(`"%s": {"type": "%s"}`, jsonTag, fieldType))
 	}

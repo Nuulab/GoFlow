@@ -1,0 +1,203 @@
+---
+title: workflowkit
+description: Reference for pkg/workflowkit and @nuulab/workflow-kit, the Workflow Kit's Go API, REST and SSE endpoints, Web Components, headless core and remote action protocol.
+icon: Waypoints
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/workflowkit"
+```
+
+See the [Workflow Kit guide](/docs/guide/workflow-kit) for concepts and a walkthrough.
+
+## Kit
+
+```go
+kit, err := workflowkit.New(workflowkit.Config{
+	Store:       store,       // default: in-memory; workflowkit.NewFileStore(dir) persists
+	Engine:      engine,      // default: workflow.NewEngine(nil)
+	Cron:        cron,        // default: the kit runs its own workflow.Cron while started
+	Registry:    nil,         // default: a new registry
+	TokenSecret: secret,      // default: random (tokens die with the process)
+})
+kit.RegisterAction(workflowkit.Action{...})
+kit.Start(ctx)                // syncs remotes, schedules cron workflows, resumes interrupted runs
+defer kit.Close()             // stops runs without finishing them: the next Start resumes them
+http.Handle("/api/workflow-kit/", kit.Handler())
+```
+
+| `Config` field | Default | Meaning |
+| --- | --- | --- |
+| `Store` | `NewMemoryStore()` | workflows, runs, remote endpoints and engine state |
+| `Engine` | new engine | runs execute with `Engine.ExecuteWithState` and the store as persistence |
+| `Cron` | own scheduler | cron triggers are `workflow.Cron` schedules (`workflow-kit:<id>`) |
+| `TokenSecret` | random | HMAC key for tenant tokens |
+| `HTTPClient` | 60 s timeout | calls to remote action endpoints |
+| `MaxPayloadBytes` | 16 KiB | cap on each node input and output kept in run history |
+| `RunsPerWorkflow` | 500 | run history retention |
+| `MaxActiveRuns` | 2000 | `ErrBusy` beyond this |
+| `Recorder` | `trace.GlobalRecorder()` | where run spans go |
+
+| Method | Behavior |
+| --- | --- |
+| `RegisterAction(Action)`, `RegisterEvent(EventType)` | add to the registry (`Registry()` for the rest) |
+| `CreateWorkflow(ctx, tenant, *Definition)` | new id, version 1; drafts with errors save disabled; `enabled` with errors is a `*ValidationError` |
+| `UpdateWorkflow(ctx, tenant, *Definition)` | `Version` must match (`ErrConflict`); a live workflow only saves without errors |
+| `GetWorkflow`, `ListWorkflows`, `DeleteWorkflow`, `SetEnabled`, `DuplicateWorkflow` | tenant `""` skips the tenant check (operator access) |
+| `Validate(*Definition) []Issue` | see `Validate` below |
+| `SendEvent(ctx, tenant, Event) (*EventResult, error)` | starts matching workflows, resumes waits; repeated event ids are deduplicated |
+| `RunWorkflow(ctx, tenant, id, data)` | manual run of a saved workflow |
+| `TestRun(ctx, tenant, *Definition, *Event, TestOptions)` | run an unsaved draft (`SkipDelays`) |
+| `TriggerWebhook(ctx, token, data)` | what `POST /hooks/{token}` calls |
+| `GetRun`, `ListRuns(ctx, RunFilter)`, `CancelRun`, `RetryRun(ctx, tenant, id, RetryOptions{FromStart})` | run history and control |
+| `Subscribe(SubscribeFilter) (<-chan Update, cancel)` | live updates (the SSE stream) |
+| `MintToken(TokenRequest)`, `VerifyToken(string) (*Claims, error)` | tenant tokens |
+| `AddRemote(ctx, url, secret)`, `SyncRemote`, `RemoveRemote`, `Remotes` | remote action endpoints |
+| `Tenants(ctx)` | tenants with workflow counts |
+
+## Actions
+
+```go
+type Action struct {
+	Kind, Name, Description, Category, Icon string
+	Input, Output Schema       // JSON Schema (map[string]any)
+	Retry   *RetryConfig       // default retry for nodes of this action
+	Timeout string             // default per-attempt timeout ("30s")
+	Handler Handler            // func(ctx, *Call) (any, error); nil for remote actions
+}
+
+type Call struct {
+	Kind  string
+	Input map[string]any // templates resolved, schema defaults applied
+	Event *Event
+	Steps map[string]any // outputs of earlier nodes by id
+	Run   CallRun        // ID, WorkflowID, TenantID, NodeID, Attempt, Test
+}
+```
+
+`HandlerFunc(func(ctx, input) (any, error))` adapts a function of the inputs only. Return `workflow.WrapFatal(err)` to fail without retrying, `workflow.WrapRetryable(err, after)` to retry after a delay. A panic fails the node without retrying.
+
+Icons: `mail`, `slack`, `message`, `tag`, `chart`, `sparkles`, `credit-card`, `webhook`, `clock`, `bolt`, `user`, `database`, `globe`, `code`, `file`, `calendar`, `bell`, `link`, an `https://` image URL, or inline `<svg>` (rendered as an image).
+
+JSON Schema subset (Go and TypeScript validate identically): `type` (or a list), `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, `format` (`email`, `uri`, `date-time`, `date`), `minItems`, `maxItems`. Editor hints: `title`, `description`, `default`, `x-widget` (`textarea`, `code`, `secret`), `x-placeholder`.
+
+`RegisterDemoActions(*Registry)` adds simulated `email.send`, `slack.post`, `crm.tag`, `crm.score`, `ai.summarize`, `invoice.create` and the events `user.signup`, `invoice.paid`, `ticket.created`.
+
+## Definitions
+
+```go
+type Definition struct {
+	ID, TenantID, Name, Description string
+	Version  int
+	Enabled  bool
+	Trigger  Trigger  // Type: event|cron|webhook|manual; Event; Filter *Condition; Cron; WebhookToken (read-only)
+	Nodes    []Node   // ID, Type, Name, Action, Inputs, Condition, Delay, Until, Event, Match, Timeout,
+	                  // Retry, StepTimeout, OnError, Position, Disabled
+	Edges    []Edge   // From ("$trigger" or a node id), To, Handle ("true"/"false" on conditions)
+	Layout   string   // "auto" or "manual"
+	Meta     map[string]any
+}
+```
+
+| Function | Behavior |
+| --- | --- |
+| `Validate(*Definition, *Registry) []Issue` | errors first; `Issue{Severity, Code, Message, NodeID, EdgeID, Field}` |
+| `HasErrors([]Issue) bool` | any error-severity issue |
+| `Variables(*Definition, *Registry) map[string][]Variable` | references available at each node, with types and a `Conditional` flag |
+| `Resolve(v any, scope map[string]any) any` | template resolution (exported for custom runners) |
+| `ParseRefs(string) []Ref`, `ParseDuration(string)` | helpers (`"3d"`, `"1w"`, `"1d12h"`) |
+| `(*Condition).Evaluate(scope)` | rule evaluation |
+
+## Runs
+
+| Status | Meaning |
+| --- | --- |
+| run: `running`, `waiting`, `completed`, `failed`, `cancelled` | `waiting` = sleeping or waiting for an event |
+| node: `pending`, `running`, `completed`, `failed`, `skipped`, `sleeping`, `waiting`, `cancelled` | `skipped` = branch not taken or step disabled |
+
+`Run` holds `Nodes map[string]*NodeRun` (status, attempts, capped input and output, error, branch, wake time, memoized) and `Workflow` (the version that ran). `RunSummary` is the list form with `NodeCounts`.
+
+## Stores
+
+`MemoryStore` and `FileStore` (`NewFileStore(dir)`: one JSON file per record under `workflows/`, `runs/`, `remotes/`, `engine/`; atomic temp-file + fsync + rename; `._*` AppleDouble and temp files ignored). Implement `Store` for other databases: workflow, run and remote CRUD plus `SaveState` / `LoadState` / `DeleteState` for engine snapshots.
+
+## HTTP API
+
+Mounted by `pkg/api` at `/api/workflow-kit`. Authenticate with the API key (full access; pick a tenant with `?tenant_id=`, `X-GoFlow-Tenant` or a body `tenant_id`) or a tenant token (`Authorization: Bearer gfwk_…`, scoped to its tenant and scopes). Errors are `{"error", "code"}`; validation failures are `422` with `issues`.
+
+| Method and path | Scope | Description |
+| --- | --- | --- |
+| `GET /actions` | read | `{actions, events}` |
+| `GET /workflows` | read | the tenant's workflows (all tenants with the API key and no tenant) |
+| `POST /workflows` | write | create; `201 {workflow, issues}` |
+| `POST /workflows/validate` | read | `{valid, issues, variables}` |
+| `POST /workflows/test` | run | `{workflow, data or event, skip_delays}` → `201 {run}` |
+| `GET` / `PUT` / `DELETE /workflows/{id}` | read / write / write | `PUT` needs the current `version` (`409` otherwise) |
+| `POST /workflows/{id}/enable`, `/disable`, `/duplicate` | write | |
+| `POST /workflows/{id}/run` | run | `{data}` → `201 {run}` |
+| `GET /runs?workflow_id=&status=&limit=&before=` | read | `{runs, next_before}` |
+| `GET /runs/{id}` | read | full run |
+| `POST /runs/{id}/cancel`, `/retry` | run | `retry` takes `{from_start}` |
+| `POST /events` | run | `{name, data, id?}` → `202 {event_id, runs, resumed, duplicate}` |
+| `GET /stream?workflow_id=&run_id=` | read | SSE: `data: {"type": "run.updated" or "node.updated" ...}` |
+| `POST /hooks/{token}` | none | webhook trigger; body becomes the event data |
+| `POST /tokens` | API key | `{tenant_id, ttl_seconds, scopes, subject}` → `201 {token, expires_at, scopes}` |
+| `GET` / `POST /remotes`, `POST /remotes/{id}/sync`, `DELETE /remotes/{id}` | API key | remote action endpoints (`{url, secret}`) |
+| `GET /tenants` | API key | tenants with workflow counts |
+
+## Remote action protocol
+
+GoFlow POSTs JSON to the endpoint with three headers:
+
+| Header | Value |
+| --- | --- |
+| `X-GoFlow-Timestamp` | Unix seconds |
+| `X-GoFlow-Delivery` | random id, unique per request |
+| `X-GoFlow-Signature` | `v1=` + hex HMAC-SHA256(secret, timestamp + `.` + delivery + `.` + raw body) |
+
+| Body `type` | Response |
+| --- | --- |
+| `catalog` | `{"actions": [Action without handler]}` |
+| `invoke` (+ `kind`, `input`, `event`, `steps`, `run`) | `{"output": ...}`, or `{"error": "...", "retryable": false}`; `4xx` without `retryable` is permanent, `429`/`5xx` retry (`Retry-After` honored) |
+
+`workflowkit.RemoteHandler(secret, actions...)` serves this protocol from Go; `VerifyRequest` and `SignRequest` are exported for other servers.
+
+## `@nuulab/workflow-kit`
+
+| Entry | Contents |
+| --- | --- |
+| `@nuulab/workflow-kit` | headless core: types, `KitClient`, `MockAdapter`, `EditorStore`, `validate`, `variables`, `computeLayout`, `resolve`, `evaluateCondition` |
+| `@nuulab/workflow-kit/elements` | registers `goflow-workflow-editor`, `goflow-workflow-runs`, `goflow-workflow-list` |
+| `@nuulab/workflow-kit/react` | `WorkflowEditor`, `WorkflowRuns`, `WorkflowList` |
+| `@nuulab/workflow-kit/server` | `createActionHandler`, `defineAction`, `NonRetriableError`, `signRequest`, `verifyRequest`, `toNodeHandler` |
+| `@nuulab/workflow-kit/standalone` | one minified ESM file with everything (`dist/workflow-kit.js`) |
+
+Bundle sizes (gzip): standalone 60 KiB including Preact; headless core 23 KiB; server helpers 2 KiB. The elements bundle Preact inside, so they never conflict with your app's framework.
+
+### Elements
+
+| Attribute / property | Elements | Meaning |
+| --- | --- | --- |
+| `base-url` | all | GoFlow origin (default: same origin) |
+| `token` / `getToken` (property) | all | tenant token, or an async function returning a fresh one |
+| `tenant-id` | all | with an API key adapter, the tenant to act on |
+| `adapter` (property) | all | any `KitAdapter` (e.g. a proxy through your backend) |
+| `mock` | all | in-memory demo adapter, shared by the elements on the page |
+| `theme` | all | `light`, `dark` or `auto` |
+| `bare` | all | no outer border |
+| `workflow-id` | editor, runs | the workflow (runs: filter) |
+| `workflow`, `sampleEvent` (properties) | editor | start from a definition; test-run sample data |
+| `autosave` | editor | `false` shows a Save button instead |
+| `readonly` | editor, list | view only |
+| `run-id`, `trace-url` | runs | open a run; link template with `{trace_id}` / `{run_id}` |
+| `href` | list | link template with `{id}` |
+
+Methods on the editor: `save()`, `testRun(data)`, `undo()`, `redo()`, plus `dirty` and `store` (the `EditorStore`).
+
+Events (bubbling, composed `CustomEvent`s): `goflow-ready`, `goflow-change` (`{workflow, dirty, issues}`), `goflow-save` (`{workflow, issues}`), `goflow-error`, `goflow-select`, `goflow-test` (`{run}`), `goflow-open` and `goflow-create` (cancelable), `goflow-delete`, `goflow-cancel`, `goflow-retry`.
+
+CSS custom properties: `--gf-accent`, `--gf-font`, `--gf-mono`, `--gf-radius`, `--gf-node-radius`, `--gf-height`, `--gf-bg`, `--gf-canvas`, `--gf-surface`, `--gf-fg`, `--gf-muted`, `--gf-border`, `--gf-success`, `--gf-warn`, `--gf-danger`, `--gf-cat-1` … `--gf-cat-8`.
+
+## `client.workflowKit` (`@nuulab/goflow`)
+
+`mintToken(tenantId, {ttl_seconds, scopes})`, `actions()`, `listWorkflows({tenant})`, `getWorkflow`, `createWorkflow(def, {tenant})`, `updateWorkflow`, `deleteWorkflow`, `setEnabled`, `duplicateWorkflow`, `validate`, `runWorkflow`, `testRun`, `sendEvent(event, {tenant})`, `listRuns`, `getRun`, `cancelRun`, `retryRun`, `stream({workflow_id, run_id})`, `addRemote`, `listRemotes`, `syncRemote`, `removeRemote`, `tenants()`.

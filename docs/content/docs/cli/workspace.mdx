@@ -1,0 +1,97 @@
+---
+title: goflow init and dev
+description: Scaffold a filesystem-first agent workspace and chat with it through a durable local session.
+icon: FolderTree
+---
+
+Two top-level commands work with the durable workspace runtime (`pkg/workspace`): `goflow init` scaffolds the directory layout, and `goflow dev` runs an interactive session against it. Both run locally and do not need an API server.
+
+## init
+
+```bash title="Usage"
+goflow init [dir]
+```
+
+Creates the workspace in `dir` (default `.`). Existing files are left untouched, so it is safe to re-run.
+
+```bash title="Example"
+goflow init my-agent
+```
+
+```text title="Output"
+✓ Initialized GoFlow workspace in my-agent
+ℹ Next steps: run 'goflow dev' inside the directory
+```
+
+<Files>
+  <Folder name="my-agent" defaultOpen>
+    <File name="AGENTS.md" />
+    <Folder name="agent" defaultOpen>
+      <File name="instructions.md" />
+      <Folder name="skills" defaultOpen>
+        <File name="research.md" />
+      </Folder>
+      <Folder name="memory" />
+    </Folder>
+  </Folder>
+</Files>
+
+| Path | Purpose |
+| --- | --- |
+| `AGENTS.md` | Loaded into the system instructions. |
+| `agent/instructions.md` | Loaded into the system instructions after `AGENTS.md`. |
+| `agent/skills/*.md` | Procedural skills; each file becomes a skill the agent can load with the `load_skill` tool. |
+| `agent/memory/` | Created by `init` but not used by the runtime (see below). |
+
+At runtime the agent also writes `.goflow/sessions/<session>.json` and `.goflow/memory/<slot>/principal_<principal>.json` (or `anonymous.json` when no principal is given) inside the workspace.
+
+## dev
+
+Start an interactive durable session in a workspace.
+
+```bash title="Usage"
+goflow dev [dir] [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--session` | | `default` | Durable session ID. Reusing an ID continues the saved conversation. |
+| `--model` | | `openai/gpt-6.2-sol` | Gateway model ID in `provider/model` form (the OpenAI default model). |
+| `--principal` | | `local-dev` | Caller principal used to scope memory. |
+
+`dir` defaults to `.`. Type `exit` or `quit` to leave; the session is persisted after every turn.
+
+```bash title="Examples"
+export OPENAI_API_KEY=sk-...
+goflow dev
+
+export ANTHROPIC_API_KEY=sk-ant-...
+goflow dev my-agent --model anthropic/claude-sonnet-4-5 --session support-1 --principal user-7
+```
+
+```text title="Output"
+✨ GoFlow Dev (Durable Workspace Agent)
+   Workspace: my-agent
+   Session:   support-1
+   Model:     anthropic/claude-sonnet-4-5
+   Type 'exit' to quit.
+
+You: Remember that I prefer concise answers.
+
+Agent: Noted. I will keep answers concise.
+```
+
+### How it is wired
+
+- **Model**: resolved through the AI Gateway (`gateway.NewFromEnv`), which registers providers from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY` (provider name `google`), and `AI_GATEWAY_API_KEY` (provider `vercel`). Set the key for the provider named in `--model`.
+- **Memory**: one slot named `user_memory` stored under `<dir>/.goflow/memory/`, scoped by `--principal`. The agent gets `user_memory__save` and `user_memory__remove` tools.
+- **Connect**: a `connect_get_token` tool backed by `<dir>/.goflow/connect.json`.
+- **Skills**: a `load_skill` tool when `agent/skills/` contains files.
+- No shell or other custom tools are registered.
+
+The same runtime is exposed over HTTP by `goflow server` and `cmd/server` at [`/api/workspace/*`](/docs/api/rest#workspace).
+
+## Related
+
+- [Workspace guide](/docs/guide/workspace)
+- [AI Gateway](/docs/guide/gateway)

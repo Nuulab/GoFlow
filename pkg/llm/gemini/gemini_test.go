@@ -1,9 +1,13 @@
 // Package gemini provides integration tests for the Gemini LLM provider.
-// These tests require a valid GEMINI_API_KEY environment variable.
+// They call the real API, so they only run when GOFLOW_INTEGRATION=1 and
+// GEMINI_API_KEY (or GOOGLE_API_KEY) are set.
 package gemini_test
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +18,9 @@ import (
 )
 
 func skipIfNoAPIKey(t *testing.T) string {
+	if os.Getenv("GOFLOW_INTEGRATION") != "1" {
+		t.Skip("set GOFLOW_INTEGRATION=1 to run live Gemini tests")
+	}
 	key := os.Getenv("GEMINI_API_KEY")
 	if key == "" {
 		key = os.Getenv("GOOGLE_API_KEY")
@@ -140,15 +147,22 @@ func TestGemini_WithOptions(t *testing.T) {
 }
 
 func TestGemini_InvalidAPIKey(t *testing.T) {
-	client := gemini.New("invalid-api-key", gemini.WithModel("gemini-3-flash-preview"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "valid" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}`)
+	}))
+	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := client.Generate(ctx, "Hello")
-	if err == nil {
-		t.Error("Expected error with invalid API key, got nil")
+	client := gemini.New("invalid-api-key", gemini.WithBaseURL(srv.URL))
+	_, err := client.Generate(context.Background(), "Hello")
+	if err == nil || !strings.Contains(err.Error(), "API key not valid") {
+		t.Fatalf("expected API key error, got %v", err)
 	}
-
-	t.Logf("Expected error received: %v", err)
+	if strings.Contains(err.Error(), "invalid-api-key") {
+		t.Fatalf("API key leaked into error: %v", err)
+	}
 }

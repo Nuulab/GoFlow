@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nuulab/goflow/pkg/trace"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -17,21 +18,46 @@ type AdvancedQueue struct {
 	rateLimiter *RateLimiter
 	scheduler   *Scheduler
 	deps        *DependencyManager
+	cancel      context.CancelFunc
+	closeOnce   sync.Once
 }
 
-// NewAdvancedQueue creates a queue with advanced features.
+// NewAdvancedQueue creates a queue with advanced features and starts its
+// Scheduler, which promotes due delayed jobs every second. Close stops it.
 func NewAdvancedQueue(cfg Config) (*AdvancedQueue, error) {
 	base, err := NewDragonflyQueue(cfg)
 	if err != nil {
 		return nil, err
 	}
-	
-	return &AdvancedQueue{
+	return newAdvancedQueue(base), nil
+}
+
+func newAdvancedQueue(base *DragonflyQueue) *AdvancedQueue {
+	ctx, cancel := context.WithCancel(context.Background())
+	aq := &AdvancedQueue{
 		DragonflyQueue: base,
 		rateLimiter:    NewRateLimiter(base.client),
 		scheduler:      NewScheduler(base),
 		deps:           NewDependencyManager(base.client),
-	}, nil
+		cancel:         cancel,
+	}
+	aq.scheduler.Start(ctx)
+	return aq
+}
+
+// Scheduler returns the queue's running scheduler.
+func (aq *AdvancedQueue) Scheduler() *Scheduler { return aq.scheduler }
+
+// RateLimiter returns the queue's rate limiter.
+func (aq *AdvancedQueue) RateLimiter() *RateLimiter { return aq.rateLimiter }
+
+// Close stops the scheduler and closes the connection.
+func (aq *AdvancedQueue) Close() error {
+	aq.closeOnce.Do(func() {
+		aq.cancel()
+		aq.scheduler.Stop()
+	})
+	return aq.DragonflyQueue.Close()
 }
 
 // EnqueueDelayed adds a job to be processed after a delay.
@@ -85,24 +111,24 @@ func (rl *RateLimiter) Allow(ctx context.Context, jobType string) (bool, error) 
 	rl.mu.RLock()
 	limit, ok := rl.limits[jobType]
 	rl.mu.RUnlock()
-	
+
 	if !ok {
 		return true, nil // No limit configured
 	}
-	
+
 	key := fmt.Sprintf("ratelimit:%s", jobType)
-	
+
 	// Use Redis INCR with expiry for sliding window
 	count, err := rl.client.Incr(ctx, key).Result()
 	if err != nil {
 		return false, err
 	}
-	
+
 	if count == 1 {
 		// First request in window, set expiry
 		rl.client.Expire(ctx, key, limit.Window)
 	}
-	
+
 	return count <= int64(limit.MaxRequests), nil
 }
 
@@ -116,7 +142,7 @@ func (rl *RateLimiter) WaitForSlot(ctx context.Context, jobType string) error {
 		if allowed {
 			return nil
 		}
-		
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -126,19 +152,22 @@ func (rl *RateLimiter) WaitForSlot(ctx context.Context, jobType string) error {
 	}
 }
 
-// Scheduler handles delayed and scheduled jobs.
+// Scheduler handles delayed and scheduled jobs. Jobs are stored in the
+// <name>:scheduled sorted set; DragonflyQueue.Dequeue also promotes due jobs,
+// so a running Scheduler is only needed when nothing is dequeuing.
 type Scheduler struct {
-	queue     *DragonflyQueue
-	schedKey  string
+	queue        *DragonflyQueue
+	schedKey     string
 	pollInterval time.Duration
-	stop      chan struct{}
+	stop         chan struct{}
+	stopOnce     sync.Once
 }
 
 // NewScheduler creates a job scheduler.
 func NewScheduler(queue *DragonflyQueue) *Scheduler {
 	return &Scheduler{
 		queue:        queue,
-		schedKey:     queue.queueKey + ":scheduled",
+		schedKey:     queue.scheduledKey(),
 		pollInterval: 1 * time.Second,
 		stop:         make(chan struct{}),
 	}
@@ -149,18 +178,9 @@ func (s *Scheduler) ScheduleAfter(ctx context.Context, job *Job, delay time.Dura
 	return s.ScheduleAt(ctx, job, time.Now().Add(delay))
 }
 
-// ScheduleAt schedules a job at a specific time.
+// ScheduleAt schedules a job at a specific time (see DragonflyQueue.EnqueueAt).
 func (s *Scheduler) ScheduleAt(ctx context.Context, job *Job, at time.Time) error {
-	data, err := json.Marshal(job)
-	if err != nil {
-		return err
-	}
-	
-	// Use sorted set with score = unix timestamp
-	return s.queue.client.ZAdd(ctx, s.schedKey, redis.Z{
-		Score:  float64(at.Unix()),
-		Member: data,
-	}).Err()
+	return s.queue.EnqueueAt(ctx, job, at)
 }
 
 // Start begins the scheduler loop.
@@ -168,7 +188,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	go func() {
 		ticker := time.NewTicker(s.pollInterval)
 		defer ticker.Stop()
-		
+
 		for {
 			select {
 			case <-s.stop:
@@ -182,39 +202,16 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 }
 
-// Stop stops the scheduler.
+// Stop stops the scheduler. It is idempotent.
 func (s *Scheduler) Stop() {
-	close(s.stop)
+	s.stopOnce.Do(func() { close(s.stop) })
 }
 
 func (s *Scheduler) processScheduled(ctx context.Context) {
-	now := float64(time.Now().Unix())
-	
-	// Get jobs that are due
-	results, err := s.queue.client.ZRangeByScoreWithScores(ctx, s.schedKey, &redis.ZRangeBy{
-		Min: "-inf",
-		Max: fmt.Sprintf("%f", now),
-	}).Result()
-	
-	if err != nil {
-		return
-	}
-	
-	for _, z := range results {
-		data, ok := z.Member.(string)
-		if !ok {
-			continue
-		}
-		
-		var job Job
-		if err := json.Unmarshal([]byte(data), &job); err != nil {
-			continue
-		}
-		
-		// Move to main queue
-		if err := s.queue.Enqueue(ctx, &job); err == nil {
-			// Remove from scheduled set
-			s.queue.client.ZRem(ctx, s.schedKey, z.Member)
+	for {
+		n, err := s.queue.PromoteDue(ctx, 100)
+		if err != nil || n < 100 {
+			return
 		}
 	}
 }
@@ -237,18 +234,25 @@ func NewDependencyManager(client *redis.Client) *DependencyManager {
 }
 
 // AddWithDependency adds a job that depends on another.
-func (dm *DependencyManager) AddWithDependency(ctx context.Context, job *Job, dependsOn string) error {
+func (dm *DependencyManager) AddWithDependency(ctx context.Context, job *Job, dependsOn string) (err error) {
+	// Stamp the trace now: the job is enqueued later by whoever completes
+	// its dependency, but it belongs to the trace that created it.
+	endSpan := traceEnqueue(ctx, job, "", time.Time{})
+	defer func() { endSpan(err) }()
+	if span := trace.FromContext(ctx); span != nil {
+		span.AddEvent("queue.depends_on", map[string]any{trace.AttrJobID: job.ID, "depends_on": dependsOn})
+	}
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
-	
+
 	// Store dependency relationship
 	depKey := fmt.Sprintf("%s:%s", dm.depsKey, dependsOn)
-	
+
 	data, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
-	
+
 	// Add to waiting list for this dependency
 	return dm.client.LPush(ctx, depKey, data).Err()
 }
@@ -256,19 +260,19 @@ func (dm *DependencyManager) AddWithDependency(ctx context.Context, job *Job, de
 // Complete marks a job as complete and triggers dependents.
 func (dm *DependencyManager) Complete(ctx context.Context, jobID string, queue Queue) error {
 	depKey := fmt.Sprintf("%s:%s", dm.depsKey, jobID)
-	
+
 	// Get all dependent jobs
 	for {
 		data, err := dm.client.RPop(ctx, depKey).Bytes()
 		if err != nil {
 			break // No more dependents
 		}
-		
+
 		var job Job
 		if err := json.Unmarshal(data, &job); err != nil {
 			continue
 		}
-		
+
 		// Enqueue the dependent job
 		if err := queue.Enqueue(ctx, &job); err != nil {
 			// Put it back if enqueue fails
@@ -276,19 +280,19 @@ func (dm *DependencyManager) Complete(ctx context.Context, jobID string, queue Q
 			return err
 		}
 	}
-	
+
 	return nil
 }
 
 // GetPendingDependents returns jobs waiting on a dependency.
 func (dm *DependencyManager) GetPendingDependents(ctx context.Context, jobID string) ([]*Job, error) {
 	depKey := fmt.Sprintf("%s:%s", dm.depsKey, jobID)
-	
+
 	results, err := dm.client.LRange(ctx, depKey, 0, -1).Result()
 	if err != nil {
 		return nil, err
 	}
-	
+
 	jobs := make([]*Job, 0, len(results))
 	for _, data := range results {
 		var job Job
@@ -296,6 +300,6 @@ func (dm *DependencyManager) GetPendingDependents(ctx context.Context, jobID str
 			jobs = append(jobs, &job)
 		}
 	}
-	
+
 	return jobs, nil
 }

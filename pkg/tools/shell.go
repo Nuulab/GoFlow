@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // ShellConfig configures shell tool behavior.
@@ -23,6 +26,51 @@ type ShellConfig struct {
 	Timeout time.Duration
 	// MaxOutputSize limits output size in bytes.
 	MaxOutputSize int
+	// EnvAllow lists the environment variables commands and get_env may see.
+	// Nil means DefaultEnvAllow. Commands never inherit the rest of the
+	// process environment (API keys, tokens, database URLs) unless InheritEnv is set.
+	EnvAllow []string
+	// InheritEnv passes the full process environment to commands and get_env.
+	// Only enable it when no secrets live in the environment.
+	InheritEnv bool
+}
+
+// DefaultEnvAllow is the environment a command sees by default: enough to
+// find executables and behave normally, and nothing that carries credentials.
+var DefaultEnvAllow = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ"}
+
+// commandEnv returns the environment for a command under config.
+func commandEnv(config ShellConfig) []string {
+	if config.InheritEnv {
+		return os.Environ()
+	}
+	allow := config.EnvAllow
+	if allow == nil {
+		allow = DefaultEnvAllow
+	}
+	env := make([]string, 0, len(allow))
+	for _, name := range allow {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
+}
+
+func envAllowed(config ShellConfig, name string) bool {
+	if config.InheritEnv {
+		return true
+	}
+	allow := config.EnvAllow
+	if allow == nil {
+		allow = DefaultEnvAllow
+	}
+	for _, a := range allow {
+		if a == name {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultShellConfig returns safe defaults.
@@ -42,7 +90,7 @@ func ShellToolkit(config ShellConfig) *Toolkit {
 		Tools: []*Tool{
 			runCommandTool(config),
 			whichTool(),
-			envTool(),
+			envTool(config),
 		},
 	}
 }
@@ -59,31 +107,28 @@ func runCommandTool(config ShellConfig) *Tool {
 				Args       []string `json:"args"`
 				WorkingDir string   `json:"working_dir"`
 			}
-			if err := json.Unmarshal([]byte(input), &params); err != nil {
-				// Simple command string
+			trimmed := strings.TrimSpace(input)
+			if strings.HasPrefix(trimmed, "{") {
+				if err := json.Unmarshal([]byte(trimmed), &params); err != nil {
+					return "", fmt.Errorf("invalid input: %w", err)
+				}
+			} else {
+				// Plain command string
 				params.Command = input
 			}
 
-			// Security: Check blocked commands
-			cmdName := strings.Split(params.Command, " ")[0]
-			for _, blocked := range config.BlockedCommands {
-				if cmdName == blocked {
-					return "", fmt.Errorf("command '%s' is blocked for security reasons", cmdName)
-				}
+			// The command string is split respecting quotes; explicit args are
+			// appended verbatim (each one is a single argv entry, never
+			// re-split or interpreted by a shell).
+			cmdParts := splitCommandArgs(params.Command)
+			if len(cmdParts) == 0 {
+				return "", fmt.Errorf("empty command")
 			}
+			cmdName := cmdParts[0]
+			cmdArgs := append(append([]string{}, cmdParts[1:]...), params.Args...)
 
-			// Security: Check allowed commands
-			if len(config.AllowedCommands) > 0 {
-				allowed := false
-				for _, cmd := range config.AllowedCommands {
-					if cmdName == cmd {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
-					return "", fmt.Errorf("command '%s' is not in the allowed list", cmdName)
-				}
+			if err := validateShellCommand(cmdName, cmdArgs, config); err != nil {
+				return "", err
 			}
 
 			// Set timeout
@@ -95,31 +140,22 @@ func runCommandTool(config ShellConfig) *Tool {
 			defer cancel()
 
 			// Build command
-			var cmd *exec.Cmd
-			if len(params.Args) > 0 {
-				cmd = exec.CommandContext(ctx, params.Command, params.Args...)
-			} else {
-				// Parse command string
-				parts := strings.Fields(params.Command)
-				if len(parts) == 0 {
-					return "", fmt.Errorf("empty command")
-				}
-				cmd = exec.CommandContext(ctx, parts[0], parts[1:]...)
-			}
+			cmd := exec.CommandContext(ctx, cmdName, cmdArgs...)
+			cmd.Env = commandEnv(config)
 
 			// Set working directory
-			if params.WorkingDir != "" {
-				cmd.Dir = params.WorkingDir
-			} else if config.WorkingDir != "" {
-				cmd.Dir = config.WorkingDir
+			dir, err := resolveCommandDir(params.WorkingDir, config.WorkingDir)
+			if err != nil {
+				return "", err
 			}
+			cmd.Dir = dir
 
 			// Capture output
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 
-			err := cmd.Run()
+			err = cmd.Run()
 
 			// Build result
 			result := map[string]any{
@@ -142,11 +178,167 @@ func runCommandTool(config ShellConfig) *Tool {
 		Create()
 }
 
+// resolveCommandDir picks the directory a command runs in. A relative
+// requested dir is resolved against the configured WorkingDir. When a
+// WorkingDir is configured, the requested dir must stay inside it (symlinks
+// are resolved), so the model cannot escape the sandbox root.
+func resolveCommandDir(requested, base string) (string, error) {
+	if requested == "" {
+		return base, nil
+	}
+	dir := requested
+	if !filepath.IsAbs(dir) && base != "" {
+		dir = filepath.Join(base, dir)
+	}
+	if base != "" {
+		if err := newPathValidator([]string{base}).validate(dir); err != nil {
+			return "", fmt.Errorf("working_dir %q is outside the configured working directory", requested)
+		}
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("working_dir %q: %w", requested, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("working_dir %q is not a directory", requested)
+	}
+	return dir, nil
+}
+
 func limitString(s string, maxLen int) string {
 	if maxLen <= 0 || len(s) <= maxLen {
 		return s
 	}
 	return s[:maxLen] + "\n... (output truncated)"
+}
+
+// validateShellCommand validates the executable and wrapper arguments against
+// BlockedCommands and AllowedCommands, normalizing paths like /bin/rm or ./rm.
+func validateShellCommand(cmdName string, args []string, config ShellConfig) error {
+	baseCmd := filepath.Base(strings.TrimSpace(cmdName))
+
+	isBlocked := func(name string) bool {
+		b := filepath.Base(strings.TrimSpace(name))
+		for _, blocked := range config.BlockedCommands {
+			if name == blocked || b == blocked {
+				return true
+			}
+		}
+		return false
+	}
+
+	if isBlocked(cmdName) {
+		return fmt.Errorf("command '%s' is blocked for security reasons", baseCmd)
+	}
+
+	isExplicitlyAllowed := func(name string) bool {
+		b := filepath.Base(strings.TrimSpace(name))
+		for _, allowed := range config.AllowedCommands {
+			if name == allowed || b == allowed {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(config.AllowedCommands) > 0 && !isExplicitlyAllowed(cmdName) {
+		return fmt.Errorf("command '%s' is not in the allowed list", baseCmd)
+	}
+
+	// Prevent bypassing BlockedCommands via shell interpreters or command wrappers.
+	if len(config.BlockedCommands) > 0 {
+		switch baseCmd {
+		case "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish":
+			if !isExplicitlyAllowed(cmdName) {
+				return fmt.Errorf("shell wrapper '%s' is blocked when command restrictions are active", baseCmd)
+			}
+			// Even if explicitly allowed, scan embedded commands for blocked names.
+			for _, arg := range args {
+				for _, tok := range splitCommandArgs(arg) {
+					for _, sub := range strings.FieldsFunc(tok, func(r rune) bool {
+						return r == ';' || r == '|' || r == '&'
+					}) {
+						if isBlocked(sub) {
+							return fmt.Errorf("command '%s' is blocked for security reasons", filepath.Base(sub))
+						}
+					}
+				}
+			}
+		case "env", "nohup", "nice", "time", "xargs":
+			for _, arg := range args {
+				if strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+					continue
+				}
+				if isBlocked(arg) {
+					return fmt.Errorf("command '%s' is blocked for security reasons", filepath.Base(arg))
+				}
+				if len(config.AllowedCommands) > 0 && !isExplicitlyAllowed(arg) {
+					return fmt.Errorf("command '%s' is not in the allowed list", filepath.Base(arg))
+				}
+				break
+			}
+		}
+	}
+
+	return nil
+}
+
+// splitCommandArgs splits a command string on whitespace while preserving quoted segments.
+func splitCommandArgs(input string) []string {
+	var args []string
+	var current strings.Builder
+	var quote rune
+	escaped := false
+	hasToken := false
+
+	for _, r := range input {
+		if escaped {
+			current.WriteRune(r)
+			escaped = false
+			hasToken = true
+			continue
+		}
+
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			hasToken = true
+			continue
+		}
+
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				current.WriteRune(r)
+			}
+			hasToken = true
+			continue
+		}
+
+		if r == '\'' || r == '"' {
+			quote = r
+			hasToken = true
+			continue
+		}
+
+		if unicode.IsSpace(r) {
+			if hasToken {
+				args = append(args, current.String())
+				current.Reset()
+				hasToken = false
+			}
+			continue
+		}
+
+		current.WriteRune(r)
+		hasToken = true
+	}
+
+	if hasToken {
+		args = append(args, current.String())
+	}
+
+	return args
 }
 
 func whichTool() *Tool {
@@ -171,9 +363,9 @@ func whichTool() *Tool {
 		Create()
 }
 
-func envTool() *Tool {
+func envTool(config ShellConfig) *Tool {
 	return Build("get_env").
-		Description("Get environment variable value").
+		Description("Get the value of an allowed environment variable").
 		Param("name", "string", "Environment variable name").
 		Handler(func(ctx context.Context, input string) (string, error) {
 			var params struct {
@@ -182,23 +374,17 @@ func envTool() *Tool {
 			if err := json.Unmarshal([]byte(input), &params); err != nil {
 				params.Name = input
 			}
-
-			// Security: Block sensitive env vars
-			blocked := []string{"PASSWORD", "SECRET", "TOKEN", "KEY", "CREDENTIAL"}
-			upper := strings.ToUpper(params.Name)
-			for _, b := range blocked {
-				if strings.Contains(upper, b) {
-					return "", fmt.Errorf("access to sensitive environment variable '%s' is blocked", params.Name)
-				}
+			params.Name = strings.TrimSpace(params.Name)
+			// Allow-list, not deny-list: names like DATABASE_URL or AWS_* carry
+			// credentials without matching any "secret"-looking word.
+			if !envAllowed(config, params.Name) {
+				return "", fmt.Errorf("environment variable %q is not on the allow-list", params.Name)
 			}
-
-			cmd := exec.Command("printenv", params.Name)
-			out, err := cmd.Output()
-			if err != nil {
+			v, ok := os.LookupEnv(params.Name)
+			if !ok {
 				return "", fmt.Errorf("environment variable not set: %s", params.Name)
 			}
-
-			return strings.TrimSpace(string(out)), nil
+			return v, nil
 		}).
 		Create()
 }
@@ -279,7 +465,7 @@ func gitDiffTool(repoPath string) *Tool {
 				args = append(args, "--staged")
 			}
 			if params.File != "" {
-				args = append(args, params.File)
+				args = append(args, "--", params.File)
 			}
 
 			cmd := exec.CommandContext(ctx, "git", args...)

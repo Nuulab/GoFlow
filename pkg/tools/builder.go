@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // ToolBuilder provides a fluent API for constructing tools.
@@ -107,12 +108,19 @@ func (b *ToolBuilder) Example(example string) *ToolBuilder {
 }
 
 // Handler sets a simple string->string handler function.
+//
+// When the tool declares exactly one parameter of type "string", the handler
+// receives that parameter's value. For any other parameter list it receives
+// the whole JSON input object, which it should unmarshal itself.
 func (b *ToolBuilder) Handler(fn func(ctx context.Context, input string) (string, error)) *ToolBuilder {
 	b.handler = fn
 	return b
 }
 
-// HandlerFunc sets a typed handler with automatic JSON parsing.
+// HandlerFunc sets a handler of type
+// func(ctx context.Context, params map[string]any) (string, error), which
+// receives the JSON input object already parsed. A func(ctx, string) handler
+// is also accepted and behaves like Handler. Other types fail at execution.
 func (b *ToolBuilder) HandlerFunc(fn any) *ToolBuilder {
 	b.handler = fn
 	return b
@@ -170,27 +178,45 @@ func (b *ToolBuilder) buildDescription() string {
 }
 
 // createExecutor wraps the handler in a JSON executor.
+//
+// A Handler receives the tool input as follows:
+//   - If the tool declares exactly one parameter and it has type "string", and
+//     the input is a JSON object holding a string value for it, the handler
+//     receives that value (so single-parameter tools get plain text).
+//   - Otherwise the handler receives the raw JSON input unchanged, so
+//     multi-parameter tools can unmarshal the whole object.
 func (b *ToolBuilder) createExecutor() func(ctx context.Context, jsonInput string) (string, error) {
+	handler := b.handler
+	name := b.name
+	var single *paramDef
+	if len(b.params) == 1 && b.params[0].paramType == "string" {
+		p := b.params[0]
+		single = &p
+	}
 	return func(ctx context.Context, jsonInput string) (string, error) {
-		switch fn := b.handler.(type) {
+		switch fn := handler.(type) {
 		case func(ctx context.Context, input string) (string, error):
-			// Simple string handler - extract first param or use raw
-			var params map[string]any
-			if err := json.Unmarshal([]byte(jsonInput), &params); err == nil {
-				// Try to get the first param value
-				for _, p := range b.params {
-					if val, ok := params[p.name]; ok {
-						if strVal, ok := val.(string); ok {
-							return fn(ctx, strVal)
-						}
+			if single != nil {
+				var params map[string]any
+				if err := json.Unmarshal([]byte(jsonInput), &params); err == nil {
+					if strVal, ok := params[single.name].(string); ok {
+						return fn(ctx, strVal)
 					}
 				}
 			}
 			return fn(ctx, jsonInput)
+		case func(ctx context.Context, params map[string]any) (string, error):
+			params := map[string]any{}
+			if strings.TrimSpace(jsonInput) != "" {
+				if err := json.Unmarshal([]byte(jsonInput), &params); err != nil {
+					return "", fmt.Errorf("invalid input for tool %s: %w", name, err)
+				}
+			}
+			return fn(ctx, params)
 		case nil:
-			return "", fmt.Errorf("no handler configured for tool %s", b.name)
+			return "", fmt.Errorf("no handler configured for tool %s", name)
 		default:
-			return "", fmt.Errorf("unsupported handler type for tool %s", b.name)
+			return "", fmt.Errorf("unsupported handler type for tool %s", name)
 		}
 	}
 }

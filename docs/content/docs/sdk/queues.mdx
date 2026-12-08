@@ -1,0 +1,237 @@
+---
+title: Queues
+description: Enqueue and inspect jobs, recover from the dead-letter queue, query the execution event feed, manage server settings, and use pub/sub channels.
+icon: ListOrdered
+---
+
+These controllers cover GoFlow's job infrastructure and operations APIs. For how workers process jobs, see the [Queues guide](/docs/guide/queues).
+
+| Accessor | Method | HTTP |
+| --- | --- | --- |
+| `client.queue` | `enqueue(name, data, options?)` | `POST /api/queue/enqueue` |
+| | `get(jobId)` | `GET /api/queue/jobs/:id` |
+| | `list(status?)` | `GET /api/queue/jobs?status=` |
+| | `retry(jobId)` | `POST /api/queue/jobs/:id/retry` |
+| | `stats()` | `GET /api/queue/stats` |
+| | `scheduled(limit?)` | `GET /api/queue/scheduled?limit=` |
+| `client.schedules` | `list()` | `GET /api/schedules` |
+| `client.dlq` | `list()` | `GET /api/dlq` |
+| | `retry(jobId)` | `POST /api/dlq/:id/retry` |
+| | `retryAll()` | `POST /api/dlq/retry-all` |
+| | `purge()` | `DELETE /api/dlq` |
+| `client.events` | `list({ jobId?, limit? })` | `GET /api/events` |
+| `client.settings` | `get()` / `update(partial)` | `GET` / `PUT /api/settings` |
+| `client.channel(name)` | `subscribe(topic, handler)` / `publish(topic, data)` | WebSocket `/ws` |
+
+## Jobs
+
+```ts title="jobs.ts"
+const job = await client.queue.enqueue(
+  'email.send',
+  { to: 'customer@example.com', template: 'receipt', orderId: 'ord_123' },
+  { priority: 10 },
+);
+console.log(job.id, job.status); // '<job id>', 'pending'
+
+const current = await client.queue.get(job.id);
+const failed = await client.queue.list('failed');
+await client.queue.retry(failed[0].id);
+```
+
+| Method | Signature | Notes |
+| --- | --- | --- |
+| `enqueue` | `(name: string, data: any, options?: { delay?: number; priority?: number }) => Promise<Job>` | `name` is the job type workers subscribe to. `delay` is in milliseconds and is sent as `delay_ms`. The server rejects an empty name (`job name or type is required`) and gives each job 3 retries. |
+| `get` | `(jobId: string) => Promise<Job>` | Rejects with `job not found`. |
+| `list` | `(status?: string) => Promise<Job[]>` | Newest first. Pass `'pending'`, `'running'`, `'completed'`, or `'failed'`. Omit it or pass `'all'` for every job. |
+| `retry` | `(jobId: string) => Promise<void>` | Resets the job to `pending` with zero attempts, removes it from the DLQ if present, and re-enqueues it. |
+| `stats` | `() => Promise<QueueStats>` | Counters, see below. |
+
+```ts
+// Run in 30 seconds
+await client.queue.enqueue('email.reminder', { userId: 'u1' }, { delay: 30_000 });
+```
+
+<Callout type="info">
+  Delayed enqueue needs a server that reads `delay_ms` (SDK 0.2.0 and later send it). Older servers ignore the field and enqueue the job immediately.
+</Callout>
+
+### Job
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Job ID.', required: true },
+    type: { type: 'string', description: 'Job type (same as the enqueued name).' },
+    name: { type: 'string', description: 'Job name.' },
+    payload: { type: 'any', description: 'The data passed to enqueue().' },
+    priority: { type: 'number', description: 'Higher runs first.' },
+    status: { type: "'pending' | 'running' | 'completed' | 'failed'", description: 'Current state.', required: true },
+    result: { type: 'any', description: 'Worker result, when completed.' },
+    error: { type: 'string', description: 'Last error, when failed.' },
+    attempts: { type: 'number', description: 'Attempts so far.' },
+    max_retries: { type: 'number', description: 'Retry budget (server default 3).' },
+    created_at: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+### QueueStats
+
+```ts
+const s = await client.queue.stats();
+console.log(`${s.pending} pending, ${s.running} running, ${s.failed} failed, ${s.dlq_size} dead-lettered`);
+```
+
+<TypeTable
+  type={{
+    pending: { type: 'number', description: 'Jobs waiting. Uses the live queue length when it is larger than the API-tracked count.', required: true },
+    running: { type: 'number', description: 'Jobs being processed.', required: true },
+    processing: { type: 'number', description: 'Alias of running.' },
+    completed: { type: 'number', description: 'Completed jobs.', required: true },
+    completed_24h: { type: 'number', description: 'Currently the same value as completed (not time-windowed).' },
+    failed: { type: 'number', description: 'Failed jobs.', required: true },
+    failed_24h: { type: 'number', description: 'Currently the same value as failed (not time-windowed).' },
+    dlq_size: { type: 'number', description: 'Entries in the dead-letter queue.', required: true },
+    workers_active: { type: 'number', description: 'Currently a fixed placeholder (1).', required: true },
+    throughput: { type: 'number', description: 'Currently a fixed placeholder (0).', required: true },
+  }}
+/>
+
+### Scheduled jobs and cron schedules
+
+```ts
+const upcoming = await client.queue.scheduled(20); // delayed jobs, soonest first (Job[] with run_at)
+
+try {
+  const schedules = await client.schedules.list(); // [{ id, name, spec, target, workflow, enabled, next_run?, last_run? }]
+} catch (err) {
+  if (isGoFlowError(err) && err.status === 404) {
+    // this server runs no cron scheduler
+  }
+}
+```
+
+`scheduled` defaults to 100 jobs and caps `limit` at 1000. `schedules.list()` lists the cron schedules of the server process. A server without a cron scheduler answers `404`, which rejects with a `GoFlowError`. `next_run` is set only for enabled schedules.
+
+## Dead-letter queue
+
+Jobs that exhaust their retries land in the DLQ.
+
+```ts title="dlq.ts"
+const entries = await client.dlq.list();
+for (const e of entries) {
+  console.log(e.id, e.name, e.attempts, e.error, e.failed_at);
+}
+
+await client.dlq.retry(entries[0].id);         // → { status: 'retried', id }
+const { count } = await client.dlq.retryAll(); // → { status: 'retried', count }
+await client.dlq.purge();                      // → { status: 'purged' }
+```
+
+`list()` returns up to 100 entries when the server is backed by a persistent DLQ. `purge()` is irreversible.
+
+### DLQEntry
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Job ID. Pass it to retry().', required: true },
+    name: { type: 'string', description: 'Job type.', required: true },
+    job: { type: 'Job', description: "Full job record with status 'failed'.", required: true },
+    error: { type: 'string', description: 'Final error.', required: true },
+    failed_at: { type: 'string', description: 'ISO timestamp.', required: true },
+    attempts: { type: 'number', description: 'Attempts made.', required: true },
+    worker_id: { type: 'string', description: 'Worker that failed it last.' },
+  }}
+/>
+
+## Event feed
+
+Every job lifecycle change and workflow start or signal is recorded as an event.
+
+```ts
+const recent = await client.events.list({ limit: 20 });
+const history = await client.events.list({ jobId: job.id });
+```
+
+| Option | Query param | Default |
+| --- | --- | --- |
+| `jobId` | `job_id` | none (all jobs) |
+| `limit` | `limit` | `50` (server default) |
+
+With a persistent event store and a `jobId`, the server returns that job's full history and ignores `limit`.
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: 'Event ID.', required: true },
+    type: { type: 'string', description: "For example 'job.queued', 'job.started', 'job.completed', 'job.failed', 'job.retried', 'job.dlq', 'workflow.started', 'workflow.signal'.", required: true },
+    job_id: { type: 'string', description: 'Job ID, or the run ID for workflow events.', required: true },
+    job_type: { type: 'string', description: 'Job type, or the workflow/signal name.', required: true },
+    timestamp: { type: 'string', description: 'ISO timestamp.', required: true },
+    data: { type: 'Record<string, any>', description: 'Event-specific data.' },
+    worker_id: { type: 'string', description: 'Worker that produced the event.' },
+    error: { type: 'string', description: 'Error message for failure events.' },
+    duration: { type: 'number', description: 'Duration in nanoseconds (Go time.Duration).' },
+  }}
+/>
+
+The same events are broadcast over the WebSocket as they happen:
+
+```ts
+client.on('job.queued', (e) => console.log('queued', e.data.job_id));
+client.on('workflow.started', (e) => console.log('workflow', e.data.data?.workflow_id));
+```
+
+## Settings
+
+```ts
+const settings = await client.settings.get();
+await client.settings.update({ ...settings, max_iterations: 20 });
+```
+
+<TypeTable
+  type={{
+    max_iterations: { type: 'number', description: 'Maximum reasoning iterations for agents created after the change.', required: true },
+    default_timeout: { type: 'number', description: 'Default agent run timeout in nanoseconds (Go time.Duration). 300000000000 = 5 minutes.', required: true },
+    verbose_logging: { type: 'boolean', description: 'Verbose agent logging for agents created after the change.', required: true },
+    allowed_origins: { type: 'string[]', description: "CORS allow-list for /api routes. ['*'] allows any origin.", required: true },
+  }}
+/>
+
+`update` takes `Partial<Settings>`. The server applies `max_iterations` and `default_timeout` only when they are greater than zero, and `allowed_origins` only when it is non-empty.
+
+<Callout type="warn">
+  `verbose_logging` is **always** overwritten. If you omit it, it is set to `false`. Spread the current settings (as above) when changing a single field.
+</Callout>
+
+Settings are held in memory and reset when the server restarts. The endpoint changes CORS policy, so restrict who can reach it.
+
+## Channels
+
+Channels are lightweight real-time pub/sub over the client's WebSocket. Use them for presence, notifications, and cross-tab or cross-service fan-out.
+
+```ts title="channels.ts"
+const updates = client.channel('deployments');
+
+const off = updates.subscribe<{ service: string; version: string }>('released', (data) => {
+  console.log(`${data.service} → ${data.version}`);
+});
+
+// Every topic on this channel: receives { channel, topic, data }
+updates.subscribe('*', (msg) => console.log(msg.topic, msg.data));
+
+updates.publish('released', { service: 'api', version: '1.42.0' });
+off();
+```
+
+| Member | Description |
+| --- | --- |
+| `name` | The channel name. |
+| `subscribe<T>(topic, handler): () => void` | `handler` receives the published `data` for that topic. Topic `'*'` receives the whole `{ channel, topic, data }` message. |
+| `publish(topic, data): void` | Sends over the WebSocket. Dropped silently if the socket is not open. Equivalent to `client.publish(name, topic, data)`. |
+| `dispose(): void` | Removes every handler and the client listener, and drops the channel from the client's cache. |
+
+Messages arrive as `channel.message` events, which the server broadcasts to every connected client. Publishers receive their own messages too.
+
+`client.channel(name)` returns the same controller for the same name, so calling it on every render is safe. The controller adds one listener to the client on its first `subscribe` and removes it when the last subscription is unsubscribed, or when you call `dispose()`.
+
+<Callout type="info">
+  To publish from a server without a WebSocket, POST `{ channel, topic, data }` to `/api/channels` with `fetch`. The SDK does not wrap that endpoint.
+</Callout>

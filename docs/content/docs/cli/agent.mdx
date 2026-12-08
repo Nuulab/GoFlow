@@ -1,0 +1,110 @@
+---
+title: goflow agent
+description: Run a GoFlow ReAct agent locally against your LLM provider, with optional toolkits, one task at a time or interactively.
+icon: Bot
+---
+
+`goflow agent` builds an agent in-process (it does not call the API server) using `agent.New` with your configured LLM and a tool registry, then runs a task.
+
+## Usage
+
+```bash title="Usage"
+goflow agent [task] [flags]
+```
+
+All positional arguments are joined with spaces to form the task, so quoting is optional.
+
+## Flags
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--tools` | `-t` | `[]` | Toolkits or single tools to enable. Repeat the flag or comma-separate. See [Tools](#tools). |
+| `--list-tools` | | `false` | Print the toolkits and their tools, then exit. |
+| `--interactive` | `-i` | `false` | Start a read-eval loop. Type `exit` or `quit` to leave. |
+| `--max-iterations` | `-m` | `agent.max_iterations` (10) | Maximum think/act iterations per task. |
+| `--provider` | | `""` | LLM provider: `openai`, `anthropic` (or `claude`), `gemini` (or `google`). |
+| `--model` | | `""` | Model name. Empty uses `llm.model`, then the provider default. |
+| `--system` | | `""` | System prompt. |
+| `--timeout` | | `agent.default_timeout` (5m) | Per-task timeout. Ctrl+C also cancels the running task. |
+
+## Tools
+
+The agent always has `final_answer` and `think`. `--tools` adds whole toolkits or individual tools by name:
+
+| Toolkit | Tools |
+| --- | --- |
+| `web` | `http_get`, `http_post`, `json_api`, `url_encode` |
+| `data` | `json_parse`, `json_format`, `template`, `text_transform` |
+| `math` | `calculator`, `statistics`, `convert` |
+| `file` (also `files`, `filesystem`, `fs`) | `read_file`, `write_file`, `list_directory`, `file_info`, `search_files`, limited to the current directory |
+| `shell` | `run_command` (blocks `rm`, `sudo`, `chmod`, `chown`, `mkfs`, `dd`, `shutdown`, `reboot`), `which`, `get_env` |
+| `git` | `git_status`, `git_log`, `git_diff`, `git_branch` in the current directory |
+
+A name that isn't a toolkit is looked up as a single tool (for example `--tools calculator,http_get`). An unknown name fails before the agent starts and lists the valid toolkits.
+
+<Callout type="warn">
+`file` and `shell` act on your machine with your permissions. Enable them only for tasks you trust.
+</Callout>
+
+```bash title="Terminal"
+goflow agent --list-tools
+```
+
+## LLM resolution
+
+1. **Provider**: `--provider`, then `llm.provider` from the config file, then the first of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY` that is set.
+2. **Model**: `--model`, then `llm.model`, then the provider's default model.
+3. **API key**: `llm.api_key` from the config file (`${VAR}` is expanded), then the provider's environment variable.
+4. **Base URL**: `llm.base_url`, then `OPENAI_BASE_URL` for OpenAI-compatible servers.
+
+If no provider or key can be found the command fails. See [CLI configuration](/docs/cli#configuration).
+
+## Examples
+
+```bash title="Single task"
+export OPENAI_API_KEY=sk-...
+goflow agent "What is 15% of 240?" --tools math
+```
+
+```bash title="Web research with a system prompt"
+goflow agent "Summarize https://example.com in three bullets" -t web --system "Be terse."
+```
+
+```bash title="Pick provider and model"
+goflow agent --provider claude --model claude-sonnet-4-5 "Write a haiku about Go channels"
+```
+
+```bash title="Interactive session with file access"
+goflow agent -i -m 20 --tools file,git
+```
+
+## Output
+
+A single task prints the task, a `Thinking...` line, the elapsed time, and the result. If the agent invoked tools, each call is listed as `name(input) -> output`:
+
+```text title="Output"
+🤖 Running Agent
+   Task: What is 15% of 240?
+
+Thinking...
+
+✓ Completed in 1.842s
+
+Result:
+15% of 240 is 36.
+
+Tools Used:
+  1. calculator({"expression":"240*0.15"}) -> 36
+```
+
+In interactive mode, each line you type is a separate run on the same agent instance, so agent memory carries across prompts until you exit. A failed prompt prints the error and the loop continues.
+
+## Exit status
+
+The command exits with status 1 when no task is given without `-i`, when the LLM or tools can't be configured, and when the run fails or times out.
+
+## Related
+
+- [Agents guide](/docs/guide/agents)
+- [`agent_task` jobs](/docs/cli/service#built-in-jobs-and-workflows) to run agents on a server's workers
+- [`POST /api/agents/:id/run`](/docs/api/rest#post-apiagentsidrun) to run agents on a server instead

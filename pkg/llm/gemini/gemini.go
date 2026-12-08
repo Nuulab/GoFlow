@@ -1,12 +1,9 @@
-// Package gemini provides a Google Gemini LLM provider.
+// Package gemini provides a Google Gemini LLM provider (Gemini API,
+// generativelanguage.googleapis.com).
 package gemini
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"time"
@@ -16,33 +13,53 @@ import (
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
-// Client implements core.LLM for Google Gemini.
+// DefaultModel is the chat model used when none is configured.
+const DefaultModel = "gemini-3-flash-preview"
+
+// DefaultEmbeddingModel is the embedding model used when none is configured.
+const DefaultEmbeddingModel = "gemini-embedding-001"
+
+// Client implements core.LLM, core.ToolLLM, core.ToolStreamer and
+// core.Embedder for Google Gemini.
 type Client struct {
-	apiKey     string
-	baseURL    string
-	model      string
-	httpClient *http.Client
+	apiKey         string
+	baseURL        string
+	model          string
+	embeddingModel string
+	httpClient     *http.Client
 }
+
+var (
+	_ core.ToolLLM       = (*Client)(nil)
+	_ core.ToolStreamer  = (*Client)(nil)
+	_ core.UsageEmbedder = (*Client)(nil)
+)
 
 // Option configures the Gemini client.
 type Option func(*Client)
 
+// APIKeyFromEnv returns GEMINI_API_KEY, falling back to GOOGLE_API_KEY.
+func APIKeyFromEnv() string {
+	if k := os.Getenv("GEMINI_API_KEY"); k != "" {
+		return k
+	}
+	return os.Getenv("GOOGLE_API_KEY")
+}
+
 // New creates a new Gemini client.
-// If apiKey is empty, it reads from GOOGLE_API_KEY or GEMINI_API_KEY environment variable.
+// If apiKey is empty, it reads GEMINI_API_KEY, then GOOGLE_API_KEY.
 func New(apiKey string, opts ...Option) *Client {
 	if apiKey == "" {
-		apiKey = os.Getenv("GOOGLE_API_KEY")
-		if apiKey == "" {
-			apiKey = os.Getenv("GEMINI_API_KEY")
-		}
+		apiKey = APIKeyFromEnv()
 	}
 
 	c := &Client{
-		apiKey:  apiKey,
-		baseURL: defaultBaseURL,
-		model:   "gemini-3-flash-preview",
+		apiKey:         apiKey,
+		baseURL:        defaultBaseURL,
+		model:          DefaultModel,
+		embeddingModel: DefaultEmbeddingModel,
 		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: 5 * time.Minute,
 		},
 	}
 
@@ -53,17 +70,31 @@ func New(apiKey string, opts ...Option) *Client {
 	return c
 }
 
-// WithModel sets the model to use.
+// WithModel sets the chat model to use. An empty string keeps DefaultModel.
 func WithModel(model string) Option {
 	return func(c *Client) {
-		c.model = model
+		if model != "" {
+			c.model = model
+		}
+	}
+}
+
+// WithEmbeddingModel sets the model used by Embed/EmbedQuery.
+// An empty string keeps DefaultEmbeddingModel.
+func WithEmbeddingModel(model string) Option {
+	return func(c *Client) {
+		if model != "" {
+			c.embeddingModel = model
+		}
 	}
 }
 
 // WithBaseURL sets a custom base URL.
 func WithBaseURL(url string) Option {
 	return func(c *Client) {
-		c.baseURL = url
+		if url != "" {
+			c.baseURL = url
+		}
 	}
 }
 
@@ -74,67 +105,29 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// ============ Request/Response Types ============
+// Model returns the configured chat model.
+func (c *Client) Model() string { return c.model }
 
-type generateRequest struct {
-	Contents         []content           `json:"contents"`
-	SystemInstruction *content           `json:"systemInstruction,omitempty"`
-	GenerationConfig *generationConfig   `json:"generationConfig,omitempty"`
-}
-
-type content struct {
-	Role  string `json:"role,omitempty"`
-	Parts []part `json:"parts"`
-}
-
-type part struct {
-	Text string `json:"text"`
-}
-
-type generationConfig struct {
-	Temperature     *float64 `json:"temperature,omitempty"`
-	TopP            *float64 `json:"topP,omitempty"`
-	MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
-	StopSequences   []string `json:"stopSequences,omitempty"`
-}
-
-type generateResponse struct {
-	Candidates []struct {
-		Content struct {
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
-			Role string `json:"role"`
-		} `json:"content"`
-		FinishReason string `json:"finishReason"`
-	} `json:"candidates"`
-	UsageMetadata struct {
-		PromptTokenCount     int `json:"promptTokenCount"`
-		CandidatesTokenCount int `json:"candidatesTokenCount"`
-		TotalTokenCount      int `json:"totalTokenCount"`
-	} `json:"usageMetadata"`
-}
-
-type streamResponse struct {
-	Candidates []struct {
-		Content struct {
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
-		} `json:"content"`
-		FinishReason string `json:"finishReason,omitempty"`
-	} `json:"candidates"`
-}
-
-type errorResponse struct {
-	Error struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Status  string `json:"status"`
-	} `json:"error"`
-}
+// EmbeddingModel returns the configured embedding model.
+func (c *Client) EmbeddingModel() string { return c.embeddingModel }
 
 // ============ LLM Interface Implementation ============
+
+func toChatMessages(messages []core.Message) []core.ChatMessage {
+	out := make([]core.ChatMessage, 0, len(messages))
+	for _, m := range messages {
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+	}
+	return out
+}
+
+func applyOptions(opts []core.Option) core.CallOptions {
+	var o core.CallOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
 
 // Generate produces a completion for the given prompt.
 func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error) {
@@ -143,97 +136,17 @@ func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Optio
 	}, opts...)
 }
 
-// GenerateChat produces a completion for a conversation.
+// GenerateChat produces a completion for a conversation (all non-thought
+// text parts of the first candidate, concatenated).
 func (c *Client) GenerateChat(ctx context.Context, messages []core.Message, opts ...core.Option) (string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Convert messages
-	var systemInstruction *content
-	var contents []content
-
-	for _, msg := range messages {
-		if msg.Role == core.RoleSystem {
-			systemInstruction = &content{
-				Parts: []part{{Text: msg.Content}},
-			}
-		} else {
-			role := "user"
-			if msg.Role == core.RoleAssistant {
-				role = "model"
-			}
-			contents = append(contents, content{
-				Role:  role,
-				Parts: []part{{Text: msg.Content}},
-			})
-		}
-	}
-
-	req := generateRequest{
-		Contents:          contents,
-		SystemInstruction: systemInstruction,
-	}
-
-	// Add generation config if any options set
-	if options.Temperature > 0 || options.MaxTokens > 0 || options.TopP > 0 || len(options.StopSequences) > 0 {
-		req.GenerationConfig = &generationConfig{}
-		if options.Temperature > 0 {
-			req.GenerationConfig.Temperature = &options.Temperature
-		}
-		if options.MaxTokens > 0 {
-			req.GenerationConfig.MaxOutputTokens = &options.MaxTokens
-		}
-		if options.TopP > 0 {
-			req.GenerationConfig.TopP = &options.TopP
-		}
-		if len(options.StopSequences) > 0 {
-			req.GenerationConfig.StopSequences = options.StopSequences
-		}
-	}
-
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", c.baseURL, c.model, c.apiKey)
-
-	body, err := json.Marshal(req)
+	resp, err := c.GenerateWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return "", err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode >= 400 {
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return "", fmt.Errorf("Gemini API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
-	var genResp generateResponse
-	if err := json.Unmarshal(respBody, &genResp); err != nil {
-		return "", err
-	}
-
-	if len(genResp.Candidates) == 0 || len(genResp.Candidates[0].Content.Parts) == 0 {
-		return "", fmt.Errorf("no content returned")
-	}
-
-	return genResp.Candidates[0].Content.Parts[0].Text, nil
+	return resp.Text, nil
 }
 
 // Stream produces a streaming completion for the given prompt.
@@ -243,110 +156,31 @@ func (c *Client) Stream(ctx context.Context, prompt string, opts ...core.Option)
 	}, opts...)
 }
 
-// StreamChat produces a streaming completion for a conversation.
+// StreamChat streams a completion for a conversation using
+// streamGenerateContent with Server-Sent Events.
 func (c *Client) StreamChat(ctx context.Context, messages []core.Message, opts ...core.Option) (<-chan string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Convert messages
-	var systemInstruction *content
-	var contents []content
-
-	for _, msg := range messages {
-		if msg.Role == core.RoleSystem {
-			systemInstruction = &content{
-				Parts: []part{{Text: msg.Content}},
-			}
-		} else {
-			role := "user"
-			if msg.Role == core.RoleAssistant {
-				role = "model"
-			}
-			contents = append(contents, content{
-				Role:  role,
-				Parts: []part{{Text: msg.Content}},
-			})
-		}
-	}
-
-	req := generateRequest{
-		Contents:          contents,
-		SystemInstruction: systemInstruction,
-	}
-
-	if options.Temperature > 0 || options.MaxTokens > 0 {
-		req.GenerationConfig = &generationConfig{}
-		if options.Temperature > 0 {
-			req.GenerationConfig.Temperature = &options.Temperature
-		}
-		if options.MaxTokens > 0 {
-			req.GenerationConfig.MaxOutputTokens = &options.MaxTokens
-		}
-	}
-
-	url := fmt.Sprintf("%s/models/%s:streamGenerateContent?key=%s", c.baseURL, c.model, c.apiKey)
-
-	body, err := json.Marshal(req)
+	events, err := c.StreamWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(resp.Body)
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return nil, fmt.Errorf("Gemini API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
 	ch := make(chan string)
-
 	go func() {
 		defer close(ch)
-		defer resp.Body.Close()
-
-		// Read entire response body
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return
-		}
-
-		// Parse JSON array of stream responses
-		var streamResps []streamResponse
-		if err := json.Unmarshal(respBody, &streamResps); err != nil {
-			return
-		}
-
-		// Emit each chunk
-		for _, streamResp := range streamResps {
-			select {
-			case <-ctx.Done():
-				return
-			default:
+		for ev := range events {
+			if ev.TextDelta == "" {
+				continue
 			}
-
-			if len(streamResp.Candidates) > 0 && len(streamResp.Candidates[0].Content.Parts) > 0 {
-				text := streamResp.Candidates[0].Content.Parts[0].Text
-				if text != "" {
-					ch <- text
+			select {
+			case ch <- ev.TextDelta:
+			case <-ctx.Done():
+				for range events {
 				}
+				return
 			}
 		}
 	}()
-
 	return ch, nil
 }

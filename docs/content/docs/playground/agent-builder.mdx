@@ -1,0 +1,23 @@
+---
+title: Agent Builder
+description: Configure model, tools, memory and hooks, then copy a runnable main.go built on pkg/agent and pkg/tools.
+icon: Bot
+full: true
+---
+
+Toggle toolkits and options on the left; the generated `main.go`, the exact system prompt the model receives, and the server-agent SDK code update live.
+
+<AgentBuilder />
+
+## Notes on the generated code
+
+- **The default prompt is kept.** `agent.WithSystemPrompt` *replaces* the default prompt, and the default prompt defines the JSON action protocol (`{"action": …, "action_input": …}`) the agent parses. The builder appends your persona to `agent.DefaultConfig().SystemPrompt` so tool calls keep working.
+- **`tools.BuiltinTools()`** registers `final_answer` and `think`. Toolkits add the tools listed in the *System prompt* tab.
+- **File and shell tools are sandboxed.** `FileToolkit` only touches the paths you allow, and `ShellToolkit` starts from `DefaultShellConfig()`, which blocks `rm`, `sudo`, `chmod`, `chown`, `mkfs`, `dd`, `shutdown` and `reboot`.
+- **Run task on server** creates `playground-agent` with `POST /api/agents` and calls `POST /api/agents/:id/run`. Server-managed agents use the server's model and tool registry, not the options above.
+
+<Cards>
+  <Card title="Agents guide" href="/docs/guide/agents" description="The think/act loop, memory and hooks." />
+  <Card title="Tools" href="/docs/guide/tools" description="Write your own tools and toolkits." />
+  <Card title="Agent reference" href="/docs/api/agent" description="Every exported type and option." />
+</Cards>

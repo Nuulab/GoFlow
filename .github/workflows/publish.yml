@@ -1,4 +1,4 @@
-name: Publish JS SDK
+name: Publish npm packages
 
 on:
   release:
@@ -28,6 +28,21 @@ jobs:
         
       - name: Publish
         working-directory: sdk/js
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # @nuulab/workflow-kit ships with every release at the same version.
+      - name: Install Workflow Kit dependencies
+        working-directory: sdk/workflow-kit
+        run: npm ci
+
+      - name: Build Workflow Kit
+        working-directory: sdk/workflow-kit
+        run: npm run build
+
+      - name: Publish Workflow Kit
+        working-directory: sdk/workflow-kit
         run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

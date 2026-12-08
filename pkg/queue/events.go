@@ -25,15 +25,15 @@ const (
 
 // Event represents a job lifecycle event.
 type Event struct {
-	ID        string            `json:"id"`
-	Type      EventType         `json:"type"`
-	JobID     string            `json:"job_id"`
-	JobType   string            `json:"job_type"`
-	Timestamp time.Time         `json:"timestamp"`
-	Data      map[string]any    `json:"data,omitempty"`
-	WorkerID  string            `json:"worker_id,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	Duration  time.Duration     `json:"duration,omitempty"`
+	ID        string         `json:"id"`
+	Type      EventType      `json:"type"`
+	JobID     string         `json:"job_id"`
+	JobType   string         `json:"job_type"`
+	Timestamp time.Time      `json:"timestamp"`
+	Data      map[string]any `json:"data,omitempty"`
+	WorkerID  string         `json:"worker_id,omitempty"`
+	Error     string         `json:"error,omitempty"`
+	Duration  time.Duration  `json:"duration,omitempty"`
 }
 
 // EventStore provides append-only event storage.
@@ -88,7 +88,7 @@ func (es *EventStore) Append(ctx context.Context, event Event) error {
 // GetJobEvents returns events for a specific job.
 func (es *EventStore) GetJobEvents(ctx context.Context, jobID string) ([]Event, error) {
 	key := fmt.Sprintf("%s:job:%s", es.keyPrefix, jobID)
-	
+
 	messages, err := es.client.XRange(ctx, key, "-", "+").Result()
 	if err != nil {
 		return nil, err
@@ -259,6 +259,57 @@ func (er *EventRecorder) Enqueue(ctx context.Context, job *Job) error {
 	return er.queue.Enqueue(ctx, job)
 }
 
+// EnqueueAt schedules a job on the inner queue (see DelayedEnqueuer) and
+// records a job.queued event with a "run_at" field.
+func (er *EventRecorder) EnqueueAt(ctx context.Context, job *Job, at time.Time) error {
+	if err := EnqueueAt(ctx, er.queue, job, at); err != nil {
+		return err
+	}
+	er.store.Append(ctx, Event{
+		Type:      EventJobQueued,
+		JobID:     job.ID,
+		JobType:   job.Type,
+		Timestamp: time.Now(),
+		WorkerID:  er.workerID,
+		Data:      map[string]any{"run_at": at.Format(time.RFC3339Nano)},
+	})
+	return nil
+}
+
+// ScheduledLen delegates to the inner queue when it is a ScheduledCounter.
+func (er *EventRecorder) ScheduledLen(ctx context.Context) (int64, error) {
+	if sc, ok := er.queue.(ScheduledCounter); ok {
+		return sc.ScheduledLen(ctx)
+	}
+	return 0, nil
+}
+
+// ListScheduled delegates to the inner queue when it is a ScheduledLister.
+func (er *EventRecorder) ListScheduled(ctx context.Context, limit int) ([]*Job, error) {
+	if sl, ok := er.queue.(ScheduledLister); ok {
+		return sl.ListScheduled(ctx, limit)
+	}
+	return nil, nil
+}
+
+// MoveToDLQ records a job.dlq event and forwards to the inner queue's
+// MoveToDLQ. It returns an error when the inner queue is not a DLQMover.
+func (er *EventRecorder) MoveToDLQ(ctx context.Context, job *Job, reason string) error {
+	mover, ok := er.queue.(DLQMover)
+	if !ok {
+		return fmt.Errorf("queue: inner queue does not support MoveToDLQ")
+	}
+	er.store.Append(ctx, Event{
+		Type:      EventJobDLQ,
+		JobID:     job.ID,
+		JobType:   job.Type,
+		Timestamp: time.Now(),
+		WorkerID:  er.workerID,
+		Error:     reason,
+	})
+	return mover.MoveToDLQ(ctx, job, reason)
+}
+
 // Dequeue retrieves a job and records the start.
 func (er *EventRecorder) Dequeue(ctx context.Context, timeout time.Duration) (*Job, error) {
 	job, err := er.queue.Dequeue(ctx, timeout)
@@ -305,4 +356,4 @@ func (er *EventRecorder) RecordFailed(ctx context.Context, job *Job, err error, 
 // Peek, Len, Close delegate to underlying queue
 func (er *EventRecorder) Peek(ctx context.Context) (*Job, error) { return er.queue.Peek(ctx) }
 func (er *EventRecorder) Len(ctx context.Context) (int64, error) { return er.queue.Len(ctx) }
-func (er *EventRecorder) Close() error { return er.queue.Close() }
+func (er *EventRecorder) Close() error                           { return er.queue.Close() }

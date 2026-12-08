@@ -1,0 +1,214 @@
+---
+title: Scaling
+description: Scale workers horizontally, shard queues across Redis instances, coordinate with distributed locks and semaphores, and export metrics.
+icon: TrendingUp
+---
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Producers
+    API[API / webhooks]
+  end
+  subgraph Shards[Sharded queue]
+    S0[(shard 0)]
+    S1[(shard 1)]
+    S2[(shard 2)]
+  end
+  API -->|Hash / RoundRobin / LeastLoaded| S0 & S1 & S2
+  S0 & S1 & S2 --> W[Workers<br/>N processes x concurrency]
+  W -->|locks, semaphores,<br/>rate limits| R[(coordination Redis)]
+  W -->|/metrics| P[Prometheus]`}
+/>
+
+## What scales how
+
+| Component | Scaling model |
+| --- | --- |
+| Workers | Add processes or raise `Start(ctx, n)` concurrency. Each goroutine handles one job at a time. |
+| Queue backend | One DragonflyDB instance goes a long way; shard across instances when a single node is the bottleneck. |
+| API server | Keeps agents, runs and records in memory; see [the caveats](/docs/guide/microservice#things-to-know-before-scaling-the-api) before adding replicas. |
+| Scheduler | Exactly one instance; cron schedules are in memory and would fire once per instance. |
+
+## Scaling the stock server
+
+With `goflow-server` (or `goflow server|worker|scheduler`), split the roles and scale workers:
+
+```bash
+goflow-server -mode api -port 8080 -redis dragonfly:6379      # GOFLOW_API_KEY set
+goflow-server -mode worker -redis dragonfly:6379 -concurrency 20 # run N of these
+goflow scheduler --redis dragonfly:6379 --config goflow.yaml     # exactly one, runs cron.jobs
+```
+
+- Separate processes need Redis or DragonflyDB (`-redis` / `GOFLOW_REDIS`). The in-memory queue only works inside one process, so `-mode worker` refuses to start without Redis, and an `api` process with an in-memory queue runs its own workers.
+- Total job concurrency is processes × `-concurrency` (`GOFLOW_WORKER_CONCURRENCY`). Workers running `agent_task` and `ai_generate` are bound by LLM rate limits; cap them with a [semaphore](#semaphores) in your own handlers or keep concurrency modest.
+- `GET /api/queue/stats` reports queue depth and, for workers running inside the API process, `workers_active` and throughput. Scale separate worker deployments on queue depth.
+- API replicas each keep their own MCP upstream connections and read `.goflow/mcp.json` and `.goflow/tools.json` at startup; Connect (`.goflow/connect.json`) is file-locked and reloads on change. Share `/app/.goflow` between replicas (or use one replica) so they see the same MCP servers, custom tools and connectors. Every replica needs the same `GOFLOW_API_KEY`.
+
+For LLM-heavy jobs, worker throughput is usually bounded by provider rate limits rather than CPU. Cap concurrent model calls with a [semaphore](#semaphores) or [rate limiter](/docs/guide/queues#rate-limits-dependencies-and-progress) instead of adding workers.
+
+## Sharded queues
+
+`ShardedQueue` spreads jobs over several Redis/DragonflyDB instances and implements the `Queue` interface, so a normal worker can consume it.
+
+```go
+sq, err := queue.NewShardedQueue(queue.ShardedConfig{
+    Shards: []queue.Config{
+        {Address: "redis-0:6379", QueueName: "goflow:jobs"},
+        {Address: "redis-1:6379", QueueName: "goflow:jobs"},
+        {Address: "redis-2:6379", QueueName: "goflow:jobs"},
+    },
+    Strategy: queue.LeastLoadedShard,
+})
+if err != nil {
+    log.Fatal(err) // any shard unreachable
+}
+
+_ = sq.Enqueue(ctx, job)
+
+worker := queue.NewWorker(sq).WithDLQ(queue.NewDLQ(redisClient, "jobs"), "worker-1")
+worker.Start(ctx, 20)
+
+depths, _ := sq.LenPerShard(ctx)
+```
+
+| Strategy | Shard chosen by |
+| --- | --- |
+| `HashShard` (default) | SHA-256 of the job ID. IDs are random, so this spreads jobs evenly but does not group related jobs. |
+| `RoundRobinShard` | A process-wide counter. |
+| `LeastLoadedShard` | Current length of each shard (one `LLEN`/`ZCARD` round trip per shard per enqueue). |
+
+`ShardedQueue.Dequeue` polls shards in order, waiting up to `timeout / shards` (at least 100 ms) on each, so lower-numbered shards drain first when all have work.
+
+<Callout type="warn">
+  `ShardedQueue` does not implement the built-in DLQ list. Configure `WithDLQ` on workers or permanently failed jobs are dropped.
+</Callout>
+
+### Partitioned workers
+
+`PartitionedWorker` consumes a single shard, useful for pinning shards to processes:
+
+```go
+pw := queue.NewPartitionedWorker(sq, 0) // shard 0 only
+pw.Handle("embed", embedHandler)
+pw.Start(ctx, 10)
+```
+
+<Callout type="error">
+  `PartitionedWorker` ignores handler errors: failed jobs are not retried and not sent to a DLQ. Do your own error handling inside the handler, or use a regular `Worker`.
+</Callout>
+
+## Distributed locks
+
+```go
+locks := queue.NewDistributedLock(redisClient) // keys: goflow:lock:<key>
+
+// Fail fast
+lock, err := locks.Acquire(ctx, "report:2026-12-07", 30*time.Second)
+if errors.Is(err, queue.ErrLockNotAcquired) {
+    return nil // someone else is doing it
+}
+defer lock.Release(ctx)
+
+// Wait up to 5s with exponential backoff
+lock, err = locks.TryAcquire(ctx, "invoice:42", 30*time.Second, 5*time.Second)
+
+// Scoped helper
+err = locks.WithLock(ctx, "rebuild-index", time.Minute, func() error {
+    return rebuildIndex(ctx)
+})
+```
+
+`Lock` also has `Extend(ctx, ttl)` and `IsHeld(ctx)`. `Release` and `Extend` only act if the lock still holds this owner's token, so an expired lock taken over by another process is not released by mistake. Choose a TTL longer than the work, or extend it periodically; when the TTL expires another process can acquire the lock while you are still running.
+
+`queue.NewJobLocker(client)` wraps this with `LockJob(ctx, jobID, ttl)` and `IsJobLocked(ctx, jobID)`.
+
+## Semaphores
+
+A semaphore limits how many holders run at once across all processes, for example concurrent calls to an LLM provider.
+
+```go
+sem := queue.NewSemaphore(redisClient, "openai", 20) // key: goflow:sem:openai
+
+id, err := sem.Acquire(ctx, 2*time.Minute) // ttl: slot expires if the holder dies
+if errors.Is(err, queue.ErrLockNotAcquired) {
+    return queue.ErrLockNotAcquired // all slots busy; let the job retry
+}
+defer sem.Release(ctx, id)
+
+free, _ := sem.Available(ctx)
+```
+
+`Acquire` does not block; retry or back off yourself. The count check and the insert are separate commands, so under heavy contention the limit can briefly be exceeded by a few holders.
+
+## Metrics
+
+`pkg/metrics` provides counters, gauges and histograms and a handler that writes them in Prometheus text format.
+
+```go
+import "github.com/nuulab/goflow/pkg/metrics"
+
+http.Handle("/metrics", metrics.DefaultMetrics.Handler())
+```
+
+<Callout type="warn" title="Nothing is instrumented automatically">
+  Workers, agents, workflows and `goflow-server` do not update these metrics, and `goflow-server` does not expose `/metrics` (use `GET /api/queue/stats` for queue and worker counts). Call the metrics functions from your own code, mount the handler yourself, and update the uptime, memory and goroutine gauges if you want them.
+</Callout>
+
+Instrument job handlers with a wrapper:
+
+```go
+func instrumented(h queue.Handler) queue.Handler {
+    return func(ctx context.Context, job *queue.Job) error {
+        metrics.JobDequeued()
+        start := time.Now()
+        err := h(ctx, job)
+        metrics.ObserveJobDuration(start)
+        if err != nil {
+            metrics.JobFailed()
+            return err
+        }
+        metrics.JobCompleted()
+        return nil
+    }
+}
+
+worker.Handle("send_email", instrumented(sendEmail))
+
+// Refresh gauges periodically
+go func() {
+    started := time.Now()
+    for range time.Tick(15 * time.Second) {
+        if n, err := q.Len(ctx); err == nil {
+            metrics.SetQueueDepth(float64(n))
+        }
+        var m runtime.MemStats
+        runtime.ReadMemStats(&m)
+        metrics.DefaultMetrics.MemoryUsage.Set(float64(m.Alloc))
+        metrics.DefaultMetrics.GoroutineCount.Set(float64(runtime.NumGoroutine()))
+        metrics.DefaultMetrics.Uptime.Set(time.Since(started).Seconds())
+    }
+}()
+```
+
+Exported series:
+
+| Metric | Type | Updated by |
+| --- | --- | --- |
+| `goflow_jobs_enqueued_total`, `_dequeued_total`, `_completed_total`, `_failed_total`, `_retried_total`, `_dlq_total` | counter | `metrics.JobEnqueued()`, `JobDequeued()`, `JobCompleted()`, `JobFailed()`, `JobRetried()`, `JobToDLQ()` |
+| `goflow_job_duration_seconds_count`, `_sum` | histogram parts | `metrics.ObserveJobDuration(start)` |
+| `goflow_queue_depth` | gauge | `metrics.SetQueueDepth(n)` |
+| `goflow_workers_active`, `goflow_workers_busy` | gauge | `DefaultMetrics.WorkersActive` / `WorkersBusy` |
+| `goflow_agent_runs_total`, `_steps_total`, `_tool_calls_total` | counter | `DefaultMetrics.AgentRuns` / `AgentSteps` / `AgentToolCalls` (call from [agent hooks](/docs/guide/agents#lifecycle-hooks)) |
+| `goflow_workflows_started_total`, `_completed_total`, `_failed_total` | counter | `DefaultMetrics.Workflows*` |
+| `goflow_uptime_seconds`, `goflow_memory_bytes`, `goflow_goroutines` | gauge | set them yourself, as above |
+
+The handler writes bare `name value` lines without `# HELP`/`# TYPE` metadata or labels, and histograms only as `_count` and `_sum`. `Counter.WithLabels` returns a new, unregistered counter that the handler does not export. For richer metrics, use the Prometheus client library alongside or instead of this package.
+
+## Next
+
+<Cards>
+  <Card title="Deployment" href="/docs/guide/deployment" description="Run and scale the stack on Swarm or Kubernetes." />
+  <Card title="Microservice architecture" href="/docs/guide/microservice" description="Separate API, worker and scheduler processes." />
+  <Card title="Queues" href="/docs/guide/queues" description="Retries, DLQ, batch workers and scheduling." />
+  <Card title="Queue API reference" href="/docs/api/queue" description="Locks, semaphores and sharding signatures." />
+</Cards>

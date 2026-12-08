@@ -81,11 +81,11 @@ func (t *Template) Name() string {
 // This is a simple implementation that looks for {{.VarName}} patterns.
 func extractVariables(templateStr string) []string {
 	vars := make(map[string]struct{})
-	
+
 	// Find all {{.VarName}} patterns
 	inBrace := false
 	current := strings.Builder{}
-	
+
 	for i := 0; i < len(templateStr)-1; i++ {
 		if templateStr[i] == '{' && templateStr[i+1] == '{' {
 			inBrace = true
@@ -93,11 +93,11 @@ func extractVariables(templateStr string) []string {
 			i++ // Skip the second brace
 			continue
 		}
-		
+
 		if inBrace && templateStr[i] == '}' && i+1 < len(templateStr) && templateStr[i+1] == '}' {
 			inBrace = false
 			varExpr := strings.TrimSpace(current.String())
-			
+
 			// Handle simple .VarName patterns
 			if strings.HasPrefix(varExpr, ".") {
 				varName := strings.TrimPrefix(varExpr, ".")
@@ -116,12 +116,12 @@ func extractVariables(templateStr string) []string {
 			i++ // Skip the second brace
 			continue
 		}
-		
+
 		if inBrace {
 			current.WriteByte(templateStr[i])
 		}
 	}
-	
+
 	result := make([]string, 0, len(vars))
 	for v := range vars {
 		result = append(result, v)

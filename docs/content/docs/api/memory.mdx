@@ -1,0 +1,386 @@
+---
+title: memory
+description: Reference for pkg/memory, long-term memory with a native engine, pluggable stores, a Mem0 adapter, REST handler, MCP tools and agent integration.
+icon: BrainCog
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/memory"
+```
+
+See the [Long-term Memory guide](/docs/guide/memory) for concepts and examples.
+
+| Package | Contents |
+| --- | --- |
+| `pkg/memory` | `Memory` interface, types, native `Engine`, `Store` interface, `InMemoryStore`, `FileStore`, `Handler`, prompts |
+| `pkg/memory/pgstore` | Postgres + pgvector `Store` (pgx/v5) |
+| `pkg/memory/mem0` | `Memory` backed by a Mem0 server or the Mem0 Platform |
+| `pkg/memory/memtools` | toolhub provider and `tools.Tool`s: `memory_add`, `memory_search`, `memory_list`, `memory_update`, `memory_delete`, `memory_history` |
+| `pkg/memory/agentmem` | `agent.Memory` with long-term recall and turn storage |
+| `pkg/memory/wsmem` | `workspace.MemoryProvider` on top of a `Memory` |
+| `pkg/memory/memconfig` | Build a `Memory` from options or environment variables |
+| `pkg/memory/storetest` | Conformance suite for `Store` implementations |
+
+## Memory
+
+```go
+type Memory interface {
+	Add(ctx context.Context, req AddRequest) (*AddResult, error)
+	Search(ctx context.Context, req SearchRequest) ([]Hit, error)
+	Get(ctx context.Context, id string) (*Item, error)
+	List(ctx context.Context, req ListRequest) ([]Item, error)
+	Update(ctx context.Context, id, text string, metadata map[string]any) (*Item, error)
+	Delete(ctx context.Context, id string) error
+	History(ctx context.Context, id string) ([]Event, error)
+	DeleteAll(ctx context.Context, scope Scope) error
+}
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Add` | Extracts and reconciles facts (inference on), or stores each user/assistant message verbatim (inference off). Requires a non-empty scope. |
+| `Search` | Hybrid search; `Query` is required. Current memories only unless `AsOf` or `IncludeInvalid` is set. |
+| `Get` | Any memory by ID, including superseded versions. |
+| `List` | Memories matching the filter, most recently updated first. |
+| `Update` | Changes the text (if non-empty) and replaces the metadata (if non-nil) of a current memory. The native engine archives the old text as a version. |
+| `Delete` | Permanently removes a memory, its archived versions and its history. |
+| `History` | Change events, oldest first. |
+| `DeleteAll` | Permanently removes every memory in the scope. An empty scope is rejected. |
+
+### Errors
+
+```go
+var (
+	ErrNotFound = errors.New("memory: not found")
+	ErrInvalid  = errors.New("memory: invalid request")
+	ErrNoLLM    = errors.New("memory: no LLM configured (add with infer: false, or set Config.LLM)")
+)
+func Invalidf(format string, args ...any) error // matches ErrInvalid
+func StatusOf(err error) int                    // 404, 400, 499, 504, an APIError's status, or 500
+```
+
+## Types
+
+```go
+type Scope struct {
+	UserID    string `json:"user_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+}
+func (s Scope) IsZero() bool
+func (s Scope) Contains(t Scope) bool // every non-empty field of s equals t's
+
+type Item struct {
+	ID           string         `json:"id"`
+	Text         string         `json:"text"`
+	Scope                       // user_id, agent_id, run_id, namespace
+	Categories   []string       `json:"categories,omitempty"`
+	Metadata     map[string]any `json:"metadata,omitempty"`
+	Importance   float64        `json:"importance"`
+	Hash         string         `json:"hash,omitempty"`
+	Embedding    []float32      `json:"-"`
+	CreatedAt    time.Time      `json:"created_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
+	ValidFrom    time.Time      `json:"valid_from"`
+	ValidTo      *time.Time     `json:"valid_to,omitempty"` // nil while current
+	SupersededBy string         `json:"superseded_by,omitempty"`
+	VersionOf    string         `json:"version_of,omitempty"` // set on archived versions
+	Version      int            `json:"version"`
+}
+func (it *Item) Current() bool
+func (it *Item) ValidAt(t time.Time) bool
+
+type Hit struct {
+	Item
+	Score        float64 `json:"score"` // final score in [0,1]
+	VectorScore  float64 `json:"vector_score,omitempty"`
+	KeywordScore float64 `json:"keyword_score,omitempty"`
+}
+
+type Event struct {
+	ID        string    `json:"id"`
+	MemoryID  string    `json:"memory_id"`
+	Type      EventType `json:"event"` // ADD, UPDATE, INVALIDATE, DELETE
+	OldText   string    `json:"old_text,omitempty"`
+	NewText   string    `json:"new_text,omitempty"`
+	RelatedID string    `json:"related_id,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+```
+
+### AddRequest and AddResult
+
+<TypeTable
+  type={{
+    Messages: { type: '[]Message', description: 'Conversation to learn from ({role, content}). System messages are ignored by verbatim adds.' },
+    Text: { type: 'string', description: 'Shorthand for one trailing user message.' },
+    Scope: { type: 'Scope', description: 'Embedded; at least one field is required.' },
+    Metadata: { type: 'map[string]any', description: 'Stored on every memory created; merged into updated ones.' },
+    Categories: { type: '[]string', description: 'Added to the extracted categories.' },
+    Infer: { type: '*bool', description: 'LLM extraction and reconciliation. nil means true when an LLM is configured. Use memory.Bool(false).', default: 'nil' },
+    Importance: { type: 'float64', description: 'Importance of verbatim adds, in [0,1].', default: '0.5' },
+    ValidFrom: { type: '*time.Time', description: 'Backdates when the facts became true.', default: 'now' },
+    Instructions: { type: 'string', description: 'Extra guidance appended to the extraction prompt.' },
+  }}
+/>
+
+```go
+type AddResult struct {
+	Results []Change `json:"results"`
+	EventID string   `json:"event_id,omitempty"` // async backends (Mem0 Platform)
+	Status  string   `json:"status,omitempty"`   // "PENDING" when queued
+}
+type Change struct {
+	ID           string    `json:"id"`
+	Text         string    `json:"text"`
+	Event        EventType `json:"event"` // ADD, UPDATE, INVALIDATE, NOOP
+	PreviousText string    `json:"previous_text,omitempty"`
+	SupersededBy string    `json:"superseded_by,omitempty"`
+}
+```
+
+### SearchRequest and ListRequest
+
+<TypeTable
+  type={{
+    Query: { type: 'string', description: 'Search text (SearchRequest only, required).' },
+    Scope: { type: 'Scope', description: 'Embedded. Empty matches every scope.' },
+    Limit: { type: 'int', description: 'Maximum results, capped at 1000.', default: '10 (search), 100 (list)' },
+    Offset: { type: 'int', description: 'Results to skip (ListRequest only).' },
+    Threshold: { type: 'float64', description: 'Minimum Score (SearchRequest only).' },
+    Filters: { type: 'map[string]any', description: 'Exact matches on top-level metadata keys.' },
+    Categories: { type: '[]string', description: 'Keep memories with any of these categories.' },
+    AsOf: { type: '*time.Time', description: 'Return what was valid at that time (native engine only).' },
+    IncludeInvalid: { type: 'bool', description: 'Also return superseded memories (Mem0: show_expired).' },
+  }}
+/>
+
+## Engine
+
+```go
+func New(cfg Config) *Engine
+func (e *Engine) Invalidate(ctx context.Context, id, reason string) (*Item, error)
+func (e *Engine) Store() Store
+func (e *Engine) Close() error
+```
+
+<TypeTable
+  type={{
+    Store: { type: 'Store', description: 'Where memories live.', default: 'NewInMemoryStore()' },
+    LLM: { type: 'core.LLM', description: 'Fact extraction and reconciliation. Optional.' },
+    Embedder: { type: 'core.Embedder', description: 'Vector search. Optional (keyword-only without it).' },
+    ExtractionPrompt: { type: 'string', description: 'Replaces memory.ExtractionPrompt. Reply shape: {"facts":[{"text","categories","importance"}]}.' },
+    ReconcilePrompt: { type: 'string', description: 'Replaces memory.ReconcilePrompt. Reply shape: {"decisions":[{"fact","event","id","text","reason"}]}.' },
+    MaxFacts: { type: 'int', description: 'Facts kept per extraction.', default: '50' },
+    CandidateLimit: { type: 'int', description: 'Similar memories retrieved per fact from each list.', default: '5' },
+    VectorWeight: { type: 'float64', description: 'Rank fusion weight; negative disables.', default: '1' },
+    KeywordWeight: { type: 'float64', description: 'Rank fusion weight; negative disables.', default: '1' },
+    RRFK: { type: 'float64', description: 'Reciprocal rank fusion constant.', default: '60' },
+    RecencyWeight: { type: 'float64', description: 'Recency boost; negative disables.', default: '0.1' },
+    ImportanceWeight: { type: 'float64', description: 'Importance boost; negative disables.', default: '0.1' },
+    RecencyHalfLife: { type: 'time.Duration', description: 'Age at which the recency boost halves.', default: '720h' },
+    MinSimilarity: { type: 'float64', description: 'Drop vector matches below this cosine before fusion.', default: '0' },
+    Now: { type: 'func() time.Time', description: 'Clock, for tests.', default: 'time.Now' },
+  }}
+/>
+
+Scoring: `relevance = Σ weight / (RRFK + rank)` over the vector and keyword lists, normalized to [0,1]; `score = relevance × (1 + wr·recency + wi·importance) / (1 + wr + wi)`, where `recency = 2^(−age / RecencyHalfLife)`.
+
+LLM replies are parsed leniently (code fences, leading prose and trailing text are ignored, bare lists accepted, `DELETE`/`NONE` mapped to `INVALIDATE`/`NOOP`) and retried once on invalid JSON. IDs offered to the LLM are short temporary numbers; unknown IDs fall back to ADD.
+
+Helpers: `memory.ParseJSON(reply, &v)`, `memory.Tokenize`, `memory.BM25`, `memory.Cosine`, `memory.TextHash`, `memory.NewID`, `memory.Bool`.
+
+## Store
+
+```go
+type Store interface {
+	Apply(ctx context.Context, items []Item, events []Event) error // atomic upsert + append
+	Get(ctx context.Context, id string) (*Item, error)
+	Delete(ctx context.Context, id string) error // item, its versions (VersionOf) and their events
+	List(ctx context.Context, f Filter) ([]Item, error)
+	SearchVector(ctx context.Context, vec []float32, f Filter, k int) ([]Scored, error)
+	SearchKeyword(ctx context.Context, query string, f Filter, k int) ([]Scored, error)
+	Events(ctx context.Context, memoryID string) ([]Event, error)
+	DeleteScope(ctx context.Context, scope Scope) (int, error)
+	Close() error
+}
+
+type Filter struct {
+	Scope          Scope
+	Metadata       map[string]any
+	Categories     []string
+	Hash           string
+	AsOf           *time.Time
+	IncludeInvalid bool
+	Limit, Offset  int // List only
+}
+func (f Filter) Match(it *Item) bool
+
+func NewInMemoryStore() *InMemoryStore
+func NewFileStore(dir string) (*FileStore, error) // dir/memories.json
+```
+
+Test a new store with `storetest.Run(t, func(t *testing.T) memory.Store { ... })`.
+
+### pgstore
+
+```go
+func New(ctx context.Context, cfg pgstore.Config) (*pgstore.Store, error)
+```
+
+<TypeTable
+  type={{
+    URL: { type: 'string', description: 'Postgres connection string. Ignored when Pool is set.' },
+    Pool: { type: '*pgxpool.Pool', description: 'Existing pool (not closed by the store).' },
+    Table: { type: 'string', description: 'Memories table; events go to Table_events, schema version to Table_schema.', default: 'goflow_memories' },
+    Dimensions: { type: 'int', description: 'Embedding size. > 0 creates vector(N) with an HNSW cosine index; 0 an unindexed vector.', default: '0' },
+    TextSearchConfig: { type: 'string', description: 'Postgres text search configuration for keyword search.', default: 'english' },
+    SkipMigrate: { type: 'bool', description: 'Do not create the schema.', default: 'false' },
+  }}
+/>
+
+Tests run when `GOFLOW_TEST_POSTGRES_URL` points at a database with pgvector.
+
+## Mem0 adapter
+
+```go
+import "github.com/nuulab/goflow/pkg/memory/mem0"
+
+func New(cfg mem0.Config) (*mem0.Client, error)
+```
+
+<TypeTable
+  type={{
+    BaseURL: { type: 'string', description: 'Self-hosted Mem0 server URL. Empty means the Platform (https://api.mem0.ai).' },
+    APIKey: { type: 'string', description: 'Platform: "Authorization: Token <key>". Self-hosted: "X-API-Key: <key>".' },
+    BearerToken: { type: 'string', description: 'Self-hosted: "Authorization: Bearer <jwt>" instead of APIKey.' },
+    Platform: { type: 'bool', description: 'Force the Platform API (implied for an empty BaseURL or api.mem0.ai).' },
+    HTTPClient: { type: '*http.Client', description: 'Custom client.', default: '60 s timeout' },
+  }}
+/>
+
+| Operation | Self-hosted server | Platform |
+| --- | --- | --- |
+| Add | `POST /memories` | `POST /v3/memories/add/` (async unless `infer: false`) |
+| Search | `POST /search` (`filters`, `top_k`, `threshold`) | `POST /v3/memories/search/` (`filters: {"AND": [...]}`) |
+| List | `GET /memories?user_id=…&top_k=…` | `POST /v3/memories/?page=…&page_size=…` |
+| Get, Update, Delete | `GET`/`PUT`/`DELETE /memories/{id}` | `GET`/`PUT`/`DELETE /v1/memories/{id}/` |
+| History | `GET /memories/{id}/history` | `GET /v1/memories/{id}/history/` |
+| DeleteAll | `DELETE /memories?user_id=…` | `DELETE /v1/memories/?user_id=…` |
+
+`Namespace` maps to `app_id` on the Platform and to a `namespace` metadata key on a self-hosted server. `AsOf` returns `ErrInvalid`. HTTP errors come back as `*mem0.APIError` (404 matches `ErrNotFound`, 400 and 422 match `ErrInvalid`).
+
+## REST handler
+
+```go
+func Handler(m Memory) http.Handler
+
+mux.Handle("/api/memory/", http.StripPrefix("/api/memory", memory.Handler(m)))
+```
+
+| Method and path | Body or query | Response |
+| --- | --- | --- |
+| `POST /memories` | `AddRequest` JSON | `AddResult` |
+| `GET /memories` | `user_id`, `agent_id`, `run_id`, `namespace`, `limit`, `offset`, `category` (repeatable), `filters` (JSON object), `as_of` (RFC 3339), `include_invalid` | `{"results": [Item]}` |
+| `DELETE /memories` | scope query (at least one field) | `{"deleted": true}` |
+| `GET /memories/{id}` | | `Item` |
+| `PUT /memories/{id}` (or `PATCH`) | `{"text", "metadata"}` | `Item` |
+| `DELETE /memories/{id}` | | `{"deleted": true}` |
+| `GET /memories/{id}/history` | | `{"results": [Event]}` |
+| `POST /search` | `SearchRequest` JSON | `{"results": [Hit]}` |
+
+```json title="POST /memories"
+{
+  "messages": [{"role": "user", "content": "I moved from Paris to Lisbon"}],
+  "user_id": "alice",
+  "metadata": {"source": "chat"}
+}
+```
+
+```json title="200 OK"
+{
+  "results": [
+    {"id": "9b0c…", "text": "Lives in Lisbon", "event": "ADD"},
+    {"id": "41f2…", "text": "Lives in Paris", "event": "INVALIDATE", "previous_text": "Lives in Paris", "superseded_by": "9b0c…"}
+  ]
+}
+```
+
+Errors are `{"error": "..."}` with status 400 (invalid request, missing scope, inference without an LLM, bad JSON), 404 (unknown ID or route), 413 (body over 4 MiB) and 500. Embeddings are never serialized.
+
+## memtools
+
+```go
+import "github.com/nuulab/goflow/pkg/memory/memtools"
+
+func New(m memory.Memory, cfg memtools.Config) toolhub.Provider
+func Funcs(m memory.Memory, cfg memtools.Config) []toolhub.Func
+func Tools(m memory.Memory, cfg memtools.Config) []*tools.Tool
+func Register(reg *tools.Registry, m memory.Memory, cfg memtools.Config) error
+func Names() []string
+```
+
+<TypeTable
+  type={{
+    Name: { type: 'string', description: 'Hub namespace (tools are called memory.memory_search, …).', default: 'memory' },
+    Scope: { type: 'memory.Scope', description: 'Default scope; arguments fill its empty fields.' },
+    LockScope: { type: 'bool', description: 'Arguments cannot change the non-empty Scope fields; update, delete and history only reach memories inside Scope.' },
+    ReadOnly: { type: 'bool', description: 'Only memory_search, memory_list and memory_history.' },
+  }}
+/>
+
+`memory_search` and `memory_list` accept `as_of` as RFC 3339 or `YYYY-MM-DD`.
+
+## agentmem
+
+```go
+import "github.com/nuulab/goflow/pkg/memory/agentmem"
+
+func New(cfg agentmem.Config) (*agentmem.Memory, error)
+func (m *Memory) Prime(ctx context.Context, query string) error
+func (m *Memory) Run(ctx context.Context, a *agent.Agent, task string) (*agent.RunResult, error)
+func (m *Memory) Flush(ctx context.Context) error
+func (m *Memory) Recall() []memory.Hit
+// agent.Memory: Add, Get, GetContext, Clear; plus GetSummary (passed through)
+```
+
+<TypeTable
+  type={{
+    Memory: { type: 'memory.Memory', description: 'Long-term memory. Required.' },
+    Scope: { type: 'memory.Scope', description: 'Scope read and written. Required.' },
+    ShortTerm: { type: 'agent.Memory', description: 'Conversation memory.', default: 'agent.NewBufferMemory(20)' },
+    Limit: { type: 'int', description: 'Memories injected.', default: '5' },
+    Threshold: { type: 'float64', description: 'Minimum score of injected memories.' },
+    Infer: { type: '*bool', description: 'Passed to Add for stored turns.' },
+    Metadata: { type: 'map[string]any', description: 'Attached to stored turns.' },
+    DisableRecall: { type: 'bool', description: 'Do not inject memories.' },
+    DisableStore: { type: 'bool', description: 'Do not store turns.' },
+    Timeout: { type: 'time.Duration', description: 'Bound for background writes and for recalls made from Get.', default: '60s' },
+    Header: { type: 'string', description: 'First line of the injected system message.' },
+    OnError: { type: 'func(error)', description: 'Receives recall and background write errors.' },
+  }}
+/>
+
+## wsmem
+
+```go
+import "github.com/nuulab/goflow/pkg/memory/wsmem"
+
+func New(m memory.Memory, opts wsmem.Options) *wsmem.Provider // implements workspace.MemoryProvider
+func DefaultScope(slot, scopeKey string) memory.Scope       // {UserID: key without "principal:", Namespace: "workspace:"+slot}
+```
+
+`Options.ScopeFor` overrides the scope mapping and `Options.Limit` caps recalled entries (default 20).
+
+## memconfig
+
+```go
+import "github.com/nuulab/goflow/pkg/memory/memconfig"
+
+func FromEnv() (memconfig.Options, error)
+func Open(ctx context.Context, o memconfig.Options) (memory.Memory, func() error, error)
+```
+
+Reads `GOFLOW_MEMORY_BACKEND`, `GOFLOW_MEMORY_STORE`, `GOFLOW_MEMORY_DIR`, `GOFLOW_MEMORY_DATABASE_URL` (or `DATABASE_URL`), `GOFLOW_MEMORY_TABLE`, `GOFLOW_MEMORY_DIMENSIONS`, `MEM0_URL` and `MEM0_API_KEY`. Set `Options.LLM` and `Options.Embedder` before `Open` to enable inference and vector search.

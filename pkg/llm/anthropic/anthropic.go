@@ -1,14 +1,12 @@
-// Package anthropic provides an Anthropic Claude LLM provider.
+// Package anthropic provides an Anthropic Claude LLM provider built on the
+// Messages API.
 package anthropic
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nuulab/goflow/pkg/core"
@@ -17,13 +15,24 @@ import (
 const defaultBaseURL = "https://api.anthropic.com/v1"
 const apiVersion = "2023-06-01"
 
-// Client implements core.LLM for Anthropic Claude.
+// DefaultModel is the Claude model used when none is configured.
+const DefaultModel = "claude-sonnet-5-5"
+
+// DefaultMaxTokens is sent as max_tokens when the caller does not set one.
+const DefaultMaxTokens = 16000
+
+// Client implements core.LLM, core.ToolLLM and core.ToolStreamer for Anthropic Claude.
 type Client struct {
 	apiKey     string
 	baseURL    string
 	model      string
 	httpClient *http.Client
 }
+
+var (
+	_ core.ToolLLM      = (*Client)(nil)
+	_ core.ToolStreamer = (*Client)(nil)
+)
 
 // Option configures the Anthropic client.
 type Option func(*Client)
@@ -38,9 +47,9 @@ func New(apiKey string, opts ...Option) *Client {
 	c := &Client{
 		apiKey:  apiKey,
 		baseURL: defaultBaseURL,
-		model:   "claude-3-5-sonnet-20241022",
+		model:   DefaultModel,
 		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: 10 * time.Minute,
 		},
 	}
 
@@ -51,17 +60,21 @@ func New(apiKey string, opts ...Option) *Client {
 	return c
 }
 
-// WithModel sets the model to use.
+// WithModel sets the model to use. An empty string keeps DefaultModel.
 func WithModel(model string) Option {
 	return func(c *Client) {
-		c.model = model
+		if model != "" {
+			c.model = model
+		}
 	}
 }
 
 // WithBaseURL sets a custom base URL.
 func WithBaseURL(url string) Option {
 	return func(c *Client) {
-		c.baseURL = url
+		if url != "" {
+			c.baseURL = url
+		}
 	}
 }
 
@@ -72,63 +85,76 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// ============ Request/Response Types ============
+// Model returns the configured model.
+func (c *Client) Model() string { return c.model }
 
-type messagesRequest struct {
-	Model       string           `json:"model"`
-	Messages    []messageContent `json:"messages"`
-	System      string           `json:"system,omitempty"`
-	MaxTokens   int              `json:"max_tokens"`
-	Temperature *float64         `json:"temperature,omitempty"`
-	TopP        *float64         `json:"top_p,omitempty"`
-	StopSequences []string       `json:"stop_sequences,omitempty"`
-	Stream      bool             `json:"stream,omitempty"`
+// ============ Model capabilities ============
+
+func bareModel(model string) string {
+	if i := strings.LastIndex(model, "/"); i >= 0 {
+		model = model[i+1:]
+	}
+	return strings.TrimPrefix(strings.ToLower(model), "anthropic.")
 }
 
-type messageContent struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+// thinkingByDefault reports model families that run adaptive thinking unless
+// told otherwise (Claude 5 generation, Fable, Mythos). These reject forced
+// tool_choice and custom sampling parameters.
+func thinkingByDefault(model string) bool {
+	m := bareModel(model)
+	for _, p := range []string{"claude-fable", "claude-mythos", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5"} {
+		if strings.HasPrefix(m, p) {
+			return true
+		}
+	}
+	return false
 }
 
-type messagesResponse struct {
-	ID           string `json:"id"`
-	Type         string `json:"type"`
-	Role         string `json:"role"`
-	Content      []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Model        string `json:"model"`
-	StopReason   string `json:"stop_reason"`
-	StopSequence string `json:"stop_sequence,omitempty"`
-	Usage        struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+// SupportsSampling reports whether the model accepts temperature/top_p.
+// Claude 5-generation models, Fable/Mythos and Opus 4.7/4.8 reject them with a 400.
+func SupportsSampling(model string) bool {
+	m := bareModel(model)
+	if thinkingByDefault(m) || strings.HasPrefix(m, "claude-opus-4-7") || strings.HasPrefix(m, "claude-opus-4-8") {
+		return false
+	}
+	return true
 }
 
-type streamEvent struct {
-	Type  string `json:"type"`
-	Index int    `json:"index,omitempty"`
-	Delta *struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"delta,omitempty"`
-	ContentBlock *struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content_block,omitempty"`
+// SupportsForcedToolChoice reports whether tool_choice "any"/"tool" is accepted.
+func SupportsForcedToolChoice(model string) bool {
+	return !thinkingByDefault(model)
 }
 
-type errorResponse struct {
-	Type  string `json:"type"`
-	Error struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	} `json:"error"`
+// SupportsStructuredOutputs reports whether output_config.format (native JSON
+// schema output) is available. Claude 3.x and the original Claude 4.0 models
+// predate it and use the tool-based fallback instead.
+func SupportsStructuredOutputs(model string) bool {
+	m := bareModel(model)
+	for _, p := range []string{"claude-3", "claude-2", "claude-instant", "claude-opus-4-0", "claude-sonnet-4-0", "claude-opus-4-2025", "claude-sonnet-4-2025"} {
+		if strings.HasPrefix(m, p) {
+			return false
+		}
+	}
+	return true
 }
 
 // ============ LLM Interface Implementation ============
+
+func toChatMessages(messages []core.Message) []core.ChatMessage {
+	out := make([]core.ChatMessage, 0, len(messages))
+	for _, m := range messages {
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+	}
+	return out
+}
+
+func applyOptions(opts []core.Option) core.CallOptions {
+	var o core.CallOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
 
 // Generate produces a completion for the given prompt.
 func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error) {
@@ -137,95 +163,17 @@ func (c *Client) Generate(ctx context.Context, prompt string, opts ...core.Optio
 	}, opts...)
 }
 
-// GenerateChat produces a completion for a conversation.
+// GenerateChat produces a completion for a conversation. All text blocks of
+// the response are concatenated (thinking blocks are skipped).
 func (c *Client) GenerateChat(ctx context.Context, messages []core.Message, opts ...core.Option) (string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Extract system message if present
-	var systemPrompt string
-	var chatMessages []messageContent
-
-	for _, msg := range messages {
-		if msg.Role == core.RoleSystem {
-			systemPrompt = msg.Content
-		} else {
-			role := string(msg.Role)
-			if role == "tool" {
-				role = "user" // Anthropic doesn't have tool role
-			}
-			chatMessages = append(chatMessages, messageContent{
-				Role:    role,
-				Content: msg.Content,
-			})
-		}
-	}
-
-	maxTokens := options.MaxTokens
-	if maxTokens == 0 {
-		maxTokens = 4096
-	}
-
-	req := messagesRequest{
-		Model:     c.model,
-		Messages:  chatMessages,
-		System:    systemPrompt,
-		MaxTokens: maxTokens,
-	}
-
-	if options.Temperature > 0 {
-		req.Temperature = &options.Temperature
-	}
-	if options.TopP > 0 {
-		req.TopP = &options.TopP
-	}
-	if len(options.StopSequences) > 0 {
-		req.StopSequences = options.StopSequences
-	}
-
-	body, err := json.Marshal(req)
+	resp, err := c.GenerateWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return "", err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/messages", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", c.apiKey)
-	httpReq.Header.Set("anthropic-version", apiVersion)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode >= 400 {
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return "", fmt.Errorf("Anthropic API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
-	var msgResp messagesResponse
-	if err := json.Unmarshal(respBody, &msgResp); err != nil {
-		return "", err
-	}
-
-	if len(msgResp.Content) == 0 {
-		return "", fmt.Errorf("no content returned")
-	}
-
-	return msgResp.Content[0].Text, nil
+	return resp.Text, nil
 }
 
 // Stream produces a streaming completion for the given prompt.
@@ -237,124 +185,28 @@ func (c *Client) Stream(ctx context.Context, prompt string, opts ...core.Option)
 
 // StreamChat produces a streaming completion for a conversation.
 func (c *Client) StreamChat(ctx context.Context, messages []core.Message, opts ...core.Option) (<-chan string, error) {
-	options := &core.CallOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	// Extract system message if present
-	var systemPrompt string
-	var chatMessages []messageContent
-
-	for _, msg := range messages {
-		if msg.Role == core.RoleSystem {
-			systemPrompt = msg.Content
-		} else {
-			role := string(msg.Role)
-			if role == "tool" {
-				role = "user"
-			}
-			chatMessages = append(chatMessages, messageContent{
-				Role:    role,
-				Content: msg.Content,
-			})
-		}
-	}
-
-	maxTokens := options.MaxTokens
-	if maxTokens == 0 {
-		maxTokens = 4096
-	}
-
-	req := messagesRequest{
-		Model:     c.model,
-		Messages:  chatMessages,
-		System:    systemPrompt,
-		MaxTokens: maxTokens,
-		Stream:    true,
-	}
-
-	if options.Temperature > 0 {
-		req.Temperature = &options.Temperature
-	}
-
-	body, err := json.Marshal(req)
+	events, err := c.StreamWithTools(ctx, core.ModelRequest{
+		Messages: toChatMessages(messages),
+		Options:  applyOptions(opts),
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/messages", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", c.apiKey)
-	httpReq.Header.Set("anthropic-version", apiVersion)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(resp.Body)
-		var errResp errorResponse
-		json.Unmarshal(respBody, &errResp)
-		return nil, fmt.Errorf("Anthropic API error (%d): %s", resp.StatusCode, errResp.Error.Message)
-	}
-
 	ch := make(chan string)
-
 	go func() {
 		defer close(ch)
-		defer resp.Body.Close()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			// Read SSE line
-			var line []byte
-			for {
-				b := make([]byte, 1)
-				_, err := resp.Body.Read(b)
-				if err != nil {
-					return
-				}
-				if b[0] == '\n' {
-					break
-				}
-				line = append(line, b[0])
-			}
-
-			lineStr := string(line)
-			if lineStr == "" {
+		for ev := range events {
+			if ev.TextDelta == "" {
 				continue
 			}
-
-			// Parse SSE data
-			if len(lineStr) > 6 && lineStr[:6] == "data: " {
-				var event streamEvent
-				if err := json.Unmarshal([]byte(lineStr[6:]), &event); err != nil {
-					continue
+			select {
+			case ch <- ev.TextDelta:
+			case <-ctx.Done():
+				for range events {
 				}
-
-				switch event.Type {
-				case "content_block_delta":
-					if event.Delta != nil && event.Delta.Text != "" {
-						ch <- event.Delta.Text
-					}
-				case "message_stop":
-					return
-				}
+				return
 			}
 		}
 	}()
-
 	return ch, nil
 }

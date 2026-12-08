@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -50,6 +51,9 @@ type Job struct {
 	MaxRetries int `json:"max_retries,omitempty"`
 	// Metadata holds optional key-value data.
 	Metadata map[string]string `json:"metadata,omitempty"`
+	// RunAt is set on jobs enqueued with EnqueueAt / EnqueueDelayed: the
+	// job is not dequeued before this time.
+	RunAt time.Time `json:"run_at,omitzero"`
 	// mu protects Metadata from concurrent access
 	mu sync.Mutex `json:"-"`
 }
@@ -109,7 +113,8 @@ type Config struct {
 	Database int
 	// QueueName is the name of this queue.
 	QueueName string
-	// MaxRetries for failed jobs.
+	// MaxRetries is the default total number of attempts, applied on
+	// Enqueue to jobs whose MaxRetries is 0.
 	MaxRetries int
 }
 
@@ -125,40 +130,153 @@ func DefaultConfig() Config {
 // Handler processes jobs of a specific type.
 type Handler func(ctx context.Context, job *Job) error
 
+// runHandler calls h, turning a panic into an error so one bad job cannot
+// crash the worker.
+func runHandler(ctx context.Context, h Handler, job *Job) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("handler panic: %v", p)
+		}
+	}()
+	return h(ctx, job)
+}
+
+// ErrDelayNotSupported is returned by EnqueueAt / EnqueueDelayed when the
+// queue cannot hold jobs until a later time.
+var ErrDelayNotSupported = errors.New("queue: delayed jobs are not supported by this queue")
+
+// DelayedEnqueuer is implemented by queues that can hold a job until a given
+// time: DragonflyQueue, AdvancedQueue, MemoryQueue, ShardedQueue and
+// EventRecorder (when its inner queue supports it).
+type DelayedEnqueuer interface {
+	// EnqueueAt makes job available to Dequeue at or after at. It sets
+	// job.RunAt. A time that is not in the future enqueues immediately.
+	EnqueueAt(ctx context.Context, job *Job, at time.Time) error
+}
+
+// ScheduledCounter is implemented by queues that can report how many jobs
+// are waiting for their RunAt time (not included in Len).
+type ScheduledCounter interface {
+	ScheduledLen(ctx context.Context) (int64, error)
+}
+
+// ScheduledLister is implemented by queues that can list jobs waiting for
+// their RunAt time, soonest first. limit <= 0 means 100.
+type ScheduledLister interface {
+	ListScheduled(ctx context.Context, limit int) ([]*Job, error)
+}
+
+// EnqueueAt enqueues job on q so that it runs at or after at. It returns
+// ErrDelayNotSupported if q does not implement DelayedEnqueuer and at is in
+// the future.
+func EnqueueAt(ctx context.Context, q Queue, job *Job, at time.Time) error {
+	if de, ok := q.(DelayedEnqueuer); ok {
+		return de.EnqueueAt(ctx, job, at)
+	}
+	if !at.After(time.Now()) {
+		return q.Enqueue(ctx, job)
+	}
+	return ErrDelayNotSupported
+}
+
+// EnqueueDelayed enqueues job on q so that it runs after delay.
+func EnqueueDelayed(ctx context.Context, q Queue, job *Job, delay time.Duration) error {
+	return EnqueueAt(ctx, q, job, time.Now().Add(delay))
+}
+
+// applyConfigDefaults applies Config defaults to a job being enqueued.
+func applyConfigDefaults(cfg Config, job *Job) {
+	if job.MaxRetries <= 0 && cfg.MaxRetries > 0 {
+		job.MaxRetries = cfg.MaxRetries
+	}
+}
+
+// DLQMover is implemented by queues that support moving permanently failed jobs to a DLQ.
+type DLQMover interface {
+	MoveToDLQ(ctx context.Context, job *Job, reason string) error
+}
+
 // Worker processes jobs from a queue.
 type Worker struct {
 	queue    Queue
+	runner   *jobRunner
 	handlers map[string]Handler
+	mu       sync.RWMutex
 	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // NewWorker creates a new queue worker.
 func NewWorker(queue Queue) *Worker {
 	return &Worker{
 		queue:    queue,
+		runner:   newJobRunner(queue),
 		handlers: make(map[string]Handler),
 		stop:     make(chan struct{}),
 	}
 }
 
+// WithDLQ configures a dead letter queue for permanently failed jobs.
+func (w *Worker) WithDLQ(dlq *DLQ, workerID ...string) *Worker {
+	w.runner.dlq = dlq
+	if len(workerID) > 0 {
+		w.runner.workerID = workerID[0]
+	}
+	return w
+}
+
+// WithWorkerID sets the ID reported in DLQ entries and status events.
+func (w *Worker) WithWorkerID(id string) *Worker {
+	w.runner.workerID = id
+	return w
+}
+
+// WithMaxRetries sets the default total attempts for jobs whose MaxRetries
+// is 0. Call before Start. Queues created with a Config (DragonflyQueue,
+// MemoryQueue) already apply Config.MaxRetries on Enqueue.
+func (w *Worker) WithMaxRetries(n int) *Worker {
+	w.runner.defaultMaxRetries = n
+	return w
+}
+
+// OnStatus registers a listener for job status changes (running, completed,
+// pending+Retrying, failed). Listeners run synchronously on the worker
+// goroutine. It is safe to call at any time.
+func (w *Worker) OnStatus(fn StatusListener) *Worker {
+	w.runner.addListener(fn)
+	return w
+}
+
+// Stats returns a snapshot of the worker's activity counters.
+func (w *Worker) Stats() WorkerStats {
+	return w.runner.stats()
+}
+
 // Handle registers a handler for a job type.
 func (w *Worker) Handle(jobType string, handler Handler) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.handlers[jobType] = handler
 }
 
-// Start begins processing jobs.
+// Start begins processing jobs with concurrency goroutines. It does not block.
 func (w *Worker) Start(ctx context.Context, concurrency int) {
+	w.runner.markStarted()
 	for i := 0; i < concurrency; i++ {
+		w.runner.workers.Add(1)
 		go w.processLoop(ctx)
 	}
 }
 
 // Stop signals the worker to stop processing.
 func (w *Worker) Stop() {
-	close(w.stop)
+	w.stopOnce.Do(func() {
+		close(w.stop)
+	})
 }
 
 func (w *Worker) processLoop(ctx context.Context) {
+	defer w.runner.workers.Add(-1)
 	for {
 		select {
 		case <-w.stop:
@@ -168,6 +286,14 @@ func (w *Worker) processLoop(ctx context.Context) {
 		default:
 			job, err := w.queue.Dequeue(ctx, 5*time.Second)
 			if err != nil {
+				// Avoid a hot loop when the backend is unavailable.
+				select {
+				case <-w.stop:
+					return
+				case <-ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
 				continue
 			}
 			if job == nil {
@@ -180,20 +306,16 @@ func (w *Worker) processLoop(ctx context.Context) {
 }
 
 func (w *Worker) processJob(ctx context.Context, job *Job) {
+	w.mu.RLock()
 	handler, ok := w.handlers[job.Type]
+	w.mu.RUnlock()
 	if !ok {
-		// No handler for this job type, re-queue or drop
+		// No handler for this job type; move to DLQ if available so it isn't silently lost.
+		w.runner.noHandler(ctx, job)
 		return
 	}
 
-	err := handler(ctx, job)
-	if err != nil {
-		job.Attempts++
-		if job.Attempts < job.MaxRetries {
-			// Re-queue for retry
-			_ = w.queue.Enqueue(ctx, job)
-		}
-	}
+	w.runner.run(ctx, job, handler)
 }
 
 // generateID creates a unique job ID using crypto/rand.

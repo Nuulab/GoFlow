@@ -1,0 +1,244 @@
+---
+title: Webhooks
+description: Turn incoming HTTP POSTs into queued jobs or workflow runs, verify HMAC signatures, and send outgoing webhooks.
+icon: Webhook
+---
+
+`pkg/webhook` maps URL paths to actions: enqueue a job of a given type, or start a registered workflow. You mount its handler in your own HTTP server.
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant Sender as External service
+  participant H as webhook.Handler
+  participant Q as Queue
+  participant E as Workflow engine
+  Sender->>H: POST /webhooks/orders (X-Webhook-Signature)
+  H->>H: find config by path, check enabled
+  H->>H: verify HMAC-SHA256 (if a secret is set)
+  H->>H: parse body (envelope or provider JSON)
+  alt enqueue_job
+    H->>Q: Enqueue(job type, data)
+    H-->>Sender: 200 {"success":true,"result":{"job_id":"..."}}
+  else start_workflow
+    H->>E: Start(workflow name, data)
+    H-->>Sender: 200 {"success":true,"result":{"workflow_state_id":"..."}}
+  end`}
+/>
+
+## Set up
+
+```go title="main.go"
+import (
+    "github.com/nuulab/goflow/pkg/queue"
+    "github.com/nuulab/goflow/pkg/webhook"
+    "github.com/nuulab/goflow/pkg/workflow"
+)
+
+q, _ := queue.NewDragonflyQueue(queue.Config{Address: "localhost:6379", QueueName: "goflow:jobs"})
+engine := workflow.NewEngine(nil)
+engine.Register(onboardingWorkflow) // named "user-onboarding"
+
+wh := webhook.NewWebhookHandler(q, engine)
+wh.SetGlobalSecret(os.Getenv("WEBHOOK_SECRET"))
+
+wh.RegisterJobWebhook("/orders", "process_order")              // POST /webhooks/orders
+wh.RegisterWorkflowWebhook("/signup", "user-onboarding")       // POST /webhooks/signup
+
+mux := http.NewServeMux()
+mux.Handle("/webhooks/", wh.Handler())
+log.Fatal(http.ListenAndServe(":8081", mux))
+```
+
+- The handler strips the `/webhooks` prefix and looks up the rest of the path, so mount it at `/webhooks/`.
+- Only `POST` is accepted (`405` otherwise); unknown paths return `404`, disabled ones `503`.
+- The second argument of `RegisterWorkflowWebhook` is the workflow **name** used with `engine.Register`.
+- Pass `nil` for the queue or engine if you only use the other action; a webhook whose action needs the missing one returns `500`.
+
+The handler is safe for concurrent use: you can register, remove, enable or disable webhooks while requests are being served.
+
+## Request format
+
+The handler accepts two kinds of body.
+
+**GoFlow envelope.** A JSON object whose keys are only `event`, `data`, `timestamp` and `source`, with an object `data`:
+
+```json
+{
+  "event": "order.created",
+  "data": { "order_id": "ord-123", "total": 42.5 },
+  "timestamp": "2026-01-01T12:00:00Z",
+  "source": "shop"
+}
+```
+
+`data` becomes the job payload, or the workflow input.
+
+**Anything else.** Any other JSON object (GitHub, Stripe, Linear, ...) becomes the payload unchanged, so a Stripe event's `id`, `type` and `data` all arrive in the job. Other JSON values arrive as `{"body": <value>}`, and bodies that are not JSON as `{"raw": "<body>"}`. The event name is taken from the first of the `X-Webhook-Event`, `X-GitHub-Event`, `X-Gitlab-Event` or `X-Event-Type` headers, else from a string `type` or `event` field in the body.
+
+The job also gets `webhook_id` and `webhook_event` metadata.
+
+```go
+worker.Handle("process_order", func(ctx context.Context, job *queue.Job) error {
+    var order struct {
+        OrderID string  `json:"order_id"`
+        Total   float64 `json:"total"`
+    }
+    if err := job.UnmarshalPayload(&order); err != nil {
+        return err
+    }
+    event := job.Metadata["webhook_event"] // "order.created"
+    return handleOrder(ctx, event, order.OrderID, order.Total)
+})
+```
+
+`webhook.ParsePayload(body, header)` applies the same rules if you need them in your own handler; the returned `WebhookPayload.Body` holds the raw bytes.
+
+## Signatures
+
+When a webhook has a `Secret` (or a global secret is set), requests must carry:
+
+```
+X-Webhook-Signature: sha256=<hex HMAC-SHA256 of the raw body>
+```
+
+The `sha256=` prefix is optional. Missing or wrong signatures get `401`. A per-webhook `Secret` takes precedence over `SetGlobalSecret`.
+
+Sending a signed request:
+
+```bash
+BODY='{"event":"order.created","data":{"order_id":"ord-123"}}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | sed 's/^.* //')
+curl -X POST http://localhost:8081/webhooks/orders \
+  -H "X-Webhook-Signature: sha256=$SIG" -d "$BODY"
+```
+
+## Full configuration
+
+```go
+wh.Register(&webhook.WebhookConfig{
+    ID:         "wh-signup",
+    Name:       "Signup",
+    Path:       "/signup",
+    Secret:     os.Getenv("SIGNUP_SECRET"),
+    Action:     webhook.ActionStartWorkflow,
+    WorkflowID: "user-onboarding", // workflow name
+    Transform: func(body []byte) any { // the raw request body
+        var in struct {
+            Data struct{ Email string `json:"email"` } `json:"data"`
+        }
+        _ = json.Unmarshal(body, &in)
+        return map[string]any{"email": in.Data.Email, "plan": "free"}
+    },
+})
+```
+
+<TypeTable
+  type={{
+    Path: { type: 'string', description: 'Path after /webhooks, e.g. "/signup".', required: true },
+    Action: { type: 'WebhookAction', description: 'ActionEnqueueJob or ActionStartWorkflow. ActionSignal returns "not yet implemented"; ActionCustom is rejected.', required: true },
+    JobType: { type: 'string', description: 'Job type for ActionEnqueueJob.' },
+    WorkflowID: { type: 'string', description: 'Workflow name for ActionStartWorkflow.' },
+    Secret: { type: 'string', description: 'HMAC secret for this webhook.' },
+    Transform: { type: 'func([]byte) any', description: 'Receives the raw request body exactly as sent; its return value becomes the job payload or workflow input. For workflows it must return map[string]any (or nil); anything else fails the request with 500.' },
+    ID: { type: 'string', description: 'Copied into job metadata as webhook_id.' },
+    Name: { type: 'string', description: 'Display name.' },
+    Enabled: { type: 'bool', description: 'Set to true by Register.' },
+  }}
+/>
+
+Manage registered webhooks with `List()`, `Enable(path)`, `Disable(path)` and `Remove(path)`.
+
+## Provider webhooks (GitHub, Stripe, ...)
+
+Provider JSON bodies work with `RegisterJobWebhook` as they are. Signature checking, however, only reads `X-Webhook-Signature` (HMAC-SHA256 of the body). Providers that sign with their own header or scheme (GitHub's `X-Hub-Signature-256`, Stripe's timestamped `Stripe-Signature`) need a small handler that verifies them before enqueueing:
+
+```go title="github.go"
+func githubHandler(q queue.Queue, secret []byte) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        body, err := io.ReadAll(io.LimitReader(r.Body, 5<<20))
+        if err != nil {
+            http.Error(w, "bad body", http.StatusBadRequest)
+            return
+        }
+        mac := hmac.New(sha256.New, secret)
+        mac.Write(body)
+        want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+        if !hmac.Equal([]byte(want), []byte(r.Header.Get("X-Hub-Signature-256"))) {
+            http.Error(w, "invalid signature", http.StatusUnauthorized)
+            return
+        }
+
+        job, err := queue.NewJob("github_event", json.RawMessage(body))
+        if err != nil {
+            http.Error(w, err.Error(), http.StatusBadRequest)
+            return
+        }
+        job.WithMetadata("github_event", r.Header.Get("X-GitHub-Event")).WithMaxRetries(3)
+        if err := q.Enqueue(r.Context(), job); err != nil {
+            http.Error(w, err.Error(), http.StatusServiceUnavailable)
+            return
+        }
+        w.WriteHeader(http.StatusAccepted)
+    }
+}
+
+mux.Handle("/hooks/github", githubHandler(q, []byte(os.Getenv("GITHUB_WEBHOOK_SECRET"))))
+```
+
+For managed connectors with verified inbound triggers, see [Connect](/docs/guide/connect).
+
+## Sending webhooks
+
+`WebhookTool.SendWebhook` POSTs the same envelope (`source: "goflow"`) to a URL with a 30-second timeout and returns an error for status codes of 400 and above.
+
+```go
+sender := webhook.NewWebhookTool(nil)
+msg, err := sender.SendWebhook(ctx, webhook.SendWebhookInput{
+    URL:     "https://api.example.com/hooks/notify",
+    Event:   "order.shipped",
+    Data:    map[string]any{"order_id": "ord-123"},
+    Headers: map[string]string{"Authorization": "Bearer " + token},
+})
+```
+
+`WebhookTool` is not a `*tools.Tool`. To let an agent send webhooks, wrap it:
+
+```go
+registry.Register(tools.NewTool("send_webhook", "POST a JSON event to a URL.",
+    func(ctx context.Context, in webhook.SendWebhookInput) (string, error) {
+        return sender.SendWebhook(ctx, in)
+    }))
+```
+
+<Callout type="warn">
+  An agent with this tool can POST to any URL, including internal services. Validate `in.URL` against an allow list before sending.
+</Callout>
+
+## With goflow-server
+
+`goflow-server` does not mount `pkg/webhook` and has no `/api/webhooks` endpoints. To serve webhooks next to the REST API, build your own binary and share the queue and engine:
+
+```go
+srv := api.NewServer(api.Config{Queue: q, Engine: engine, LLM: llm})
+
+hooks := http.NewServeMux()
+hooks.Handle("/webhooks/", wh.Handler())
+go func() { log.Fatal(http.ListenAndServe(":8081", hooks)) }()
+
+log.Fatal(srv.Start(8080)) // REST + /ws
+```
+
+<Callout type="info">
+  You can also mount `srv.Handler()` and the webhook handler on one mux, but only `srv.Start` runs the WebSocket hub; without it, connections to `/ws` hang.
+</Callout>
+
+Durable workflows can also be resumed by webhook through `/.well-known/workflow/v1/webhook/`; see [Durable workflows](/docs/guide/durable-workflows).
+
+## Next
+
+<Cards>
+  <Card title="Queues" href="/docs/guide/queues" description="Process the jobs your webhooks enqueue." />
+  <Card title="Workflows" href="/docs/guide/workflows" description="Define the workflows webhooks start." />
+  <Card title="Microservice architecture" href="/docs/guide/microservice" description="Run API, workers and scheduler separately." />
+  <Card title="Connect" href="/docs/guide/connect" description="Managed connectors and inbound triggers." />
+</Cards>

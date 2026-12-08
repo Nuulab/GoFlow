@@ -112,17 +112,17 @@ func (sb *StateBuilder) Build() *StateMachine {
 		OnExit:      sb.onExit,
 		Transitions: sb.transitions,
 	}
-	
+
 	if state.Agent == nil {
 		state.Agent = New(sb.sm.llm, sb.sm.registry)
 	}
-	
+
 	sb.sm.states[sb.name] = state
-	
+
 	if sb.sm.initialState == "" {
 		sb.sm.initialState = sb.name
 	}
-	
+
 	return sb.sm
 }
 
@@ -148,11 +148,11 @@ func (sm *StateMachine) GetContext(key string) any {
 
 // StateMachineResult holds the result of a workflow run.
 type StateMachineResult struct {
-	FinalState     string
-	StatesVisited  []string
-	StateResults   map[string]*RunResult
-	Context        map[string]any
-	Error          error
+	FinalState    string
+	StatesVisited []string
+	StateResults  map[string]*RunResult
+	Context       map[string]any
+	Error         error
 }
 
 // Run executes the state machine until it reaches a terminal state.
@@ -162,10 +162,10 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 		StateResults:  make(map[string]*RunResult),
 		Context:       make(map[string]any),
 	}
-	
+
 	sm.currentState = sm.initialState
 	currentTask := initialTask
-	
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -173,15 +173,15 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 			return result, ctx.Err()
 		default:
 		}
-		
+
 		state, ok := sm.states[sm.currentState]
 		if !ok {
 			result.Error = fmt.Errorf("unknown state: %s", sm.currentState)
 			return result, result.Error
 		}
-		
+
 		result.StatesVisited = append(result.StatesVisited, sm.currentState)
-		
+
 		// OnEnter callback
 		if state.OnEnter != nil {
 			if err := state.OnEnter(ctx, sm.context); err != nil {
@@ -189,11 +189,11 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 				return result, result.Error
 			}
 		}
-		
+
 		// Run the state's agent
 		stateResult, err := state.Agent.Run(ctx, currentTask)
 		result.StateResults[sm.currentState] = stateResult
-		
+
 		// OnExit callback
 		if state.OnExit != nil {
 			if err := state.OnExit(ctx, sm.context); err != nil {
@@ -201,7 +201,7 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 				return result, result.Error
 			}
 		}
-		
+
 		// Determine next state
 		var event string
 		if err != nil {
@@ -209,27 +209,27 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 		} else {
 			event = "complete"
 		}
-		
+
 		nextState, hasTransition := state.Transitions[event]
 		if !hasTransition {
 			// Terminal state
 			result.FinalState = sm.currentState
 			break
 		}
-		
+
 		// Transition
 		sm.currentState = nextState
 		currentTask = stateResult.Output // Pass output to next state
 		state.Agent.Reset()
 	}
-	
+
 	// Copy context to result
 	sm.mu.RLock()
 	for k, v := range sm.context {
 		result.Context[k] = v
 	}
 	sm.mu.RUnlock()
-	
+
 	return result, nil
 }
 
@@ -237,17 +237,17 @@ func (sm *StateMachine) Run(ctx context.Context, initialTask string) (*StateMach
 func (sm *StateMachine) Trigger(event string) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	
+
 	state, ok := sm.states[sm.currentState]
 	if !ok {
 		return fmt.Errorf("unknown current state: %s", sm.currentState)
 	}
-	
+
 	nextState, ok := state.Transitions[event]
 	if !ok {
 		return fmt.Errorf("no transition for event '%s' from state '%s'", event, sm.currentState)
 	}
-	
+
 	sm.currentState = nextState
 	return nil
 }
@@ -288,10 +288,10 @@ func (wb *WorkflowBuilder) Build() *StateMachine {
 			"complete": wb.steps[i+1],
 		}
 	}
-	
+
 	if len(wb.steps) > 0 {
 		wb.sm.initialState = wb.steps[0]
 	}
-	
+
 	return wb.sm
 }

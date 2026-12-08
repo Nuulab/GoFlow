@@ -1,0 +1,199 @@
+---
+title: goflow tools
+description: Search, describe, call, batch and script tools on a GoFlow server's tool hub, and manage custom HTTP and script tools.
+icon: Wrench
+---
+
+`goflow tools` uses a GoFlow server's [tool hub](/docs/guide/tool-hub) (`/api/tools`): GoFlow's own tools, custom tools and attached MCP servers behind one API. Tool names are `<source>.<tool>`, for example `goflow.queue_stats`, `custom.create_ticket` or `github.search_issues`.
+
+The commands use `api.url` (default `http://localhost:8080`) and send the API key when one is set. The server must have MCP enabled (the default for `goflow server`).
+
+```bash title="Usage"
+goflow tools <command> [flags]
+```
+
+| Command | Endpoint |
+| --- | --- |
+| `goflow tools search [query]` | `GET /api/tools?q=&limit=` |
+| `goflow tools describe <name...>` | `GET /api/tools/:name` |
+| `goflow tools call <name>` | `POST /api/tools/:name/call` |
+| `goflow tools batch <file.json\|->` | `POST /api/tools/batch` |
+| `goflow tools run <file.js\|->` | `POST /api/tools/run` |
+| `goflow tools definitions` | `GET /api/tools/definitions` |
+| `goflow tools create -f def.json` | `POST /api/tools/definitions` |
+| `goflow tools update <name> -f def.json` | `PUT /api/tools/definitions/:name` |
+| `goflow tools delete <name>` | `DELETE /api/tools/definitions/:name` |
+| `goflow tools test <name>` | `POST /api/tools/definitions/:name/test` |
+
+Output is a table or pretty-printed JSON. Every subcommand accepts `--json` to print the raw server response instead. Commands exit with status 1 on any API error, invalid JSON input, failed batch call, or script error. Wherever a file is expected, `-` reads stdin.
+
+## tools search
+
+```bash title="Usage"
+goflow tools search [query] [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--limit` | `-n` | `20` | Maximum results. |
+
+Without a query, lists every tool. Read-only tools are marked `(ro)`; required arguments end with `*`.
+
+```bash title="Example"
+goflow tools search "queue stats" -n 3
+```
+
+```text title="Output"
+TOOL                     ARGS                          DESCRIPTION
+goflow.queue_stats (ro)                                Queue statistics: pending, running, completed, failed, DLQ size.
+goflow.queue_enqueue     name*,data,delay_ms,priority  Enqueue a background job.
+goflow.dlq_retry         id*                           Move a dead-lettered job back to the queue.
+```
+
+## tools describe
+
+Print full input schemas. Several names print a JSON array; names that fail are reported and make the command exit 1 after printing the rest.
+
+```bash title="Example"
+goflow tools describe goflow.queue_enqueue goflow.workflow_start
+```
+
+## tools call
+
+Call one tool and print its output.
+
+```bash title="Usage"
+goflow tools call <name> [--args JSON | --args-file FILE]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--args` | `{}` | Arguments as a JSON object. |
+| `--args-file` | | Read arguments from a JSON file, or `-` for stdin. |
+
+```bash title="Examples"
+goflow tools call goflow.queue_stats
+goflow tools call goflow.workflow_start --args '{"name":"ai_generate","input":{"prompt":"hi"}}'
+echo '{"q":"Acme"}' | goflow tools call crm.search_customers --args-file -
+```
+
+## tools batch
+
+Run a [batch request](/docs/guide/tool-hub#batch-calls) in one round trip: independent calls run in parallel, `{"$ref": "id.path"}` chains outputs into inputs, `select` trims outputs and `return` picks which results come back.
+
+```bash title="Usage"
+goflow tools batch <file.json|->
+```
+
+```json title="calls.json"
+{
+  "calls": [
+    { "id": "stats", "tool": "goflow.queue_stats", "select": ["pending", "failed"] },
+    { "id": "dlq", "tool": "goflow.dlq_list" }
+  ]
+}
+```
+
+```text title="Output"
+stats goflow.queue_stats ok 3ms
+  {
+    "failed": 2,
+    "pending": 4
+  }
+dlq goflow.dlq_list ok 5ms
+  [ ... ]
+2 call(s) in 6ms
+```
+
+The command exits 1 when any call failed or was skipped, after printing every result.
+
+## tools run
+
+Run JavaScript in the server's [code mode](/docs/guide/tool-hub#code-mode) sandbox. Scripts call `tools.<source>.<tool>(args)`, `parallel([...])`, `search(query)`, may use `await`, and `return` a value. Only the returned value comes back.
+
+```bash title="Usage"
+goflow tools run <file.js|-> [flags]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--timeout` | server default (15000) | Script timeout in milliseconds (server maximum 60000). The HTTP timeout is extended to match. |
+
+```bash title="Examples"
+echo 'return await tools.goflow.queue_stats({})' | goflow tools run -
+goflow tools run report.js --timeout 30000
+```
+
+The result goes to stdout. `console.log` lines (prefixed `log:`) and a `N tool call(s) in Xms` summary go to stderr. A script error (syntax, thrown exception, timeout) exits 1 with `script error: ...`. Servers started with `--no-code-mode` answer `501`.
+
+## tools definitions
+
+List [custom tools](/docs/guide/tool-hub#custom-tools). Alias: `goflow tools defs`.
+
+```text title="Output"
+NAME                  KIND  UPDATED           DESCRIPTION
+custom.create_ticket  http  2026-12-07 10:15  Open a support ticket
+```
+
+## tools create
+
+```bash title="Usage"
+goflow tools create -f def.json
+```
+
+`-f/--file` (required) is a tool definition: `name`, `description`, `kind` (`http` or `script`), optional `input_schema`, and an `http` or `script` spec. See [Custom tools](/docs/guide/tool-hub#custom-tools) for the format.
+
+```json title="def.json"
+{
+  "name": "create_ticket",
+  "description": "Open a support ticket",
+  "kind": "http",
+  "http": {
+    "method": "POST",
+    "url": "https://api.tracker.example/issues",
+    "headers": { "Authorization": "Bearer {{env.TRACKER_TOKEN}}" },
+    "body": { "title": "{{title}}" },
+    "select": ["id", "url"]
+  }
+}
+```
+
+```text title="Output"
+✓ Created custom.create_ticket (http)
+```
+
+`{{env.NAME}}` only works for variables on the server's allow-list (`--tools-allowed-env`). The server answers `409` when the name exists.
+
+## tools update
+
+```bash title="Usage"
+goflow tools update <name> -f def.json
+```
+
+Replaces the definition. `<name>` may be given as `create_ticket` or `custom.create_ticket`.
+
+## tools delete
+
+```bash title="Usage"
+goflow tools delete <name>
+```
+
+## tools test
+
+Call a custom tool with test arguments and print its output.
+
+```bash title="Usage"
+goflow tools test <name> [--args JSON]
+```
+
+```bash title="Example"
+goflow tools test create_ticket --args '{"title":"Printer on fire"}'
+```
+
+## Related
+
+<Cards>
+  <Card title="Tool hub & code mode" href="/docs/guide/tool-hub" description="Batch syntax, code mode API, custom tools and guardrails." />
+  <Card title="MCP guide" href="/docs/guide/mcp" description="Expose the same tools to Claude, Cursor, Codex and OpenAI." />
+  <Card title="goflow mcp" href="/docs/cli/mcp" description="serve, new, add, list, remove, config." />
+</Cards>

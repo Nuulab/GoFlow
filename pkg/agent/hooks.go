@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -133,29 +134,39 @@ func LoggingHooks(logFn func(string, ...any)) Hooks {
 
 // MetricsHooks returns hooks that collect metrics.
 func MetricsHooks() (*Hooks, *AgentMetrics) {
-	metrics := &AgentMetrics{}
+	metrics := &AgentMetrics{
+		ToolUsage: make(map[string]int),
+	}
 
 	hooks := NewHooks().
 		OnStart(func(ctx context.Context, task string) {
+			metrics.mu.Lock()
 			metrics.StartTime = time.Now()
+			metrics.mu.Unlock()
 		}).
 		OnAfterStep(func(ctx context.Context, step StepResult) {
+			metrics.mu.Lock()
 			metrics.TotalSteps++
 			if step.Error != nil {
 				metrics.Errors++
 			}
+			metrics.mu.Unlock()
 		}).
 		OnToolCall(func(ctx context.Context, toolName string, input string) {
+			metrics.mu.Lock()
 			metrics.ToolCalls++
 			if metrics.ToolUsage == nil {
 				metrics.ToolUsage = make(map[string]int)
 			}
 			metrics.ToolUsage[toolName]++
+			metrics.mu.Unlock()
 		}).
 		OnComplete(func(ctx context.Context, result *RunResult) {
+			metrics.mu.Lock()
 			metrics.EndTime = time.Now()
 			metrics.Duration = metrics.EndTime.Sub(metrics.StartTime)
 			metrics.Success = result.Error == nil
+			metrics.mu.Unlock()
 		}).
 		Build()
 
@@ -164,6 +175,7 @@ func MetricsHooks() (*Hooks, *AgentMetrics) {
 
 // AgentMetrics holds execution metrics.
 type AgentMetrics struct {
+	mu         sync.Mutex
 	StartTime  time.Time
 	EndTime    time.Time
 	Duration   time.Duration

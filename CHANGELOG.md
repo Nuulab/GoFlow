@@ -1,0 +1,117 @@
+# Changelog
+
+All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
+
+## [0.2.0] - 2026-12-07
+
+GoFlow's first public release, and the largest so far: an MCP platform, long-term memory, end-to-end tracing with a built-in console, the Workflow Kit for end-user workflows, and the GoFlow Factory. Read the [0.2 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-2) before upgrading; the breaking changes are listed at the end of this entry.
+
+### Added
+
+#### AI platform
+
+- **AI SDK** (`pkg/ai`): `GenerateText`, `StreamText`, `GenerateObject` and embeddings, with tool loops that run independent tool calls in parallel (`ToolConcurrency`, default 16).
+- **Model gateway** (`pkg/gateway`): one API over OpenAI, Anthropic and Gemini with routing, failover, and per-provider health, latency and cost stats (`/api/gateway/*`).
+- **Connect** (`pkg/connect`): managed OAuth, API-key and MCP connectors, installations, project links, short-lived tokens and signed webhook triggers.
+- **Workspace** (`pkg/workspace`): durable, filesystem-first agent sessions with skills and principal-scoped memory.
+
+#### MCP
+
+- **MCP server** for Claude, ChatGPT/OpenAI, Cursor and Codex, over Streamable HTTP at `/mcp` and over stdio with `goflow mcp serve`, built on the official MCP Go SDK (`pkg/mcp`).
+- **Gateway mode**: four meta-tools (`search_tools`, `describe_tools`, `call_tools`, `run_code`) in front of a tool API, so the model's schema cost stays flat and many tool calls run in one round trip.
+- **Tool hub** (`pkg/mcp/toolhub`, `/api/tools`): search, describe, call, and batch calls with `$ref` chaining and `select` trimming.
+- **Code mode** (`pkg/mcp/codemode`): sandboxed JavaScript that calls tools in loops and joins, returning only the final value.
+- **Custom tools** (`pkg/mcp/customtools`, `/api/tools/definitions`): HTTP and script tools created at runtime by people or models, with SSRF protection, an environment allow-list and bounded nesting.
+- **Upstream MCP servers**: attach any MCP server (`goflow mcp add`, `/api/mcp/servers`); its tools join the hub. Configs persist to `.goflow/mcp.json`.
+- **Scaffolding**: `goflow mcp new` creates a typed MCP server project with tests and client configs.
+
+#### Memory
+
+- **Long-term memory** (`pkg/memory`): fact extraction and reconciliation (add, update, delete, no-op), temporal validity, and hybrid vector and keyword search, with file, in-memory and Postgres (pgvector) stores.
+- `/api/memory` REST API and `memory.*` tools for agents and MCP clients. Graphiti's knowledge graph can be attached through MCP.
+
+#### Tracing and console
+
+- **Tracing** (`pkg/trace`): one span tree across HTTP requests, queue jobs, workflow runs, agents, tools and every LLM attempt, carried through job metadata and W3C `traceparent`. Spans persist to JSONL and export over OTLP/HTTP; `/api/traces` lists, searches and streams them. Secret-named attributes are redacted.
+- **Console** (`pkg/console`, served at `/console/`): an operations UI for agents, workflows, queues, schedules, the gateway, tools, traces and the factory. It is embedded in the server binary and protected by a password from the environment (`GOFLOW_CONSOLE_AUTH`, `GOFLOW_CONSOLE_PASSWORD`).
+- **Trace views**: a span waterfall with live updates, a workflow step timeline, a model-call view (tokens, cost, failover chain, prompt and response), search, critical path, error navigation, and JSON or OTLP export. Jobs, runs, agents, missions and gateway calls link to their traces.
+
+#### Workflow Kit
+
+- **Workflow Kit** (`pkg/workflowkit`, `/api/workflow-kit/`): workflows that your users build themselves from actions you define, with event, cron, webhook and manual triggers; condition, parallel, delay and wait-for-event steps; validation; versioned storage; durable runs; and run history.
+- **Actions in any language**: Go handlers or signed HTTP callbacks to your own app.
+- **Tenant tokens**: short-lived tokens that let an end user's browser call the kit directly, confined to that user's tenant.
+- **`@nuulab/workflow-kit`**: the editor, run history and workflow list as Web Components that work in any framework, plus React wrappers, a headless core and `createActionHandler()` for remote actions.
+
+#### Factory
+
+- **GoFlow Factory** (`pkg/factory`): work orders become missions that plan, implement, validate, review and QA a change, issue an Ed25519-signed QA receipt, and merge by risk tier (`t0` to `t3`, where `t3` needs a person's approval).
+- **Factory packages**: policy, receipts, audit chain, MCP gatekeeper, secrets, internal CA, sentinel, GitHub/Jira/Linear/notification integrations, deploy checks, object storage, a Postgres store and queue, identity, a model gateway service, the Laya decision service, document extraction, a browser QA recorder, the runner, agent host, hooks, QA gate, egress proxy, and previews.
+- **Binaries**: `goflow-sandboxd`, `goflow-runner`, `goflow-agent-host`, `goflow-egress`, `goflow-modelgw`, `goflow-laya` and `goflow-sentinel`.
+- **Playbook** (`playbooks/factory`, also a download on the docs site): use single pieces or the whole factory; `goflow factory init` scaffolds a project with the components you pick.
+- `GOFLOW_FACTORY_DATABASE_URL` keeps factory records in PostgreSQL so several servers can share missions.
+
+#### Queues, workflows and API
+
+- Delayed jobs (`EnqueueAt`, `EnqueueDelayed`) on the memory, Redis/Dragonfly and sharded queues, with `ScheduledLen` and `ListScheduled`; `delay_ms` on `POST /api/queue/enqueue`.
+- `pkg/queue/pgqueue`: a PostgreSQL queue with `SKIP LOCKED` claims, fenced leases, heartbeats, idempotency keys and dead letters.
+- `GET /api/queue/scheduled` and `GET /api/schedules` (cron schedules).
+- Durable workflow hooks with a webhook resume route (`/.well-known/workflow/v1/webhook/...`).
+- **API key auth**: set `GOFLOW_API_KEY` to require `Authorization: Bearer <key>` (or `X-API-Key`) on the REST API, `/mcp` and `/ws`.
+- **Versioning**: `pkg/version`; `/health` and `goflow --version` report the running version.
+
+#### Tooling and docs
+
+- **`goflow` CLI** with `mcp`, `tools`, `factory`, `agent`, `queue`, `workflow` and `server` commands.
+- **Desktop shell** (`desktop/`, Wails) that wraps the console.
+- **JS SDK 0.2.0**: controllers for tools, MCP servers, memory, traces, the factory, schedules and the Workflow Kit, plus `GoFlowError`. See the [SDK changelog](https://github.com/nuulab/goflow/blob/main/sdk/js/CHANGELOG.md).
+- **Docs**: a rebuilt site with interactive playgrounds, an API explorer, and this changelog.
+
+### Changed
+
+- The CLI moved from `cmd/cli` to `cmd/goflow`. Install it with `go install github.com/nuulab/goflow/cmd/goflow@latest`.
+- The workflow engine keeps the last 1,000 finished runs in memory (`SetRetainedRuns`) instead of every run.
+- The OpenAI client's default model is `gpt-6.2-sol` (was `gpt-4o`).
+- MCP server configs accept `timeout` as a duration string (`"30s"`) as well as nanoseconds.
+- The old dashboard in `ui/` is replaced by the console.
+
+### Fixed
+
+- About sixty defects found in a full review of agents, workflows, queues, the LLM clients, webhooks and the API server, each covered by a regression test.
+- Console sessions no longer satisfy the API key when console auth is off.
+
+### Security
+
+- The shell tool passes commands only an allow-listed environment (`EnvAllow`), so provider keys and cloud credentials are no longer visible to commands or `get_env`.
+- Custom HTTP tools refuse private and link-local addresses at dial time and read only allow-listed environment variables.
+- Trace attributes named like secrets (`api_key`, `authorization`, `password`, `token`, …) are stored as `[redacted]`.
+
+### Breaking changes
+
+- **Shell tool environment**: commands no longer inherit the process environment. Set `ShellConfig.InheritEnv: true` or list names in `EnvAllow` to restore access.
+- **CLI path**: `cmd/cli` is now `cmd/goflow`; update `go install` lines and build scripts.
+- **JS SDK**: failed requests throw `GoFlowError`; `connectors.detach()` without an environment detaches every environment; `triggerWorkflowWebhook` resolves to `{ ok }`. See the SDK changelog.
+- **OpenAI default model**: `openai.New` without `WithModel` now uses `gpt-6.2-sol` instead of `gpt-4o`.
+
+## [0.1.2] - 2026-01-12
+
+### Changed
+
+- JS SDK version bump.
+
+## [0.1.1] - 2026-01-12
+
+### Added
+
+- `.npmrc` and lockfile for publishing the JS SDK to GitHub Packages.
+
+## [0.1.0] - 2026-01-12
+
+### Added
+
+- First release: agents with OpenAI, Anthropic, Gemini and local models; code-first durable workflows with retries, pause/resume and signals; Redis/Dragonfly job queues with priorities and a dead-letter queue; a monitoring dashboard; the developer CLI; and the JavaScript SDK.
+
+[0.2.0]: https://github.com/nuulab/goflow/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/nuulab/goflow/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/nuulab/goflow/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/nuulab/goflow/releases/tag/v0.1.0

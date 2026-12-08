@@ -1,0 +1,7 @@
+{
+  "title": "Changelog",
+  "description": "Releases, versioning and upgrades",
+  "icon": "ScrollText",
+  "root": true,
+  "pages": ["index", "versioning", "upgrade-0-2"]
+}

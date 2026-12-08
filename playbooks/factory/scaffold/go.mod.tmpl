@@ -1,0 +1,9 @@
+module {{.Module}}
+
+go 1.26
+
+require github.com/nuulab/goflow {{.GoFlowVersion}}
+{{- if .Replace}}
+
+replace github.com/nuulab/goflow => {{.Replace}}
+{{- end}}

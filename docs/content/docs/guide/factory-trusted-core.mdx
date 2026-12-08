@@ -1,0 +1,389 @@
+---
+title: Factory trusted core
+description: GoFlow Factory's trusted core — policy, receipts, the audit chain, the MCP gatekeeper, secrets, the internal CA and the sentinel — each importable on its own.
+icon: ShieldCheck
+---
+
+GoFlow Factory keeps its most sensitive logic in a small trusted core: the rules that decide what may happen, the signed QA receipt, the hash-chained audit log, the MCP gatekeeper agents call tools through, the secret store, the internal certificate authority and an outside watchdog. Each is a package you can import without the rest of the factory.
+
+| Component | Go package | Builds on |
+|---|---|---|
+| Policy | `pkg/factory/policy` | `pkg/factory/receipt` (canonical JSON for hashes) |
+| QA receipts | `pkg/factory/receipt` | the standard library only |
+| Audit hash chain and checkpoints | `pkg/factory/audit` | `pkg/factory/receipt` |
+| MCP gatekeeper | `pkg/factory/gatekeeper` | `pkg/mcp`, `pkg/mcp/toolhub`, `policy`, `audit` |
+| Secret store | `pkg/factory/secrets` | the standard library only |
+| Internal CA | `pkg/factory/ca` | `crypto/x509` |
+| Sentinel | `pkg/factory/sentinel` and `cmd/goflow-sentinel` | `receipt`, `audit` |
+
+<Mermaid
+  chart={`flowchart LR
+  A[Agent] -->|hire token| G[gatekeeper]
+  G -->|Evaluate| P[policy]
+  G -->|per-call permit| T[toolhub tools]
+  G -->|one event per call| L[audit log]
+  L -->|signed checkpoints| X[(write-once export)]
+  W[worker] -->|Sign| R[receipt]
+  R --> X
+  S[sentinel] -->|verify| X
+  S -->|poll| F[status snapshot]
+  S -->|page| N[Slack / webhook]
+  K[secrets] -.->|key:// secret://| G
+  C[ca] -.->|mTLS| G`}
+/>
+
+<Callout type="info" title="Take one piece or all of them">
+  Every package has a package doc comment describing what it does, a small API, and its own tests. None imports the `pkg/factory` root, so `go get github.com/nuulab/goflow/pkg/factory/receipt` is enough to sign receipts in your own system.
+</Callout>
+
+## policy
+
+Pure, table-tested rules that the API, the gatekeeper and the gate all ask, instead of each re-deriving them.
+
+A `Rule` permits (or defers to a person) one action kind on the targets its selector matches, for some subjects, up to four **ordered limits**: `Tier` (t0 to t3), `Environment` (none, local, preview, uat, prod), `Secrets` (none, reference, read, write) and `Egress` (none, internal, allowlist, open). A limit a rule leaves out admits only the lowest value.
+
+- **Deny by default.** An action kind with no matching rule is denied with `no_rule`.
+- **Every failed limit is named.** A denial lists each limit of each matching rule that the request exceeds, for example `rule builder-github: tier t3 above max t2`.
+- **Selectors** are exact or end in `*` (`github.*`, `role:*`, `*`).
+- **Overlays only tighten.** `Compose` lays project files (`.factory/policy`) over the defaults (`factory/policy`). An overlay may lower a limit, narrow a selector or subjects, move permit to defer or deny, or add a deny rule. Anything looser is refused with `ErrLoosens`, and every violation is reported.
+- **Hashes.** A `RuleSet` carries `ParentHash` (the defaults), `OverlayHash` (the overlays in order) and `EffectiveHash`, the `rules_hash` to stamp on every decision, receipt and audit event.
+
+```go
+func NewRuleSet(rules ...Rule) (*RuleSet, error)
+func Compose(defaults []Rule, overlays ...[]OverlayRule) (*RuleSet, error)
+func Load(fsys fs.FS, defaultsDir, overlayDir string) (*RuleSet, error)
+func ParseRules(name string, data []byte) ([]Rule, error)        // JSON or YAML by extension
+func ParseOverlay(name string, data []byte) ([]OverlayRule, error)
+func (s *RuleSet) Evaluate(req Request) Decision                   // Permit | Defer{Slot} | Deny{Mismatches}
+func (s *RuleSet) Hash() string
+func SelectorMatches(selector, value string) bool
+func MergePermit(ctx MergeContext) Decision
+```
+
+`MergePermit` is the merge decision. It denies on a missing, failing, unverified or stale receipt, a merge hold (a hold never defers), requested changes, an objection, a blocking thread, an open escalation, red `main` (unless it is the Fix-main mission or a test-only change), a paused project, a revert that would not apply, or an invalid tier. It defers t3 work to a code owner, a tier above the project's auto-merge tier to a person, and unticked manual assertions. Otherwise it permits.
+
+<Tabs items={['Rules file', 'Go']}>
+<Tab value="Rules file">
+
+```yaml
+# factory/policy/tools.yaml — the defaults
+rules:
+  - id: builder-github
+    action: mcp.tool_call
+    selector: github.*
+    subjects: [role:builder]
+    max: {tier: t2, environment: preview, secrets: reference, egress: allowlist}
+---
+# .factory/policy/project.yaml — a project overlay: only tighter
+- id: builder-github
+  max: {tier: t1}
+- id: no-delete
+  action: mcp.tool_call
+  selector: github.delete_*
+  effect: deny
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+rules, err := policy.Load(os.DirFS(repo), policy.DefaultsDir, policy.OverlayDir)
+if err != nil {
+    return err // a loosening overlay is refused here
+}
+d := rules.Evaluate(policy.Request{
+    Action:   "mcp.tool_call",
+    Target:   "github.search",
+    Subjects: []string{"hire:h-12", "role:builder"},
+    Need:     policy.Limits{Egress: policy.EgressAllowlist},
+})
+if !d.Permitted() {
+    for _, m := range d.Mismatches {
+        log.Println(m) // rule builder-github: tier t2 above max t1
+    }
+}
+log.Println("rules_hash", d.RulesHash)
+```
+
+</Tab>
+</Tabs>
+
+## receipt
+
+The QA receipt's statement and its signature.
+
+- `CanonicalJSON` sorts keys by their UTF-8 bytes, writes no whitespace and no HTML escapes, and refuses any non-integer number, so the same statement hashes the same in every language.
+- A `Statement` is signed with Ed25519 behind a domain tag, `goflow-qa-receipt-v1\n` by default (`WithDomainTag` changes it), so a receipt signature can never be replayed as another kind of signature.
+- The key id is the first 16 hex characters of the SHA-256 of the public key. A `KeySet` only accepts a key under its own id.
+- `Verifier.Verify` checks in a fixed order and stops at the first failure, each with its own code: version, scope, id format, key id recomputed, trusted key, issue time within 60 seconds of skew, signature, staleness.
+
+| Step | Error | Code |
+|---|---|---|
+| 1 version | `ErrVersion` | `receipt_version_unsupported` |
+| 2 scope and its subject fields | `ErrScope` | `receipt_scope_invalid` |
+| 3 id formats (UUID, SHAs, rules hash, verdict) | `ErrIDFormat` | `receipt_id_invalid` |
+| 4 key id recomputed | `ErrKeyID` | `receipt_key_id_mismatch` |
+| 5 trusted key | `ErrUntrustedKey` | `receipt_unknown_key` |
+| 6 issue time within skew | `ErrIssuedAt` | `receipt_issued_at_skew` |
+| 7 signature | `ErrSignature` | `receipt_signature_invalid` |
+| 8 staleness (another head, or older than `MaxAge`) | `ErrStale` | `receipt_stale` |
+
+```go
+func CanonicalJSON(v any) ([]byte, error)
+func StatementBytes(domainTag string, v any) ([]byte, error)
+func NewSigner(priv ed25519.PrivateKey, opts ...SignerOption) *Signer
+func (s *Signer) Sign(st Statement) (*Receipt, error)
+func (v *Verifier) Verify(r *Receipt, currentHead string) error
+func SignDetached(priv ed25519.PrivateKey, domainTag string, v any) (string, error)
+func VerifyDetached(pub ed25519.PublicKey, domainTag string, v any, sig string) error
+func KeyID(pub ed25519.PublicKey) string
+func LoadOrCreateKey(path string) (ed25519.PrivateKey, error)       // PKCS#8 PEM, mode 0600
+```
+
+```go
+priv, _ := receipt.LoadOrCreateKey("/etc/goflow/qa-receipt.ed25519")
+signer := receipt.NewSigner(priv)
+r, err := signer.Sign(receipt.Statement{
+    ReceiptID: id, Scope: receipt.ScopeMission, ProjectKey: "GF", MissionKey: "GF-M12",
+    HeadSHA: head, Tier: "t2", RulesHash: rules.Hash(), Verdict: receipt.VerdictPass,
+})
+
+v := &receipt.Verifier{Keys: receipt.NewKeySet(signer.PublicKey())}
+if err := v.Verify(r, currentHead); errors.Is(err, receipt.ErrStale) {
+    // authentic, but for another commit
+}
+```
+
+The factory root (`pkg/factory`) signs its own `Receipt` shape through `SignDetached` and `VerifyDetached`, so its REST contract is unchanged while the primitives live here.
+
+## audit
+
+The `audit_event` hash chain and `audit_checkpoint`: an append-only log in which an edited, deleted or reordered event is detectable afterwards.
+
+- Each event belongs to a chain (`ChainKey`: a project id, or `install`) and carries `ChainSeq` (from 1, with no gaps), `PrevHash` (32 zero bytes for the first), `PayloadHash` and `Hash`.
+- `ComputeHash` uses a fixed field order: each field followed by one `0x00` byte, integers in 8 bytes big-endian, `occurred_at` in microseconds, a UUID entity id as its 16 bytes, `rules_hash` tagged with `0x01` when present, and the payload (`before`, `after`, `detail`) reduced to the SHA-256 of its canonical JSON. Request and trace ids are outside the hash.
+- `Log.Checkpoint` verifies a chain from its previous checkpoint, then signs its head with Ed25519 under `goflow-audit-checkpoint-v1\n`. A chain that does not verify is not checkpointed. `Log.Run` does this on a period.
+- `VerifyChain` reports the first break and its kind: `gap`, `prev_hash_mismatch`, `payload_hash_mismatch`, `hash_mismatch` or `checkpoint_mismatch`.
+- Sinks: `MemorySink` and `FileSink` (JSON Lines, mode 0600). `Export` writes a range as JSON Lines for a write-once store, and `ReadExport` reads it back with numbers kept exact.
+
+```go
+func New(sink Sink, opts ...Option) *Log                    // WithSigner, WithClock
+func (l *Log) Append(ctx context.Context, e Event) (Event, error)
+func (l *Log) Checkpoint(ctx context.Context, chainKey string) (*Checkpoint, error)
+func (l *Log) CheckpointAll(ctx context.Context) ([]Checkpoint, error)
+func (l *Log) Run(ctx context.Context, every time.Duration, onErr func(error))
+func (l *Log) Verify(ctx context.Context, chainKey string, from *Checkpoint) error
+func (l *Log) VerifyFromLatest(ctx context.Context, chainKey string, keys receipt.KeySet) error
+func (l *Log) Export(ctx context.Context, w io.Writer, chainKey string, fromSeq, toSeq uint64) (first, last uint64, err error)
+func VerifyChain(events []Event, from *Checkpoint) error
+func OpenFileSink(dir string) (*FileSink, error)
+```
+
+```go
+sink, _ := audit.OpenFileSink("/var/lib/goflow/audit")
+log := audit.New(sink, audit.WithSigner(receipt.NewSigner(chainKey)))
+log.Append(ctx, audit.Event{
+    Actor: "system:worker", Action: "merge.permitted", ProjectID: "gf",
+    Detail: map[string]any{"mission": "GF-M12"}, RulesHash: rules.Hash(),
+})
+go log.Run(ctx, time.Hour, func(err error) { alert(err) })
+```
+
+## gatekeeper
+
+The one MCP server agents are given. Nothing is reachable by default.
+
+<Steps>
+<Step>
+
+**Token.** Each hire gets a token from `Tokens.Issue`: HMAC-SHA256 signed, scoped to tool selectors, with a TTL, revocable per token or per hire. Every call verifies it again, so a revoked or expired token fails on the next call.
+
+</Step>
+<Step>
+
+**Grant.** The tool must be inside the token's scope, and the policy rules must permit the request `{action: "mcp.tool_call", target: <tool>, subjects: hire:, role:, team:, project:}` with the limits that tool needs (`Config.Needs`). A defer is a refusal.
+
+</Step>
+<Step>
+
+**Permit.** After the grant check the gatekeeper mints a per-call `Permit` (HMAC-SHA256 under a key derived with `goflow-permit-mcp-v1`, bound to the run, the tool and the decision id, 60 seconds, single use). The tool runs only with a matching permit, which in-process tools can read with `PermitFromContext`.
+
+</Step>
+<Step>
+
+**Audit.** Exactly one `mcp.tool_call` event per call, after the call, with status `ok`, a problem code or `forbidden`, the hire, the decision and permit ids and the `rules_hash`. If the audit write fails, the result is withheld.
+
+</Step>
+</Steps>
+
+`Handler` serves Streamable HTTP (stateless, so every request is authenticated). A request without a valid bearer token is answered 401 and audited as `mcp.token_refused`. `tools/list` shows only the hire's granted tools, and every `tools/call`, listed or not, goes through the same checks.
+
+```go
+func NewTokens(master []byte, opts ...TokenOption) (*Tokens, error)
+func (t *Tokens) Issue(c Claims, ttl time.Duration) (string, Claims, error)
+func (t *Tokens) Verify(token string) (Claims, error)
+func (t *Tokens) Revoke(id string)
+func (t *Tokens) RevokeHire(hire string)
+func NewPermits(master []byte, ttl time.Duration, now func() time.Time) (*Permits, error)
+func New(cfg Config) (*Gatekeeper, error)
+func (g *Gatekeeper) Call(ctx context.Context, token, tool string, args json.RawMessage) (json.RawMessage, error)
+func (g *Gatekeeper) Granted(ctx context.Context, token string) ([]toolhub.ToolInfo, error)
+func (g *Gatekeeper) Handler() http.Handler
+```
+
+```go
+tokens, _ := gatekeeper.NewTokens(tokenKey)
+gk, err := gatekeeper.New(gatekeeper.Config{
+    Providers: []toolhub.Provider{githubClient.Provider(), docsProvider}, // or Tools: anyToolhubAPI
+    Rules:     rules,
+    Needs:     map[string]policy.Limits{"github.*": {Egress: policy.EgressAllowlist}},
+    Tokens:    tokens,
+    PermitKey: permitKey, // from key://goflow-permit-mcp
+    Audit:     auditLog,
+})
+http.Handle("/mcp", gk.Handler())
+
+tok, _, _ := tokens.Issue(gatekeeper.Claims{
+    Hire: "h-12", Role: "builder", Project: "gf", Run: "run-9", Tools: []string{"github.*"},
+}, time.Hour)
+// The agent connects with pkg/mcp:
+//   mcp.Connect(ctx, mcp.ServerConfig{Name: "factory", URL: url, Headers: map[string]string{"Authorization": "Bearer " + tok}})
+```
+
+## secrets
+
+The factory's one way to read secrets and keys. Settings hold references, never values: `secret://goflow/anthropic/team-a` (optionally pinned, `#3`) names a value, and `key://goflow-qa-receipt` names a signing key. The service that needs the value resolves it when it uses it.
+
+| Backend | Use | Notes |
+|---|---|---|
+| `EnvStore` | development, CI | `goflow/db` with prefix `GOFLOW_SECRET_` is `GOFLOW_SECRET_GOFLOW_DB` |
+| `FileStore` | a build host | one AES-256-GCM file, key in an environment variable (base64 or hex), atomic writes, mode 0600, versions |
+| `VaultStore` | HashiCorp Vault or OpenBao | KV v2 over HTTP, token auth, namespaces, versions |
+| `ExecStore` | any cloud CLI | runs a command with no shell, `{name}` substituted: `aws secretsmanager get-secret-value --secret-id {name} --query SecretString --output text` |
+| `Cached` | in front of any store | TTL cache; errors are never cached |
+
+```go
+type SecretStore interface {
+    Get(ctx context.Context, name string) (Secret, error)
+}
+func ParseRef(s string) (Ref, error)
+func Resolve(ctx context.Context, store SecretStore, ref string) ([]byte, error)
+func Ed25519(ctx context.Context, store SecretStore, ref string) (ed25519.PrivateKey, error)
+func NewFileStore(path, keyEnv string) *FileStore
+func NewCached(store SecretStore, ttl time.Duration) *Cached
+```
+
+```go
+store := secrets.NewCached(secrets.ExecStore{Command: []string{
+    "aws", "secretsmanager", "get-secret-value", "--secret-id", "{name}",
+    "--query", "SecretString", "--output", "text",
+}}, 5*time.Minute)
+
+apiKey, err := secrets.Resolve(ctx, store, cfg.AnthropicKeyRef) // secret://goflow/anthropic/team-a
+signingKey, err := secrets.Ed25519(ctx, store, "key://goflow-qa-receipt")
+```
+
+## ca
+
+The factory's internal certificate authority. It signs each runner host's client certificate and its separate egress certificate at enrolment and renewal, and the server certificates of the API, the gateway and the gatekeeper.
+
+- `NewRoot` creates a root (ECDSA P-256); `Load` reads one back from PEM.
+- `Issue` and `IssueCSR` sign a certificate for one `Purpose`: `server`, `runner`, `egress` or `client`. The purpose is in the subject (`OU=goflow-purpose:runner`) and the extended key usage, so a runner certificate cannot stand in for an egress one. Certificates last 30 days by default.
+- `Renew` re-issues with the same key, names and purpose. `Revoke`, `IsRevoked` and `CRL` keep a signed revocation list; `ParseCRL` reads one where the CA itself is not available.
+- `ServerTLSConfig` requires a client certificate from the CA, not revoked, of an allowed purpose. `ClientTLSConfig` requires a server-purpose certificate for the server name.
+
+```go
+func NewRoot(o RootOptions) (*CA, error)
+func Load(certPEM, keyPEM []byte) (*CA, error)
+func (c *CA) Issue(req Request) (*Issued, error)
+func (c *CA) IssueCSR(csrPEM []byte, purpose Purpose, validity time.Duration) (*Issued, error)
+func (c *CA) Renew(cert *x509.Certificate, validity time.Duration) (*Issued, error)
+func (c *CA) Revoke(serial *big.Int, reason int)
+func (c *CA) CRL(validity time.Duration) ([]byte, error)
+func ServerTLSConfig(cert tls.Certificate, roots *x509.CertPool, rev Revocations, allow ...Purpose) *tls.Config
+func ClientTLSConfig(cert tls.Certificate, roots *x509.CertPool, serverName string, rev Revocations) *tls.Config
+```
+
+```go
+root, _ := ca.NewRoot(ca.RootOptions{Organization: "Acme"})
+srv, _ := root.Issue(ca.Request{Purpose: ca.PurposeServer, CommonName: "gatekeeper", DNSNames: []string{"mcp.internal"}})
+serverCert, _ := srv.TLSCertificate()
+
+// The gatekeeper admits only egress certificates.
+httpSrv := &http.Server{Addr: ":8443", Handler: gk.Handler(), TLSConfig: root.ServerTLS(serverCert, ca.PurposeEgress)}
+
+// A runner enrols with a CSR; its private key never leaves the host.
+egress, _ := root.IssueCSR(csrPEM, ca.PurposeEgress, 0)
+```
+
+## sentinel
+
+The outside watchdog. Run it outside the failure domain it watches, with its own read-only status credential, its own notification credentials and its own state file. It writes nothing to the factory.
+
+It polls a read-only `Source` (`HTTPSource` reads a JSON `Snapshot` of counts, stamps and ages, never content) and pages through a `Notifier` (`Webhook` with an HMAC signature header, `Slack` for Slack-compatible incoming webhooks, `Multi`, `Writer`) when:
+
+| Rule | Pages when |
+|---|---|
+| `snapshot_unanswered` | the status source errors or times out |
+| `snapshot_stale` | the snapshot is older than `stale_after` (10m) |
+| `no_progress` | tokens were spent in `progress_window` (2h) with nothing passed or merged |
+| `job_unclaimed` | a queued job waited longer than `claim_timeout` (30m) |
+| `job_unfinished` | a claimed job ran longer than `finish_timeout` (2h) |
+| `timer_stalled` | a timer's last run is older than twice its period |
+| `receipt_invalid` | a head merged to `main` has no receipt that verifies with a trusted key for exactly that head |
+| `audit_chain_broken` | a chain does not verify from its newest signed checkpoint, or the head moved and that checkpoint is older than `checkpoint_max_age` (2h) |
+
+An alert pages only after it is seen on `confirm_ticks` (2) ticks in a row, is re-paged at most every `cooldown` (1h) while it fires, and sends a resolved page when it clears. With `shadow: true` it logs what it would page instead. The trusted keys are the sentinel's own list, so a control plane that served a new key could not make it accept one.
+
+```go
+func New(cfg Config) (*Sentinel, error)
+func (s *Sentinel) Tick(ctx context.Context) ([]Alert, error)
+func (s *Sentinel) Run(ctx context.Context, every time.Duration)
+func LoadConfig(path string) (*FileConfig, error)
+func (fc *FileConfig) Build(getenv func(string) string) (Config, time.Duration, error)
+```
+
+<Tabs items={['sentinel.yaml', 'Command']}>
+<Tab value="sentinel.yaml">
+
+```yaml
+interval: 5m
+status: {url: https://factory.internal/api/progress, token_env: SENTINEL_TOKEN}
+receipts_dir: /mnt/audit-export/receipts   # <head sha>/<receipt id>.json
+audit_dir: /mnt/audit-export/audit         # an audit FileSink directory
+trusted_keys: [{key_id: 9b3e5d7f1a2c4e6b, public_key: "MCowBQYDK2VwAyEA..."}]
+audit_keys: [{file: /etc/goflow-sentinel/audit-chain.pub}]
+state_path: /var/lib/goflow-sentinel/state.json
+rules: {stale_after: 10m, progress_window: 2h, confirm_ticks: 2, cooldown: 1h}
+notify:
+  slack: [{webhook_url_env: SENTINEL_SLACK_WEBHOOK}]
+  webhooks: [{url: https://pager.internal/hook, secret_env: SENTINEL_HOOK_SECRET}]
+```
+
+</Tab>
+<Tab value="Command">
+
+```bash
+go install github.com/nuulab/goflow/cmd/goflow-sentinel@latest
+
+# Long-running
+goflow-sentinel -config /etc/goflow-sentinel/sentinel.yaml
+
+# One tick from a scheduler; exit 0 healthy, 2 alerts found, 1 error
+goflow-sentinel -config sentinel.yaml -once
+
+# See what would page, without credentials for the notifiers
+goflow-sentinel -config sentinel.yaml -once -dry-run
+```
+
+Flags: `-config`, `-once`, `-interval`, `-shadow`, `-dry-run`, `-state`. Credentials are named by environment variable in the file, never written in it, and a misspelt key in the file is an error.
+
+</Tab>
+</Tabs>
+
+## Not built yet
+
+- **Report mode for new rules.** Shipping a new gate or grant rule in `report` mode first. `policy` has `permit`, `defer` and `deny` only.
+- **Sentinel threshold diffs.** Paging a changed threshold with its diff. The sentinel reads its file at start and does not compare versions.
+- **Cloud-native signing.** `secrets` returns key material to the process. Signing inside a KMS, without the key leaving it, is not implemented.
+- **Shared revocation.** Gatekeeper token revocation and permit spending are in memory. Supply your own `Revocations` to share revocation between replicas.

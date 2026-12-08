@@ -247,7 +247,7 @@ func TestRegistry_ContextCancellation(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	
+
 	done := make(chan bool)
 	go func() {
 		_, err := registry.Execute(ctx, "slow_tool", "{}")
@@ -404,7 +404,7 @@ func TestRegistry_OpenAIFormatComplete(t *testing.T) {
 
 	params := function["parameters"].(map[string]any)
 	props := params["properties"].(map[string]any)
-	
+
 	units := props["units"].(map[string]any)
 	enum := units["enum"].([]any)
 	if len(enum) != 2 {

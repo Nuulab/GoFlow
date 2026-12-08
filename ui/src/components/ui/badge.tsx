@@ -1,27 +1,31 @@
-import { cn } from '@/lib/utils'
+import * as React from 'react';
+import { cn } from '@/lib/cn';
 
-interface BadgeProps {
-  variant?: 'default' | 'success' | 'warning' | 'destructive' | 'outline'
-  className?: string
-  children: React.ReactNode
-}
-
-export function Badge({ variant = 'default', className, children }: BadgeProps) {
+/** Count badge: 18px, rounded-sm, muted. */
+export function CountBadge({ value, tone, className, label }: { value: number; tone?: 'danger' | 'warn'; className?: string; label?: string }) {
+  if (!value) return null;
+  const text = value > 99 ? '99+' : String(value);
   return (
     <span
+      aria-label={label}
+      title={value > 99 ? String(value) : undefined}
       className={cn(
-        'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium',
-        {
-          'bg-primary text-primary-foreground': variant === 'default',
-          'bg-green-500/20 text-green-400': variant === 'success',
-          'bg-yellow-500/20 text-yellow-400': variant === 'warning',
-          'bg-red-500/20 text-red-400': variant === 'destructive',
-          'border border-border text-muted-foreground': variant === 'outline',
-        },
-        className
+        'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-sm px-1 text-xs tabular-nums',
+        tone === 'danger' ? 'bg-danger-subtle text-danger-text' : tone === 'warn' ? 'bg-warn-subtle text-warn-text' : 'bg-muted text-muted-foreground',
+        className,
       )}
     >
-      {children}
+      {text}
     </span>
-  )
+  );
+}
+
+/** Outline chip: 20px, border, no fill. */
+export function Chip({ className, ...props }: React.ComponentProps<'span'>) {
+  return (
+    <span
+      className={cn('inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded-sm border border-border px-1.5 text-xs text-muted-foreground [&_svg]:size-3', className)}
+      {...props}
+    />
+  );
 }

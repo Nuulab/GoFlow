@@ -7,3 +7,9 @@ node_modules/
 .next/
 coverage/
 *.log
+
+# GoFlow runtime state (traces, memory, tools, MCP servers, connect)
+.goflow/
+
+# Locally built CLI binary (go build ./cmd/goflow)
+/goflow

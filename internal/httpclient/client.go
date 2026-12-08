@@ -87,7 +87,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 			// Close the response body to allow connection reuse
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			
+
 			lastResp = resp
 			lastErr = fmt.Errorf("received retryable status code: %d", resp.StatusCode)
 			c.waitForRetry(ctx, attempt)
@@ -117,7 +117,7 @@ func (c *Client) isRetryable(statusCode int) bool {
 // waitForRetry waits for the appropriate backoff duration.
 func (c *Client) waitForRetry(ctx context.Context, attempt int) {
 	delay := c.calculateBackoff(attempt)
-	
+
 	select {
 	case <-ctx.Done():
 		return

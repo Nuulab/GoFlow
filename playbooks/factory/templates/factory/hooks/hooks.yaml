@@ -1,0 +1,60 @@
+# Hooks the agent host runs around every agent session (pkg/factory/hooks).
+# A hook that fails closes: the tool call is refused and the refusal is audited.
+#
+# Events: pre_tool (before a tool call; may refuse), post_tool (after; may
+# redact), stop (when the agent says it is done; may send it back), handoff
+# (when a session hands over to the next role).
+#
+# Today pkg/factory enforces the same rules in-process: workspace-confined
+# file tools, no path through .git, run_command limited to shell_allow with
+# no shells or wrappers, a scrubbed environment and a final-JSON check.
+schema_version: 1
+
+hooks:
+  - id: screen-commands
+    event: pre_tool
+    tools: [run_command, Bash]
+    action: screen_command
+    config:
+      allow_from: project.settings.shell_allow
+      deny_executables: [sh, bash, zsh, env, xargs, sudo, su, nohup, timeout, nice, curl, wget, ssh, scp, nc]
+      deny_patterns:
+        - 'git\s+(push|remote|config|update-ref|reset\s+--hard)'
+        - 'rm\s+-rf\s+/'
+        - '\$\(|`'                 # command substitution
+      max_runtime_seconds: 600
+      max_output_bytes: 1048576
+
+  - id: guard-paths
+    event: pre_tool
+    tools: [write_file, Edit, Write, MultiEdit]
+    action: guard_paths
+    config:
+      root: workspace
+      deny_globs: [".git/**", "**/.git/**", "factory/**", ".factory/**", "CODEOWNERS", ".github/CODEOWNERS", ".github/workflows/**"]
+      resolve_symlinks: true
+
+  - id: redact-secrets
+    event: post_tool
+    tools: ["*"]
+    action: redact
+    config:
+      patterns: [aws_access_key, github_token, anthropic_key, openai_key, private_key_pem, bearer_token]
+
+  - id: stop-requires-json
+    event: stop
+    action: require_final_json
+    config:
+      schema_by_role:
+        planner: plan
+        implementer: summary
+        fixer: summary
+        validator: acceptance
+        critic: critic_findings
+      max_bounces: 2           # send the agent back twice, then the stage errors
+
+  - id: handoff-note
+    event: handoff
+    action: write_handoff
+    config:
+      fields: [summary, open_questions, files_touched, checks_run]

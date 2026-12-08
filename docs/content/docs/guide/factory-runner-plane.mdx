@@ -1,0 +1,194 @@
+---
+title: Factory runner plane
+description: "The Go packages that run agents on a runner host: the runner, the agent host, hooks, the deterministic QA gate, the egress proxy, previews and the sandbox images."
+icon: Server
+---
+
+The runner plane is everything that happens on a runner host: a job is pulled from the queue, a hardened sandbox is created and verified, an agent works inside it with nothing but the model gateway and the factory's tools for company, its commits leave through a push gate, and a person can open a preview of the result. Each piece is a Go package, the agent host and its hooks included.
+
+Every package stands alone. Take the egress proxy into your own platform, put the mutation-testing gate step into your own CI, or run the whole plane with the three binaries `goflow-runner`, `goflow-agent-host` and `goflow-egress` next to [`goflow-sandboxd`](/docs/guide/sandbox).
+
+<Cards>
+  <Card title="Runner" href="#runner">pkg/factory/runner, cmd/goflow-runner</Card>
+  <Card title="Agent host" href="#agent-host">pkg/factory/agenthost, cmd/goflow-agent-host</Card>
+  <Card title="Hooks" href="#hooks">pkg/factory/hooks</Card>
+  <Card title="Gate" href="#gate">pkg/factory/gate</Card>
+  <Card title="Egress" href="#egress">pkg/factory/egress, cmd/goflow-egress</Card>
+  <Card title="Previews" href="#previews">pkg/factory/preview, pkg/factory/previewproxy</Card>
+</Cards>
+
+## Architecture
+
+<Mermaid
+  chart={`flowchart LR
+  Q[(pkg/queue)] --> R[goflow-runner]
+  CP[Control plane<br/>tokens, leases, results] <--> R
+  R -->|Spec over a Unix socket| D[goflow-sandboxd]
+  D -->|create, verify, exec| SB
+  subgraph SB[Sandbox: non-root, read-only root, own internal network]
+    AH[goflow-agent-host<br/>pkg/ai tool loop + hooks]
+    MR[model relay<br/>127.0.0.1]
+    KR[MCP relay<br/>127.0.0.1]
+    AH --> MR
+    AH --> KR
+  end
+  AH -.->|JSONL events| R
+  R -.->|push_check, signals| AH
+  MR --> E[goflow-egress]
+  KR --> E
+  E -->|gateway listener, mTLS| GW[Model gateway<br/>pkg/factory/modelgw]
+  E -->|mcp listener, mTLS| GK[MCP gatekeeper<br/>pkg/factory/gatekeeper]
+  E -->|CONNECT, allow-list + SNI| NET[Allowed hosts<br/>setup phase: registries]
+  R -->|bundle import + checks| PG[Push gate] --> GH[(Git remote)]
+  R -->|evidence| BL[(pkg/factory/blob)]`}
+/>
+
+The sandbox's only network is its own internal network, and the only thing on it besides the sandbox is the egress proxy. The proxy knows the sandbox by the network it arrived on (or its source subnet, or a token the runner registered), so nothing the agent sends can claim another identity. Tokens never appear in the sandbox's spec or environment: the runner writes them as `0400` files in the read-only run folder **after** the setup step, and the agent host's two local relays read them from disk on every request.
+
+## How a job flows
+
+<Steps>
+<Step>
+### Pull and mint
+
+`goflow-runner` takes a `factory.run` job from `pkg/queue` (up to `Slots` at once) and asks the control plane, once per run, for the run token and the MCP token (`TokenSource.MintTokens`). A job with no model route fails here: the agent host would refuse to start anyway.
+</Step>
+<Step>
+### Decide, create, verify
+
+`Runner.DecideSpec` builds the `sandbox.Spec`: the toolchain's pinned image, the hardening defaults, `/work` read-write, `/out` read-write, `/run/factory` read-only with `handoff.json` and `events.sock` bound over it, the role bundle at `/opt/factory` and the dependency cache at `/cache` read-only, and network `none` or the sandbox's own network behind the egress proxy. The runner creates the sandbox through a `sandbox.Provider` (the `goflow-sandboxd` client by default), then calls `Verify` itself; any difference destroys the sandbox and nothing starts.
+</Step>
+<Step>
+### Setup, then offline
+
+The runner registers the sandbox with the egress proxy in the **setup** phase, runs the toolchain's setup commands (`go mod download`, `npm ci --ignore-scripts`), the only time package registries are reachable, and switches the registration to the **session** phase, where the profile's `connect` list (usually empty) applies.
+</Step>
+<Step>
+### Run folder and agent
+
+The runner writes `context.json` (the run context, never a token) and `token/run.jwt` and `token/mcp.jwt` (mode `0400`), then starts `goflow-agent-host` inside the sandbox and reads its JSONL event stream from the socket. It renews the lease every minute (two failures in a row: the job is lost, the agent is told to stop and nothing is pushed) and the MCP token every 30 minutes (replaced atomically), and it is the only wall-clock authority: at the limit it signals the agent, waits a grace period, then destroys the sandbox.
+</Step>
+<Step>
+### Evidence and push gate
+
+Regular files under `/out` are uploaded (never through a symlink). The agent sandbox is destroyed, a separate offline container with the worktree read-only runs `git bundle create`, and the runner fetches the bundle into its own repository, which has no hooks, filters or helpers. The commits are checked and pushed only if every check passes. No worktree code ever runs on the host.
+</Step>
+<Step>
+### Clean up and report
+
+Tokens are revoked, the sandbox destroyed, the egress registration removed and the run folder deleted, whatever happened. The result (status, exit code, handoff, evidence, push report) goes to the control plane. `Reconcile` reaps any managed sandbox the runner is not running.
+</Step>
+</Steps>
+
+## Runner
+
+`pkg/factory/runner` claims jobs and runs each one in a verified sandbox. It codes against interfaces, so each dependency can be swapped:
+
+<TypeTable
+  type={{
+    'sandbox.Provider': { type: 'interface', description: 'Creates, verifies, drives and destroys sandboxes. sandbox.NewClient(socket) for goflow-sandboxd; MemoryProvider in tests.' },
+    TokenSource: { type: 'interface', description: 'MintTokens (once per run), RenewMCP (every 30 minutes), Revoke (at the end).' },
+    LeaseKeeper: { type: 'interface', description: 'RenewLease; ErrLeaseLost or two failed renewals end the job as lost.' },
+    ResultSink: { type: 'interface', description: 'PostResult with the job Result.' },
+    EvidenceStore: { type: 'interface', description: 'Put each /out file. BlobEvidence stores into pkg/factory/blob (write-once); DirEvidence into a folder.' },
+    Egress: { type: 'interface', description: 'Register, SetPhase, Unregister. egress.ControlClient implements it.' },
+    Workspace: { type: 'interface', description: 'Prepares the host worktree for a job (optional).' },
+    Pusher: { type: 'interface', description: 'Pushes a checked ref. GitPusher authenticates with a header passed in the environment of one git process.' },
+  }}
+/>
+
+`HTTPControlPlane` implements the token, lease and result interfaces against a control plane's runner API; `LocalControlPlane` mints random tokens and writes results to a folder for single-host development.
+
+The push gate's checks, each reported in the `PushReport`:
+
+| Check | Rule |
+| --- | --- |
+| `branch` | The job's branch from the job record, never `main`, `master` or a `refs/` name; optionally a pattern |
+| `ancestry` | Every new commit descends from the job's base |
+| `commit_count`, `no_merge_commits` | At least one and at most 500 commits; no merge commits |
+| `governed_paths` | No agent instruction file at any depth (`.claude/**`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.cursor/**`), `factory/**`, `.factory/**`, workflows or lockfiles |
+| `areas` | Every changed path inside the checkpoint's areas |
+| `size` | No file over 1 MiB, at most 2,000 paths and 100,000 lines, bundle at most 64 MiB |
+| `secret_scan` | Added lines checked for common credential formats and for the run's own tokens |
+| `trailers`, `author` | Required trailer values, `Co-Authored-By`, no `Factory-Approval` or `Factory-Receipt`, the hire's author email |
+
+```sh
+goflow-runner -config /etc/goflow/runner.json          # serve the queue
+goflow-runner -config runner.json -job job.json        # run one job and print its result
+```
+
+## Agent host
+
+`goflow-agent-host` (`pkg/factory/agenthost`) runs inside the sandbox and builds one session from `/run/factory/context.json` (the run context plus a `settings` block):
+
+- **Prompt.** The role prompt `agents/<role>.md` and each skill `skills/<name>/SKILL.md` from the bundle, then the sandbox rules. The session-start context (job facts, the runner's context files) goes in fenced blocks marked as data, not instructions.
+- **Model.** A `pkg/llm` client built from the role's route (`adapter` `anthropic`, or an OpenAI-compatible adapter, with `model_id` and the output limit) and pointed at a relay on `127.0.0.1` that forwards to the model gateway and adds the run token from its file. No route: `ErrNoRoute`, and the host does not start.
+- **Tools.** File tools from `tools.FileToolkit` confined to the worktree, `/tmp` and `/out`; `run_command` (argv, no shell, scrubbed environment, timeout, output cap); `submit_handoff` and `report_blocked`; and the gatekeeper's MCP tools through `pkg/mcp`'s client, via a second relay that adds the current MCP token on every request, so renewal just works. Only granted MCP tools are offered to the model.
+- **Hooks.** Every tool is wrapped by the hooks below; the stop gate runs when the loop wants to finish.
+- **Events.** A JSONL stream (`session_start`, `step`, `tool_denied`, `stop`, `nudge`, `blocked`, `handoff`, `session_end`) to the runner's socket, which also carries the runner's `push_check` results and `signal` messages back.
+- **End.** If the agent did not post a handoff, the host resumes once for at most five steps to ask for it (after a budget stop, with the gateway's wrap-up header); otherwise the stop hook's draft or a built one is used. The handoff goes to `/run/factory/handoff.json` and the process exits `0` (done), `10` (budget), `11` (wall clock), `12` (blocked) or `1` (error). SIGTERM is a wall-clock stop, SIGINT a fire.
+
+## Hooks
+
+`pkg/factory/hooks` guards every tool call. Hooks run in the agent host's process, so their state (markers, the stop state, the latest push check) is memory the model cannot touch. `Set.WrapRegistry` wraps every tool of a `tools.Registry`: PreToolUse hooks run first and the first deny comes back to the model as the tool's error; PostToolUse hooks run after.
+
+| Hook | What it does |
+| --- | --- |
+| `CommandScreen` | Deny list (network tools, forge and cloud CLIs, shells, `env`, `git push` and friends), then the role's allow-list per command; anything with a substitution, a `$VARIABLE`, a `~` or `..` path, or a path outside the worktree goes to the optional `Decider` (a Laya-style decision service, `HTTPDecider`), which must answer safe, routed to act, at 0.9 or more. No decider: deny. |
+| `DestructiveGuard` | Recursive `rm` outside `/tmp`, `git reset --hard`, `git clean`, discarding checkouts, branch deletion, history rewriting, `--amend` |
+| `PathGuard` | Resolves paths with symlinks; denies the run folder, `/proc`, `/sys` and `.git` config and hooks for every tool; denies writes outside the worktree, `/tmp` and `/out`, into any `.git`, to governed paths and agent instruction files, and outside the checkpoint's areas |
+| `GrantGuard` | MCP tools outside the hire's grant, and MCP servers that do not exist |
+| `ToolLog` | `tools.jsonl`, the markers (set only on success), the one 90% budget nudge |
+| `StopGate` | Blocks a building role's stop until the `Checker` (the profile's static and unit commands) passes, with the retry rules: attempts, no progress, self-release one block before the cap, internal errors block once, the latest failing push check first |
+| `SessionContext` | Job facts and context files as fenced data |
+| `FinishSession`, `WriteHandoff` | The structured handoff, the draft Blocked handoff and the exit codes |
+
+## Gate
+
+`pkg/factory/gate` runs the deterministic QA stages. Every step implements `GateStep` (`ID`, `Mode`, `Run(ctx, ChangeSet, *Box) StepOutcome`), a step judges once (`Pass`, `Fail`, `Error`, `Skipped`), the runner applies the mode (`enforce` or `report`) once, owns timeouts and cleanup, and turns a panic or an overrun into an `Error`. Only `Pass` passes: an enforced `Error` makes the result `error` ("not tested"), never a pass.
+
+<Tabs items={['Steps', 'Digests and signing']}>
+<Tab value="Steps">
+
+- `CommandStep`: the toolchain profile's commands run inside the sandbox through `sandbox.Provider`. `static` (for Go: `gofmt -l`, `go vet`) and `unit` (`go test`).
+- `BitesStep`: mutation testing of added and changed lines. For Go it swaps one operator at a time (`==`/`!=`, `<`/`>=`, `&&`/`||`, `+`/`-`, `true`/`false`, ...), runs the package's tests, counts mutants that do not compile as invalid, and fails when a changed line has no killed mutant and the survival rate is over the threshold. It is bounded by a mutant budget spread across lines and a per-mutant timeout, and always restores the file.
+- `E2EStep`: the hook for replaying recorded end-to-end tests (`Replayer`); skipped when none is configured.
+
+</Tab>
+<Tab value="Digests and signing">
+
+Each stage records an `input_digest`: SHA-256 over canonical JSON of exactly what it judged (the step, its mode, the rules hash, the head tree and changed lines, and the step's own inputs), so an unchanged stage can be carried to a new head. `HashRules` gives the `rules_hash` of a profile or rule set. `Sign` signs the canonical result statement with an Ed25519 `Signer`; the `SignedResult` exposes the statement bytes, the signature and the key id through the `Signed` interface, which a receipt issuer can verify with `Verify` and embed.
+
+</Tab>
+</Tabs>
+
+```go
+prof := gate.GoProfile()
+cs, _ := gate.LoadChangeSet(ctx, box, baseSHA, "HEAD")
+res := (&gate.Runner{Profile: prof.Name, Steps: prof.Steps(nil), RulesHash: prof.RulesHash()}).Run(ctx, cs, box)
+signed, _ := gate.Sign(res, gate.Ed25519Signer{ID: "runner-1", Key: key})
+```
+
+## Egress
+
+`pkg/factory/egress` is the sandboxes' only way out. `goflow-egress` serves three things:
+
+- **The proxy.** A forward and CONNECT proxy in `net/http`. A CONNECT is allowed only to a host and port on the sandbox's profile; after the `200` the proxy reads the TLS ClientHello and requires its SNI to equal the CONNECT host before it dials, so an allowed tunnel cannot carry TLS for another host. Plain HTTP is forwarded only for entries naming port 80. Every resolved address must be public: private, loopback, link-local (the metadata address included), CGNAT, multicast and NAT64 destinations are refused, also after DNS, unless an `allow_cidrs` entry names them. A profile's `max_bytes` caps a tunnel.
+- **Profiles.** Named hosts and lists, profiles with `extends`, a `setup` list used only in the setup phase, `report` entries (a new entry is allowed but logged as `would_deny`) and a whole-profile `mode: report`, `deny_hosts`, `deny_cidrs`, per-job hosts and the listeners a profile may use. A list naming a forbidden host (a model provider, a code host) refuses to load. `SIGHUP` reloads; a bad list keeps the old one.
+- **Service listeners** for the model gateway and the MCP gatekeeper: reverse proxies to one fixed upstream that strip client `x-goflow-*` headers (keeping the wrap-up marker), add `X-Goflow-Sandbox` from the identification, and connect with their own `tls.Config` (mTLS with the host's egress certificate).
+
+One JSON log line per connection and request (sandbox, hire, team, role, target, SNI, bytes, duration, decision, rule), a trace span each, and a `DenyWatcher` that reports a sandbox with 20 denies in 10 minutes. The runner registers sandboxes over the control socket (`ControlHandler`, `ControlClient`).
+
+## Previews
+
+`pkg/factory/preview` runs preview stacks. `Manager` runs one `docker compose` stack per mission at the pull request's head, only on demand: `Start` exports the commit with `git archive` (tracked files only, unpacked with path checks), renders the compose file **itself** from a release `Template`, and runs `docker compose up`. Every service gets `cap_drop: [ALL]`, `no-new-privileges`, a read-only root with tmpfs, a non-root user, pids, memory and CPU limits and only the stack's internal network; the template has no field for ports, privileged mode, host namespaces or volumes, and credential-like environment names are refused. Per-stack random values (a database password, the code view's token) are generated per stack and referenced as `{{secret:name}}`. Stacks live 48 hours, renewed on every open, and are torn down with their volumes on merge, cancel, expiry or stop; a new head replaces the stack and `Sweep` removes stacks nobody knows.
+
+`pkg/factory/previewproxy` is the authenticating proxy at `preview.<domain>`. A person arrives with a single-use, 60-second ticket in `goflow_ticket`; the proxy redeems it with its `Authorizer`, sets its own `__Host-goflow_preview` cookie (Secure, HttpOnly, SameSite=Lax, HMAC-signed, good for that one stack), and redirects to the same URL without the ticket. On every request it checks the cookie, asks the `Authorizer` whether the person may still open the stack (cached for seconds), keeps "app" access out of the browser and code views, strips its cookie and client credentials, injects the stack's credentials and proxies with `httputil.ReverseProxy`. `RouterFunc` adapts `preview.Manager.Edge`.
+
+## Sandbox images
+
+`images/` holds one Dockerfile per toolchain profile (`sandbox-go`, `sandbox-node`, `sandbox-python`). Each has a non-root uid 10001, the paths the runner mounts, the tools the sandbox driver needs, `goflow-agent-host` built from this repository, no secrets, and an offline dependency cache filled by the setup step or mounted read-only at `/cache`. Base images are pinned by digest through build arguments whose defaults are placeholder digests that never pull; [`images/README.md`](https://github.com/nuulab/goflow/tree/main/images) shows how to resolve and pass the real ones.
+
+<Callout type="info" title="Not built yet">
+  Commit re-signing and the `Factory-Requested-By` trailer, the pre-run instruction-file check, signed bundle manifests and the restart budget for the agent host are not implemented yet; the gate has no tests-first history, contract-coverage or changed-line coverage checks; and the agent host does not yet run the second-provider attention review.
+</Callout>

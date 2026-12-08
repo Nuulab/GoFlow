@@ -1,0 +1,51 @@
+# Agent settings per role, in one file. Role ids in parentheses are the ones
+# pkg/factory uses today.
+schema_version: 1
+
+defaults:
+  max_steps: 40
+  effort: high
+  hooks: [screen-commands, guard-paths, stop-requires-json, redact-secrets]
+
+roles:
+  planner:        # (sa) plan stage
+    route: claude-opus-5-5
+    skills: [planner]
+    tools: [read_file, list_directory, search_files, file_info, git_status, git_log, git_diff]
+    write: false
+    mcpGrants: [get_work_order, get_project, get_learnings, search_history]
+    budgets: { tokens: 400000, minutes: 20 }
+
+  implementer:    # (dev) implement stage, first attempt
+    route: claude-opus-5-5
+    skills: [implementer]
+    tools: [read_file, write_file, list_directory, search_files, file_info, run_command, git_status, git_diff]
+    write: true
+    mcpGrants: [get_work_order, get_project, get_learnings, get_check_runs, post_handoff]
+    budgets: { tokens: 2000000, minutes: 90 }
+
+  fixer:          # (fixer) implement stage, every attempt after a failure
+    route: claude-opus-5-5
+    skills: [fixer]
+    tools: [read_file, write_file, list_directory, search_files, file_info, run_command, git_status, git_diff]
+    write: true
+    mcpGrants: [get_work_order, get_findings, get_check_runs, get_job_log]
+    budgets: { tokens: 1000000, minutes: 45 }
+
+  validator:      # (acceptance) validate stage: the independent validator
+    route: claude-opus-5-5
+    skills: [validator]
+    tools: [read_file, list_directory, search_files, file_info, git_diff, git_log]
+    write: false
+    judging: true
+    mcpGrants: [get_work_order]
+    budgets: { tokens: 600000, minutes: 30 }
+
+  critic:         # (critic) critic stage
+    route: openai-review
+    skills: [critic]
+    tools: [read_file, list_directory, search_files, file_info, git_diff, git_log]
+    write: false
+    judging: true
+    mcpGrants: [get_work_order, get_project]
+    budgets: { tokens: 600000, minutes: 30 }

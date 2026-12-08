@@ -1,0 +1,271 @@
+---
+title: UI stores
+description: Build chat interfaces and live dashboards in any framework with the ChatSession and PlatformMonitor reactive stores from @nuulab/goflow/ui.
+icon: MessagesSquare
+---
+
+`@nuulab/goflow/ui` provides two framework-agnostic stores with no dependencies:
+
+- **`ChatSession`** holds messages, streaming status, errors, token usage, and cancellation for a chat backed by the AI SDK, a server agent, or a durable workspace.
+- **`PlatformMonitor`** holds a polled, event-refreshed snapshot of queues, jobs, workflows, events, the dead-letter queue, gateway providers, connectors, and workspace sessions.
+
+```ts
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: '' });
+const chat = client.createChat({ model: 'openai/gpt-4o' });
+const monitor = client.createMonitor({ pollIntervalMs: 5000 });
+```
+
+The same classes and factories are also exported from the root package, and you can construct them directly:
+
+```ts
+import { ChatSession, createChat, createMonitor } from '@nuulab/goflow/ui';
+
+const a = new ChatSession(client, { mode: 'agent', agentId: 'support' });
+const b = createChat(client, { mode: 'workspace' });
+const m = createMonitor(client, { autoStart: true });
+```
+
+Both entry points share one implementation (ESM and CommonJS), so `instanceof ChatSession` and `instanceof PlatformMonitor` hold no matter which import path created the instance.
+
+<ChatPlayground />
+
+## Reactive contract
+
+Both stores implement `ReactiveStore<T>`:
+
+| Member | Description |
+| --- | --- |
+| `getSnapshot(): T` | Current state. A new object after every change, so reference equality detects updates. Bound, so it can be passed directly as a callback. |
+| `subscribe(listener): () => void` | Calls `listener(state)` on every change. Returns an unsubscribe function. Bound, so it can be passed directly to `useSyncExternalStore`. |
+| `watch(listener): () => void` | Calls `listener` immediately with the current state, then on every change. Bound. |
+| `asSvelteStore()` | Returns `{ subscribe(run) }` that fulfils the Svelte readable-store contract (`$store`) and works with Solid's `from()`. |
+
+```ts
+// React
+const state = useSyncExternalStore(chat.subscribe, chat.getSnapshot, chat.getSnapshot);
+
+// Svelte
+const chatStore = chat.asSvelteStore(); // use $chatStore in markup
+
+// Anything else
+const stop = chat.watch((s) => render(s));
+```
+
+Listener exceptions are caught and logged (`GoFlow store subscriber error`) so one faulty subscriber cannot break the others. See [Frameworks](/docs/sdk/frameworks) for complete React, Vue, Svelte, Solid, and Angular components.
+
+## ChatSession
+
+### Modes
+
+| `mode` | Backend call | History sent | Streaming |
+| --- | --- | --- | --- |
+| `'ai'` (default) | `client.ai.streamText` → `POST /api/ai/stream` | All messages, as `{ role, content }` | Token deltas (single-step) |
+| `'agent'` | `client.agent(agentId).runStream` → `POST /api/agents/:id/stream` | Last user message only. The server agent keeps its own memory | Currently one chunk at the end |
+| `'workspace'` | `client.workspace.run` → `POST /api/workspace/run` | Last user message plus `sessionId`. History is persisted server-side | No. The reply arrives in one update |
+
+In `'workspace'` mode the store captures the server-assigned `session_id` into `state.sessionId` after the first turn and sends it on every later turn, so the conversation resumes durably. Pass `sessionId` to reattach to an existing session.
+
+```ts title="modes.ts"
+// Direct model chat with routing and server-side tools
+const assistant = client.createChat({
+  mode: 'ai',
+  model: 'openai/gpt-4o',
+  system: 'You are a helpful support assistant.',
+  tools: ['search_docs'],
+  maxSteps: 4,
+  gateway: { sort: 'latency' },
+});
+
+// Chat with a long-lived server agent
+const agentChat = client.createChat({ mode: 'agent', agentId: 'support' });
+
+// Durable, filesystem-backed workspace session with per-user memory
+const ws = client.createChat({ mode: 'workspace', principal: 'user-42', sessionId: 'sess-abc' });
+```
+
+### Options
+
+<TypeTable
+  type={{
+    mode: { type: "'ai' | 'agent' | 'workspace'", description: 'Which backend handles each turn.', default: "'ai'" },
+    model: { type: 'string', description: "Model spec for 'ai' mode, e.g. 'openai/gpt-4o'." },
+    system: { type: 'string', description: "System prompt ('ai' mode)." },
+    instructions: { type: 'string', description: "Extra instructions ('ai' mode)." },
+    tools: { type: 'string[]', description: "Server-registered tool names ('ai' mode). Enabling tools switches the server to multi-step, non-token streaming." },
+    gateway: { type: 'GatewayRoutingOptions', description: "Routing overrides ('ai' mode)." },
+    maxSteps: { type: 'number', description: "Sent as max_steps ('ai' mode)." },
+    agentId: { type: 'string', description: "Server agent ID ('agent' mode). Created on first use.", default: "'default'" },
+    sessionId: { type: 'string', description: "Workspace session to resume ('workspace' mode). Also the value clear() resets to." },
+    principal: { type: 'string', description: "User or tenant identity for workspace memory scoping ('workspace' mode)." },
+    initialMessages: { type: 'UIMessage[]', description: 'Seed messages, for example restored from storage. Copied, not referenced.' },
+    onFinish: { type: '(message: UIMessage, state: ChatState) => void', description: 'Called after a successful turn with the assistant message.' },
+    onError: { type: '(error: Error) => void', description: 'Called when a turn fails (not on abort). Request failures arrive as a GoFlowError with the HTTP status.' },
+  }}
+/>
+
+### Methods
+
+| Method | Description |
+| --- | --- |
+| `send(content: string): Promise<UIMessage \| null>` | Trims `content`. If it is empty, returns `null` and does nothing. Otherwise appends a user message and runs an assistant turn. Resolves to the assistant message, the partial message on abort, or `null` on error. |
+| `reload(): Promise<UIMessage \| null>` | Removes trailing assistant messages and regenerates from the remaining history. Returns `null` if nothing is left. |
+| `stop(): void` | Aborts the in-flight request and sets `status` to `'idle'`. The partial assistant message is kept. |
+| `clear(): void` | Stops, then resets messages, error, and usage. `sessionId` returns to the `sessionId` option. |
+| `setMessages(messages: UIMessage[]): void` | Replaces the message list, for example to edit or trim history. |
+| `getSnapshot`, `subscribe`, `watch`, `asSvelteStore` | The reactive contract above. |
+
+All methods are bound, so `onClick={chat.stop}` works.
+
+Starting a new `send` or `reload` while a turn is streaming aborts the previous turn first. A superseded or stopped turn can no longer change state: it cannot reset `status` while the next turn streams, and a late reply (for example a `workspace` turn, which cannot be aborted mid-request) is dropped. The awaited promise of a superseded turn still resolves with its partial assistant message.
+
+```ts title="lifecycle.ts"
+const chat = client.createChat({
+  model: 'openai/gpt-4o',
+  onFinish: (msg, state) => console.log('done', msg.content.length, state.usage),
+  onError: (err) => toast(err.message),
+});
+
+const off = chat.subscribe((s) => console.log(s.status));
+
+await chat.send('Give me three names for a queue library.');
+await chat.reload();          // regenerate the last answer
+chat.setMessages(chat.getSnapshot().messages.slice(0, 1));
+chat.clear();
+off();
+```
+
+### Status lifecycle
+
+<Mermaid
+  chart={`stateDiagram-v2
+  [*] --> idle
+  idle --> submitted: send() / reload()
+  submitted --> streaming: assistant placeholder added
+  streaming --> idle: finished or stop()
+  streaming --> submitted: send() / reload() (aborts current turn)
+  streaming --> error: request failed
+  error --> submitted: send() / reload()`}
+/>
+
+A turn always goes `submitted` → `streaming` → `idle` (or `error`), with no intermediate `idle`. `streaming` is set as soon as the empty assistant message is inserted, before the first byte arrives. Show a typing indicator while `status === 'streaming'` and the last message's `content` is still empty.
+
+### Snapshot: ChatState
+
+<TypeTable
+  type={{
+    messages: { type: 'UIMessage[]', description: 'Conversation, including the assistant message being streamed.', required: true },
+    status: { type: "'idle' | 'submitted' | 'streaming' | 'error'", description: 'Current turn state.', required: true },
+    error: { type: 'string | null', description: 'Last error message. Cleared on the next send/reload.', required: true },
+    usage: { type: 'Usage', description: "{ input_tokens, output_tokens, total_tokens } from the last turn. 'ai' mode takes it from the stream's result part; 'workspace' mode takes it from the turn." },
+    sessionId: { type: 'string', description: "Workspace session ID ('workspace' mode)." },
+  }}
+/>
+
+### UIMessage
+
+<TypeTable
+  type={{
+    id: { type: 'string', description: "Client-generated ID ('msg_<timestamp>_<n>'). Use it as a list key.", required: true },
+    role: { type: "'system' | 'user' | 'assistant' | 'tool'", description: 'Author.', required: true },
+    content: { type: 'string', description: "Text. For object-delta parts in 'ai' mode, it is the pretty-printed JSON so far.", required: true },
+    toolCalls: { type: 'any[]', description: 'Reserved. Not populated by ChatSession today.' },
+    createdAt: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+### Persisting a conversation
+
+Snapshots are plain data:
+
+```ts
+const KEY = 'goflow-chat';
+const chat = client.createChat({
+  model: 'openai/gpt-4o',
+  initialMessages: JSON.parse(localStorage.getItem(KEY) ?? '[]'),
+});
+chat.subscribe((s) => {
+  if (s.status === 'idle') localStorage.setItem(KEY, JSON.stringify(s.messages));
+});
+```
+
+For server-side durability across devices, use `mode: 'workspace'` and store only `state.sessionId`.
+
+## PlatformMonitor
+
+`PlatformMonitor` loads the data a GoFlow operations dashboard needs in one parallel refresh:
+
+```ts title="monitor.ts"
+const monitor = client.createMonitor({ pollIntervalMs: 5000, eventLimit: 100 });
+
+const stop = monitor.watch(({ stats, jobs, dlq, loading, lastUpdated }) => {
+  if (stats) console.log(`${stats.pending} pending, ${dlq.length} in DLQ, updated ${lastUpdated}`);
+});
+
+monitor.start();   // refresh now, then poll, then refresh on WebSocket events
+// later
+monitor.destroy(); // stop polling and event listening
+stop();
+```
+
+### What a refresh fetches
+
+| State field | SDK call | Endpoint | On failure |
+| --- | --- | --- | --- |
+| `stats` | `queue.stats()` | `GET /api/queue/stats` | `null` |
+| `jobs` | `queue.list()` | `GET /api/queue/jobs` | `[]` |
+| `workflows` | `listWorkflows()` | `GET /api/workflows` | `[]` |
+| `events` | `events.list({ limit: eventLimit })` | `GET /api/events?limit=` | `[]` |
+| `dlq` | `dlq.list()` | `GET /api/dlq` | `[]` |
+| `gatewayProviders` | `gateway.providers()` | `GET /api/gateway/providers` | `[]` |
+| `connectors` | `connectors.list()` | `GET /api/connect/connectors` | `[]` |
+| `catalog` | `connectors.discover()` | `GET /api/connect/discover` | `[]` |
+| `workspaceSessions` | `workspace.listSessions()` | `GET /api/workspace/sessions` | `[]` |
+| `workspaceSkills` | `workspace.listSkills()` | `GET /api/workspace/skills` | `{}` |
+
+The ten requests run in parallel. Each one fails independently and falls back to the empty value shown, so a server without a gateway or workspace still produces a usable snapshot. Because of this, `error` stays `null` even when individual endpoints fail. Watch for empty fields instead.
+
+### Refresh triggers
+
+- `start()` refreshes immediately.
+- If `pollIntervalMs > 0`, it then refreshes on that interval.
+- It also refreshes after WebSocket events (`client.on('*')`). Events are coalesced: the first event in a burst schedules one refresh `eventDebounceMs` (default 250 ms) later, and further events in that window are folded into it.
+- Calling `refresh()` yourself returns a promise that resolves when the new snapshot is set.
+
+Refreshes never overlap. A `refresh()` call, poll tick, or event that arrives while a refresh is in flight schedules a single follow-up refresh, and every caller's promise resolves after that follow-up completes. A busy server therefore costs at most one 10-request refresh at a time.
+
+`createMonitor` does not start polling unless you pass `autoStart: true`. Calling `start()` again does not add a second timer or listener. `destroy()` is safe to call more than once, and you can `start()` again after it.
+
+### Options
+
+<TypeTable
+  type={{
+    pollIntervalMs: { type: 'number', description: 'Polling interval in milliseconds. 0 or undefined disables polling. Event-driven refreshes still happen.' },
+    eventLimit: { type: 'number', description: 'Number of recent events to fetch.', default: '50' },
+    eventDebounceMs: { type: 'number', description: 'How long to coalesce WebSocket events before the event-driven refresh runs, in milliseconds.', default: '250' },
+    autoStart: { type: 'boolean', description: 'Call start() in the constructor.', default: 'false' },
+  }}
+/>
+
+### Snapshot: MonitorState
+
+<TypeTable
+  type={{
+    stats: { type: 'QueueStats | null', description: 'Queue counters. null until loaded or if the call failed.', required: true },
+    jobs: { type: 'Job[]', description: 'Recent jobs, newest first.', required: true },
+    workflows: { type: 'Workflow[]', description: 'Workflow runs, newest first.', required: true },
+    events: { type: 'EventRecord[]', description: 'Recent execution events.', required: true },
+    dlq: { type: 'DLQEntry[]', description: 'Dead-lettered jobs.', required: true },
+    gatewayProviders: { type: 'GatewayProviderSummary[]', description: 'AI Gateway providers with live stats.', required: true },
+    connectors: { type: 'Connector[]', description: 'Configured Connect integrations.', required: true },
+    catalog: { type: 'CatalogEntry[]', description: 'Available Connect providers.', required: true },
+    workspaceSessions: { type: 'string[]', description: 'Workspace session IDs.', required: true },
+    workspaceSkills: { type: 'Record<string, string>', description: 'Workspace skills (name → Markdown content).', required: true },
+    loading: { type: 'boolean', description: 'True while a refresh is in flight.', required: true },
+    error: { type: 'string | null', description: 'Set only if the refresh itself throws.', required: true },
+    lastUpdated: { type: 'string | null', description: 'ISO timestamp of the last completed refresh.', required: true },
+  }}
+/>
+
+Field types are documented on [Queues](/docs/sdk/queues), [Workflows](/docs/sdk/workflows), [AI and Gateway](/docs/sdk/ai#gateway), and [Platform](/docs/sdk/platform).

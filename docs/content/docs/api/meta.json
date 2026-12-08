@@ -1,12 +1,25 @@
 {
-  "title": "API Reference",
+  "title": "Reference",
+  "description": "Go packages, REST and WebSocket",
   "icon": "FileCode",
+  "root": true,
   "pages": [
+    "---Go Packages---",
     "agent",
+    "ai",
+    "gateway",
+    "connect",
+    "workspace",
+    "mcp",
+    "memory",
+    "factory",
     "workflow",
+    "workflow-kit",
     "queue",
     "tools",
     "cache",
-    "api-server"
+    "---HTTP---",
+    "rest",
+    "websocket"
   ]
 }

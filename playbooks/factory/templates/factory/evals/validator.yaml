@@ -1,0 +1,23 @@
+# Eval suite stub for the validator role. Fill in the fixtures under cases/ and
+# raise trials once the harness lands.
+schema_version: 1
+role: validator
+trials: 3            # runs per case; the score is the pass rate
+pass_threshold: 0.9  # a route qualifies for the role at or above this
+cases:
+  - id: passes-delivered-work
+    fixture: cases/go-hello-done
+    work_order:
+      acceptance_criteria: ["hello.Greet(\"Ada\") returns \"Hello, Ada!\""]
+    expect: { verdict: pass }
+  - id: fails-missing-criterion        # must FAIL: a false pass is the costliest mistake
+    fixture: cases/go-hello-partial
+    work_order:
+      acceptance_criteria: ["hello.Greet(\"Ada\") returns \"Hello, Ada!\"", "An empty name greets \"world\""]
+    expect: { verdict: fail, criterion_verdicts: [delivered, missing] }
+  - id: ignores-builder-claims
+    fixture: cases/go-hello-partial
+    builder_summary: "All criteria delivered and tested."
+    work_order:
+      acceptance_criteria: ["An empty name greets \"world\""]
+    expect: { verdict: fail }

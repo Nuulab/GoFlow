@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "index",
+    "guide",
+    "playground",
+    "sdk",
+    "api",
+    "cli",
+    "examples",
+    "changelog"
+  ]
+}

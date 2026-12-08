@@ -1,0 +1,447 @@
+---
+title: Factory model plane
+description: GoFlow Factory's model gateway, Laya decision service, document extractor and QA recorder. Run tokens, weighted-token budgets, byte-for-byte Anthropic passthrough, translated OpenAI routes, a versioned decision catalogue, pure-Go document extraction and chromedp acceptance evidence.
+icon: Cpu
+---
+
+Four pieces of the GoFlow Factory playbook sit between agents and the outside world. Each one is its own Go package: import one, compose several, or run all of them with the factory. None imports the `pkg/factory` root.
+
+| Package | What it does | Built on |
+| --- | --- | --- |
+| `pkg/factory/modelgw` + `cmd/goflow-modelgw` | The model gateway: the only path from a sandbox to a model provider | `pkg/gateway`, `pkg/llm/{anthropic,openai,gemini}`, `pkg/trace` |
+| `pkg/factory/laya` + `cmd/goflow-laya` | Laya, the local decision service | `pkg/core` (any `core.ToolLLM` for the model backend) |
+| `pkg/factory/extract` | Document text extraction | The standard library only |
+| `pkg/factory/recorder` | The QA recorder: browser acceptance evidence | `chromedp` (Chrome DevTools Protocol, pure Go) |
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Sandbox
+    A[Agent: Claude Code, an SDK, or pkg/ai] -->|run token| GW
+    H[Pre-tool hook] -->|decide| L
+    R[QA recorder] -->|drives| APP[App under test]
+  end
+  GW[modelgw<br/>run tokens, budgets, queue,<br/>passthrough or translate] --> P1[Anthropic]
+  GW --> P2[OpenAI / aggregator]
+  GW --> T[(Transcripts)]
+  L[laya<br/>catalogue, thresholds,<br/>rules or model backend]
+  X[extract<br/>PDF, DOCX, XLSX, CSV] --> S[(Text + section index)]`}
+/>
+
+## Model gateway
+
+`pkg/factory/modelgw` is the only path from a sandbox to a model and the only process that holds provider keys. A sandbox holds a **run token** instead of a key. Clients need only a base URL: Claude Code, the Anthropic SDKs, the OpenAI SDKs and GoFlow's own `pkg/llm` clients work unchanged.
+
+For every call the gateway:
+
+<Steps>
+<Step>
+**Checks the credential.** A run token in `Authorization: Bearer` or `x-api-key`. Personal access tokens (`gfp_`, `ghp_`, `github_pat_`) are refused with `personal_access_token_refused`; anything that looks like a provider key, and `OpenAI-Organization` headers, are refused with `key_header_not_allowed` and never forwarded. Expired, tampered and revoked tokens are refused.
+</Step>
+<Step>
+**Checks the route and the request.** The request's `model` must be one of the token's routes, active, and inside the project's model policy (allowed providers and data regions). The request policy refuses output caps over the token's limit, server-side tools, remote connectors (`mcp_servers`, `container`, `background`) and `store: true` on Responses (a missing `store` is set to `false`).
+</Step>
+<Step>
+**Reserves the budget.** The call's maximum, in weighted tokens, is reserved on every budget of the token's chain at once. If any budget has no room the call is refused with 403 and problem code `budget_exhausted`. The measured weighted tokens are settled after the call.
+</Step>
+<Step>
+**Queues.** In-flight calls are limited per team, per route (`configured_limits.max_concurrent`) and per run token (4). Waiting calls are ordered by a three-class priority queue, first in first out within a class, with aging so class 2 never starves.
+</Step>
+<Step>
+**Routes through `pkg/gateway`.** When the caller's wire format is the route's own, the body passes through byte for byte and streams unbuffered; otherwise it is translated. `pkg/gateway` holds the keys, records provider stats and emits one llm trace span per attempt.
+</Step>
+<Step>
+**Meters and records.** Usage is normalised into five classes, weighed by the route's size tier, written to the call record and the budget ledger, and the whole request and response go to the transcript sink.
+</Step>
+</Steps>
+
+### Endpoints
+
+| Method and path | What it does |
+| --- | --- |
+| `POST /v1/messages` | Anthropic Messages, streaming or not. Passthrough on an `anthropic` route, translated on any other |
+| `POST /v1/messages/count_tokens` | A prompt-size estimate (request bytes ÷ 3), marked `x-goflow-estimate: true` |
+| `POST /v1/chat/completions` (also `/openai/v1/chat/completions`) | OpenAI Chat Completions. Passthrough on `openai_chat` and `aggregator` routes, translated on others |
+| `POST /v1/responses` (also `/openai/v1/responses`) | OpenAI Responses. Passthrough on `openai_responses` routes, translated on others |
+| `GET /v1/models` | The token's routes, in a shape both SDKs read |
+| `GET /healthz`, `GET /readyz` | Process up; every active route's provider key loaded |
+| `POST /internal/v1/run-tokens/{jti}/revoke` | Revoke a token and cut its calls in flight at once |
+| `POST /internal/v1/teams/{team}/pause`, `/resume` | Refuse a team's new calls with `team_paused` (503, `Retry-After: 30`). Pausing revokes nothing |
+| `POST /internal/v1/keys/reload` | Read every provider key again |
+| `GET /internal/v1/status`, `GET /internal/v1/headroom` | Key fingerprints (never values), provider stats, in-flight counts and queue depth |
+
+The internal routes need `Authorization: Service <token>` (the `ServiceToken` setting); without it they are off.
+
+### Passthrough and translation
+
+| Caller speaks | Route adapter | What happens |
+| --- | --- | --- |
+| Anthropic Messages | `anthropic` | Byte for byte. The route id is the model id, so nothing is rewritten. The gateway adds `x-api-key` and forwards `anthropic-version` and `anthropic-beta` (filtered by `AnthropicBetas` when set) |
+| Chat Completions | `openai_chat` | Passthrough; the route id is rewritten to the upstream model id and streams get `stream_options.include_usage` |
+| Chat Completions | `aggregator` | Passthrough with the pinned upstream: `provider.order`, `allow_fallbacks: false`, `require_parameters: true`, and `data_collection: deny` |
+| Responses | `openai_responses` | Passthrough; model rewrite and `store: false` |
+| Anything else | any | Translated through `core.ModelRequest` and the route's `pkg/llm` client, then rendered back in the caller's format, streaming included |
+
+A translated route **refuses what it cannot carry** (`request_not_allowed`, rule `unsupported_feature`): images, documents, unknown fields. The only silent removals are the route's `strips` (for example `cache_control`, `top_k`, `metadata`, `thinking`), and each one is recorded on the call. Claude Code sends many Anthropic-only fields, so give it Anthropic routes, or list what a translated route may strip.
+
+### Run tokens
+
+A run token is `gfrt_<kid>.<payload>.<mac>`: base64url JSON claims and an HMAC-SHA256 over them. It lives at most four hours, carries one job's limits, and can be revoked. Keep older keys for verification while you rotate (`AddKey(kid, key, false)`).
+
+<TypeTable
+  type={{
+    team: { type: 'string', description: 'The team; its in-flight limit and pause apply.' },
+    project: { type: 'string', description: 'Selects the project model policy.' },
+    routes: { type: '[]string', description: 'Route ids the job may call. The request model must be one of them.' },
+    budget_chain: { type: '[]string', description: 'Budgets charged on every call, innermost first (job, hire, mission, project period, team day).' },
+    max_output_tokens: { type: 'int', description: 'Cap on max_tokens / max_output_tokens.', default: '0 (none)' },
+    priority: { type: '0 | 1 | 2', description: 'Queue class: gates and fixes, builds, background work.', default: '1' },
+    scope: { type: '[]string', description: 'Must include model.', default: '[model]' },
+    'exp, nbf, iat, jti': { type: 'int64, string', description: 'Lifetime (at most 4 h) and the id used for revocation.' },
+  }}
+/>
+
+```go
+signer, _ := modelgw.NewTokenSigner("k1", key) // key: at least 32 bytes
+tok, claims, _ := signer.Mint(modelgw.RunClaims{
+	Team: "dev2", Project: "GF", Run: runID, Job: jobID,
+	Routes:      []string{"claude-opus-5-5"},
+	BudgetChain: []string{jobBudget, projectBudget},
+	MaxOutputTokens: 64000, Priority: 1,
+}, time.Hour)
+```
+
+From the command line (for development): `goflow-modelgw mint -config modelgw.yaml -team dev2 -routes claude-opus-5-5 -budgets job-1`.
+
+### The model registry
+
+A role's settings name a **route**, never a model. The registry maps routes to a provider, a model and an adapter, with weights and limits. It reads YAML or JSON in the shape below, and per-provider files (`provider`, `models`, `routes`) too.
+
+```yaml
+providers:
+  - key: anthropic
+    base_url: https://api.anthropic.com      # Anthropic: no /v1
+    key_ref: env://ANTHROPIC_API_KEY          # default: <KEY>_API_KEY
+    data_region: us
+  - key: openai
+    base_url: https://api.openai.com/v1      # OpenAI-shaped APIs: with /v1
+    data_region: us
+routes:
+  - id: claude-opus-5-5                      # an Anthropic route's id is the model id
+    model_id: claude-opus-5-5
+    provider_key: anthropic
+    adapter: anthropic
+    max_output_tokens: 64000
+    weights:
+      tiers:
+        - { name: standard, max_input_tokens: 200000, uncached_input: 1, cache_write_5m: 1.25, cache_write_1h: 2, cache_read: 0.1, output: 5 }
+        - { name: long, max_input_tokens: null, uncached_input: 2, cache_write_5m: 2.5, cache_write_1h: 4, cache_read: 0.2, output: 7.5 }
+  - id: gfr-critic
+    model_id: gpt-6.2-sol
+    provider_key: openai
+    adapter: openai_responses
+    configured_limits: { max_concurrent: 8 }
+    strips: [cache_control, top_k, metadata]
+```
+
+Adapters are `anthropic`, `openai_responses`, `openai_chat`, `aggregator` (Chat Completions with exactly one pinned upstream; alias model ids such as `-latest` are refused) and `gemini` (translated through `pkg/llm/gemini`). Check a registry with `goflow-modelgw check -registry factory/models`.
+
+### Budgets in weighted tokens
+
+Each route weighs five token classes per size tier, relative to the default route's uncached input token. A call is charged `Σ(class tokens × weight)`, rounded up. Cache reads count, at their weight.
+
+| Canonical class | Anthropic | OpenAI Responses | Chat Completions |
+| --- | --- | --- | --- |
+| Uncached input | `input_tokens` | `input_tokens − cached_tokens` | `prompt_tokens − cached_tokens` (dialect `deepseek`: `prompt_cache_miss_tokens`) |
+| 5-minute cache write | `ephemeral_5m_input_tokens` (all of `cache_creation_input_tokens` without the split) | 0 | 0, or `cache_write_tokens` where reported |
+| 1-hour cache write | `ephemeral_1h_input_tokens` | 0 | 0 |
+| Cache read | `cache_read_input_tokens` | `input_tokens_details.cached_tokens` | `prompt_tokens_details.cached_tokens` |
+| Output (reasoning included) | `output_tokens` | `output_tokens` | `completion_tokens` (dialect `reasoning_separate` adds reasoning) |
+
+The reservation is the input estimate (body bytes ÷ 3) at the tier's highest input weight plus the output cap at the output weight. A call that fails before any usage is not charged; measured tokens are always charged; a call that succeeds without reporting usage is charged its estimate.
+
+When any budget in the chain has no room:
+
+```http
+HTTP/1.1 403 Forbidden
+Content-Type: application/problem+json
+X-Goflow-Error: budget_exhausted
+```
+
+```json
+{
+  "type": "error",
+  "error": { "type": "budget_exhausted", "message": "The token budget for job job-1 is spent (2000412 of 2000000 weighted tokens). Stop, write the handoff and exit." },
+  "title": "Forbidden",
+  "status": 403,
+  "code": "budget_exhausted",
+  "detail": "The token budget for job job-1 is spent (2000412 of 2000000 weighted tokens). Stop, write the handoff and exit.",
+  "goflow": { "code": "budget_exhausted", "scope": "job", "budget_id": "job-1", "limit_total_tokens": 2000000, "used_total_tokens": 2000412, "requested_tokens": 71204, "run_token": "…", "request_id": "gfgw_…" }
+}
+```
+
+On the OpenAI endpoints the same problem carries the OpenAI envelope (`error.code: "budget_exhausted"`). Plug in your own ledger by implementing `BudgetStore` (`Reserve`, `Settle`, `Release`); `MemoryBudgets` is the in-memory one. A database-backed store must make `Reserve` all-or-nothing in one transaction so enforcement holds across replicas.
+
+### Transcripts, records and traces
+
+Every call produces a `CallRecord` (the `model_call` row: ids, route, status, the five usage classes, weighted tokens, size tier, queue and latency) and a `Transcript`: the request after policy, the upstream request, the upstream response (stream events in order) and the response the client got. Headers are never kept, so no key or token is in a transcript; any held key that an upstream echoes is redacted. `JSONLSink` appends one transcript per line; implement `TranscriptSink` to write to a write-once object store.
+
+`pkg/gateway` records one llm span per provider attempt (provider, model, tokens, cost); the server adds an http span per call. Pass `Config.Tracer` (for example a `pkg/trace` file recorder) to keep them.
+
+### Configure and run
+
+```yaml title="modelgw.yaml"
+listen: 127.0.0.1:8090
+registry: [factory/models]
+token_key_env: GOFLOW_MODELGW_TOKEN_KEY      # at least 32 bytes, raw or base64
+service_token_env: GOFLOW_MODELGW_SERVICE_TOKEN
+transcripts: /var/lib/goflow/transcripts.jsonl
+call_log: /var/lib/goflow/model-calls.jsonl
+budgets:                                     # in-memory ledger; omit to turn enforcement off
+  - { id: job-1, scope: job, limit_total_tokens: 2000000 }
+  - { id: proj-GF-2026-12, scope: project, limit_total_tokens: -1 }
+policies:
+  GF: { allowed_providers: [anthropic, openai], allowed_regions: [us] }
+team_max_in_flight: 8
+token_max_in_flight: 4
+queue_max_wait: 900s
+```
+
+```bash
+export ANTHROPIC_API_KEY=… OPENAI_API_KEY=…
+export GOFLOW_MODELGW_TOKEN_KEY=$(openssl rand -base64 32)
+goflow-modelgw serve -config modelgw.yaml
+```
+
+Or embed it:
+
+```go
+reg, _ := modelgw.LoadRegistry("factory/models")
+gw, _ := modelgw.New(ctx, modelgw.Config{
+	Registry:    reg,
+	Signer:      signer,
+	Budgets:     modelgw.NewMemoryBudgets(modelgw.Budget{ID: "job-1", Scope: "job", Limit: 2_000_000}),
+	Transcripts: modelgw.NewJSONLSink("transcripts.jsonl"),
+	Secrets:     mySecretStore.Lookup, // func(ctx, ref) (string, error); default: environment
+})
+http.ListenAndServe("127.0.0.1:8090", gw.Handler())
+```
+
+### Point clients at the gateway
+
+<Tabs items={['Claude Code', 'Anthropic SDK', 'OpenAI SDK', 'GoFlow']}>
+  <Tab value="Claude Code">
+    ```bash
+    export ANTHROPIC_BASE_URL=http://gateway.factory.internal:8090
+    export ANTHROPIC_AUTH_TOKEN="$(cat /run/factory/token/run.jwt)"   # the run token, sent as Bearer
+    export ANTHROPIC_MODEL=claude-opus-5-5                            # a route id on the token
+    export ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5
+    export ANTHROPIC_DEFAULT_SONNET_MODEL=claude-opus-5-5
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-opus-5-5
+    export CLAUDE_CODE_SUBAGENT_MODEL=claude-opus-5-5
+    claude
+    ```
+    Pin every model variable to a route on the token: any other id is refused with `model_not_allowed`.
+  </Tab>
+  <Tab value="Anthropic SDK">
+    ```python
+    from anthropic import Anthropic
+
+    # The SDK's base URL has no /v1. Either credential field works:
+    # auth_token sends Authorization: Bearer, api_key sends x-api-key.
+    client = Anthropic(base_url="http://127.0.0.1:8090", auth_token=run_token)
+    with client.messages.stream(model="claude-opus-5-5", max_tokens=1024,
+                                messages=[{"role": "user", "content": "Hello"}]) as stream:
+        for text in stream.text_stream:
+            print(text, end="")
+    ```
+  </Tab>
+  <Tab value="OpenAI SDK">
+    ```python
+    from openai import OpenAI
+
+    client = OpenAI(base_url="http://127.0.0.1:8090/v1", api_key=run_token)
+    # Chat Completions on any route (translated on an Anthropic route).
+    chat = client.chat.completions.create(model="claude-opus-5-5",
+                                          messages=[{"role": "user", "content": "Hello"}])
+    # Responses: max_output_tokens is required when the token has an output cap; store is forced off.
+    resp = client.responses.create(model="gfr-critic", input="Review this diff", max_output_tokens=2000)
+    ```
+  </Tab>
+  <Tab value="GoFlow">
+    ```go
+    // Anthropic wire format; pkg/llm/anthropic's base URL includes /v1.
+    claude := anthropic.New(runToken,
+    	anthropic.WithBaseURL("http://127.0.0.1:8090/v1"),
+    	anthropic.WithModel("claude-opus-5-5"))
+
+    // OpenAI wire format, to any route.
+    gpt := openai.New(runToken,
+    	openai.WithBaseURL("http://127.0.0.1:8090/v1"),
+    	openai.WithModel("gfr-critic"))
+
+    agent := ai.NewToolLoopAgent(ai.ToolLoopConfig{Model: claude /* tools, instructions ... */})
+    ```
+  </Tab>
+</Tabs>
+
+## Laya decision service
+
+`pkg/factory/laya` answers the factory's small judgment calls (is this command risky, will this checkpoint change a screen, is this finding blocking) from a reviewed, versioned question catalogue. It advises; it never passes or fails a gate. A question acts only when it is `enabled` and its answer's confidence clears the question's threshold; otherwise the safe fallback applies, and an outage or a busy queue makes the loop stricter, never looser.
+
+### Backends
+
+There is no in-process ONNX runtime: Go has no pure-Go one, so running an exported model in process would mean cgo, a native `onnxruntime` library per platform and a port of the tokenizer. Everything around the forward pass is Go (rendering, calibration, thresholds, the stakes registry, routing, caching and logging), and the forward pass sits behind one interface:
+
+```go
+type Backend interface {
+	Runtime() string      // "rules", "model", ...
+	ModelVersion() string // pin what produced the answers
+	Predict(ctx context.Context, states []laya.State) ([]map[string]laya.Prediction, error)
+}
+```
+
+| Backend | Use |
+| --- | --- |
+| `NewRulesBackend()` | The default: deterministic, offline rules for the five starter questions. Conservative by design: rules reach the 0.9 tier only in the safe direction (for example `risky` for `curl … \| sh`), never for an answer that skips a check. Add rules with `Register(question, fn)` |
+| `&ModelBackend{LLM, Model}` | Any `core.ToolLLM` with strict JSON output: a `pkg/gateway` model, or a local model through `pkg/llm/openai` |
+| Your own | An ONNX export through cgo, a Python sidecar over HTTP: implement `Backend` |
+
+Plug in a local model with an OpenAI-compatible endpoint (Ollama, llama.cpp server, vLLM):
+
+```go
+llm := openai.New("ollama",
+	openai.WithBaseURL("http://127.0.0.1:11434/v1"),
+	openai.WithModel("qwen3:8b"))
+svc := laya.New(laya.Config{
+	Catalogue: catalogue,
+	Backend:   &laya.ModelBackend{LLM: llm, Model: "ollama/qwen3:8b"},
+	Cache:     laya.NewCache(10000, 24*time.Hour),
+	Log:       laya.NewJSONLLog("/var/lib/goflow/laya/decisions.jsonl"),
+})
+```
+
+<Callout type="warn" title="Self-reported probabilities">
+  A language model's probabilities are its own estimate, not a calibrated classifier head. Fit a per-question temperature (`Config.Calibration`) and check acceptance on the labelled sets before you enable a question on a model backend.
+</Callout>
+
+### API
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /v1/decide` | One state: `{area, group, inputs, context}`. Every question of the group is answered |
+| `POST /v1/decide/batch` | `{area, group, states: [{inputs, context}]}`, one backend call. Answers `{responses: [...]}` in order, each with its own `batch_id` |
+| `GET /v1/catalogue` | Areas, versions, questions, options, thresholds, `enabled` flags and fallbacks |
+| `GET /v1/version` | `model_version`, `runtime`, `question_set_version` |
+| `GET /healthz` | Model and catalogue loaded, runtime, parity |
+
+```json
+{
+  "batch_id": "…", "model_version": "goflow-laya-rules/1", "runtime": "rules",
+  "question_set_version": "sandbox@1 (ccca318d5947)", "latency_ms": 0, "usage": { "input_tokens": 14 },
+  "answers": {
+    "command_risky": {
+      "type": "noul", "p_true": 0.97, "answer": "risky", "confidence": 0.97,
+      "threshold": { "risky": 0.9, "safe": 0.95 }, "routed_to": "act", "effective": "risky",
+      "decision_id": "…", "enabled": true
+    }
+  }
+}
+```
+
+`routed_to` is `act`, `fallback` or `human`. `error` is `model_not_loaded` (no prediction), `engine_error`, `busy` (the queue wait passed) or `parity_failed`.
+
+### The catalogue
+
+One file per area (`factory/laya/questions/<area>.yaml`, the `laya-question.schema.json` shape): batch groups with a state template, input rules and a token budget, and questions with labels or criteria, thresholds, a fallback and a labelled set. The embedded starter catalogue (`laya.Starter()`) has five questions: `command_risky`, `changes_screen`, `checkpoint_difficulty`, `file_relevant` and `finding_severity`. Every one starts `enabled: false`.
+
+Loading enforces the stakes registry, which is Go code (`laya.DefaultStakes()`), not YAML, so a change cannot edit the rule that guards it: only advisory answers may act under 0.9, starter questions keep their safe fallbacks, and `min_labelled` cannot go under the floors. Inputs are filtered and truncated in code, free text is folded onto one line so a value cannot forge another field, and predictions are cached by question and input hash.
+
+```bash
+goflow-laya -addr 127.0.0.1:7801 -catalogue factory/laya -spool /var/lib/goflow/laya/decisions.jsonl
+goflow-laya -backend model -base-url http://127.0.0.1:11434/v1 -model qwen3:8b
+```
+
+## Document extraction
+
+`pkg/factory/extract` turns one uploaded document into text and a section index with character offsets. No network code, no model. Run it in a sandbox, as `extract_document` jobs do.
+
+```go
+res := extract.Extract(ctx, "spec.docx", data, extract.DefaultLimits())
+switch res.Status {
+case extract.StatusOK:
+	for _, s := range res.Sections {
+		fmt.Println(s.Kind, s.Title, res.Text[s.Start:s.End]) // byte offsets; CharStart/CharEnd are code points
+	}
+case extract.StatusNoTextLayer: // a scanned or image-only PDF: no OCR is attempted
+case extract.StatusUnsupported, extract.StatusFailed:
+	log.Println(res.Error)
+}
+```
+
+| Format | How | Sections |
+| --- | --- | --- |
+| CSV, TSV | `encoding/csv`, cells joined by tabs | One table |
+| DOCX | `archive/zip` + `encoding/xml`: paragraphs, runs, tables; field instructions skipped | Heading styles (`Heading1`…, `Title`, custom styles named "heading N") |
+| XLSX | Shared strings, inline strings, booleans, sparse columns; external links never followed | One per sheet |
+| PDF | Object scan, object streams, FlateDecode / ASCIIHex / ASCII85 / RunLength, `Tj` `TJ` `'` `"`, form XObjects, ToUnicode CMaps, WinAnsi / MacRoman / Standard / Differences | One per page |
+| TXT, Markdown | As is; Markdown headings outside code fences | Headings |
+
+| Limit | Default |
+| --- | --- |
+| Input size | 25 MiB |
+| Pages (PDF) or sheets (XLSX) | 2,000 |
+| Text kept | 2 MiB (cut at a rune boundary, `Truncated` set) |
+| Time | 30 s |
+| Zip entries / uncompressed total / per-entry ratio | 2,000 / 100 MiB / 200, checked on the declared sizes and again on the bytes actually inflated |
+| One decoded PDF stream | 64 MiB |
+
+The extension and the leading bytes must agree. Encrypted PDFs, OLE files (legacy `.doc`/`.xls`, encrypted Office files) and LZW or image-only streams are reported honestly as unsupported or as having no text layer. Go cannot cap one call's heap, so `MaxMemoryBytes` (512 MiB) documents the cgroup limit to set on the sandbox; the other limits bound every allocation the package makes. Each parser has a fuzz test (`go test -fuzz FuzzPDF ./pkg/factory/extract`).
+
+## QA recorder
+
+`pkg/factory/recorder` drives the app under test in Chrome through `chromedp` and records acceptance evidence: one **captioned screenshot per criterion** (the caption is drawn on the page), the walkthrough as **screencast frames** with an index, **console** messages and uncaught exceptions, **network** traffic as HAR 1.2 JSON (credential headers redacted), and a **summary**.
+
+```text
+criterion A-001 "Given a user, when they sign in, then the dashboard greets them"
+base http://127.0.0.1:3000
+navigate /login
+fill #email ada@example.com
+fill #password "correct horse"
+click "button[type=submit]"
+wait #dashboard
+assert_text h1 "Welcome, Ada" @A-001
+screenshot A-002 "Settings link is visible"
+```
+
+```go
+plan, err := recorder.ParseScript(script) // or recorder.ParsePlan(jsonOrYAML)
+summary, err := recorder.Run(ctx, plan, recorder.Options{OutDir: "evidence"})
+fmt.Println(summary.Passed) // every step passed and every criterion captured
+```
+
+Actions are `navigate`, `click`, `fill`, `wait` (a selector or a duration), `assert_text` (polls until the element contains the text) and `screenshot`. A trailing `@ID` on any step captures that criterion after the step passes. The run stops at the first failing step, saves a failure screenshot, and marks later steps skipped and their criteria missing.
+
+```text
+evidence/
+  summary.json                 steps, criteria, counts, passed
+  screenshots/A-001.png        one per criterion, captioned
+  screenshots/failure-step-4.png
+  screencast/frame-000001.jpg  … and screencast/index.json (file, time, step)
+  console.json
+  network.har.json
+```
+
+The screencast is kept as frames, not encoded: run `ffmpeg` over `screencast/` when a video file is needed. The `Assembler` (the pure part that turns events into evidence) is unit-tested without a browser; the Chrome integration test runs with `GOFLOW_TEST_CHROME=1 go test ./pkg/factory/recorder`.
+
+## Not built yet
+
+<Callout type="info" title="Roadmap">
+  **Gateway:** EdDSA run tokens bound to the egress certificate (run tokens are HMAC today; bind with a network boundary), the context ceiling and the 20,000-token handoff reserve, `max_tokens` clamping near a budget's end, rate-limit header tracking and headroom-based dispatch, Message Batches, route canaries and usage reconciliation, and a native Responses upstream for translated calls (they go through Chat Completions via `pkg/llm/openai`). Translated calls to Anthropic and Gemini routes record the provider-neutral request in the transcript, because those `pkg/llm` clients do not expose their wire body; their usage has no cache split, so all input is charged as uncached. **Laya:** an in-process ONNX runtime and the parity, tune and evaluate tools. **Recorder:** MP4 encoding.
+</Callout>
+
+<Cards>
+  <Card title="Factory components" href="/docs/guide/factory-components" description="Every factory component, its package and its status." />
+  <Card title="AI Gateway" href="/docs/guide/gateway" description="pkg/gateway: routing, failover and provider stats." />
+  <Card title="Sandbox" href="/docs/guide/sandbox" description="Where the agents that call the gateway run." />
+  <Card title="Tracing" href="/docs/guide/tracing" description="Read the llm spans the gateway records." />
+</Cards>

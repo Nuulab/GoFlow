@@ -1,0 +1,16 @@
+---
+title: API Explorer
+description: Browse, edit and send every GoFlow REST request, with cURL, TypeScript and CLI equivalents.
+icon: Telescope
+full: true
+---
+
+Pick an endpoint on the left, edit path params or the JSON body, then **Send request**. Snippets on the left update as you type, so you can paste the exact call into a terminal or your app.
+
+<ApiExplorer />
+
+## Tips
+
+- Streaming endpoints (`ai.stream`, `agents.stream`, `workflows.stream`) render each SSE `data:` frame as it arrives. Press **Stop** to abort the request.
+- Responses in mock mode come from the same catalog that powers the [REST reference](/docs/api/rest).
+- Getting `Network error` in live mode? Check the server is running, that the URL has no trailing path, and that `allowed_origins` includes this site.

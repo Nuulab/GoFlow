@@ -1,0 +1,16 @@
+{
+  "title": "Playground",
+  "description": "Interactive builders and live API explorer",
+  "icon": "FlaskConical",
+  "root": true,
+  "pages": [
+    "index",
+    "api-explorer",
+    "chat",
+    "agent-builder",
+    "workflow-builder",
+    "gateway-simulator",
+    "sdk-generator",
+    "cron"
+  ]
+}

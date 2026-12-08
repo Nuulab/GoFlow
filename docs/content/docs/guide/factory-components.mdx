@@ -1,0 +1,63 @@
+---
+title: Factory components
+description: Every GoFlow Factory component, what it does, the package and binary that ship it, and its status.
+icon: Map
+---
+
+GoFlow Factory is built from independently importable Go packages. Take one piece (say, the receipt signer or the egress proxy) into your own system, or run the whole factory with `goflow factory init`. See the [Factory playbook](/docs/guide/factory) for how the pieces fit, and `goflow factory components` for the same list in the terminal.
+
+<Callout type="info" title="Status legend">
+  **Ready**: implemented and tested; each package's docs page lists what is not built yet. **Reuses GoFlow**: an existing GoFlow package covers it.
+</Callout>
+
+## Control plane
+
+| Component | Package (binary) | What it does | Status |
+| --- | --- | --- | --- |
+| Factory API | `pkg/factory`, mounted at `/api/factory` by `pkg/api` (`goflow-server`) | REST writes and reads, SSE, projects, work orders, missions, approvals and receipts | Ready |
+| Mission engine | `pkg/factory` on `pkg/workflow` | Runs plan → implement → validate → critic → QA → merge, with retries, budgets and escalation | Ready |
+| Identity | `pkg/factory/identity` | People sign-in (OIDC + PKCE), personal access tokens and service accounts | Ready |
+| Stores | `factory.NewFileStore`, the memory store, `pkg/factory/pgstore` | Factory state on disk, in memory or on PostgreSQL through pgx (migrations under an advisory lock, optimistic versions, row-locked updates) | Ready |
+| Job queue | `pkg/queue`, `pkg/queue/pgqueue` | Redis/Dragonfly and memory queues, plus PostgreSQL with `SKIP LOCKED` claims, fenced leases, heartbeats, idempotent enqueue and dead letters | Ready |
+| Policy | `pkg/factory/policy` | Pure, table-tested permit rules, the merge permit (`MergePermit`), tighten-only overlays and `rules_hash` | Ready |
+| Receipt signer | `pkg/factory/receipt` | Canonical JSON, a domain tag, Ed25519 sign and verify in a fixed order | Ready |
+| Audit chain | `pkg/factory/audit` | Hash-chained events in memory or file sinks, chain verification, Ed25519-signed checkpoints | Ready |
+| Integrations | `pkg/factory/integrations/{github,tracker,jira,linear,notify}` | GitHub App auth, pull requests, head-pinned merges, receipt check runs, rulesets and signed webhooks; idempotent Jira and Linear sync; SMTP, Slack and Teams notifications | Ready |
+| MCP gatekeeper | `pkg/factory/gatekeeper` on `pkg/mcp` and `pkg/mcp/toolhub` | The one MCP server agents get: hire tokens, single-use HMAC permits, one audit event per call | Ready |
+| Model gateway | `pkg/factory/modelgw` on `pkg/gateway` (`goflow-modelgw`) | Holds provider keys outside every sandbox; HMAC run tokens, weighted-token budgets on a chain, per-team/route/token concurrency, byte-exact passthrough, transcripts | Ready |
+| Provider adapters | `pkg/llm/{anthropic,openai,gemini}`, `pkg/gateway` | One LLM interface with routing and fallbacks | Reuses GoFlow |
+| Secret store | `pkg/factory/secrets` | Environment, AES-GCM file, Vault KV v2 and exec-helper backends, with a cache | Ready |
+| Internal CA | `pkg/factory/ca` | Purpose-bound runner and service certificates with `crypto/x509`, CRLs, mTLS configs | Ready |
+| Deploy targets | `pkg/factory/deploy` | Status and served revision from HTTP, Kubernetes, Fly and Railway targets; read-only at the transport | Ready |
+| Object storage | `pkg/factory/blob` | Logs, evidence and uploads on the filesystem (signed URLs) or S3-compatible storage (SigV4) | Ready |
+| Sentinel | `pkg/factory/sentinel` (`goflow-sentinel`) | The outside watchdog: six rules, two-tick confirmation, cooldown, shadow mode | Ready |
+| CLI | `cmd/goflow` (`goflow factory …`) | Components, init, projects, work orders, missions, approvals and receipts | Ready |
+| Tracing | `pkg/trace` | Span tree across HTTP, jobs, workflows, agents, tools and every LLM attempt; JSONL persistence, OTLP/HTTP export, W3C `traceparent` | Ready |
+
+## Runner plane
+
+| Component | Package (binary) | What it does | Status |
+| --- | --- | --- | --- |
+| Runner | `pkg/factory/runner` (`goflow-runner`) | Claims jobs, builds sandbox specs, runs the agent host, gates pushes, renews fenced leases, stores evidence in `blob` | Ready |
+| Sandbox driver | `pkg/factory/sandbox` (`goflow-sandboxd`) | Hardened Docker sandboxes over the Engine API in pure Go, spec validation, post-create verification; E2B and in-memory providers | Ready |
+| Agent host | `pkg/factory/agenthost` (`goflow-agent-host`) | The agent session inside every sandbox, on `pkg/ai` tool loops and the `pkg/mcp` client; relays the run token, renews the MCP token, refuses to start without a route | Ready |
+| Hooks | `pkg/factory/hooks` | Command screen, destructive-command and path guards, grant guard, stop gate, handoff | Ready |
+| Deterministic gate | `pkg/factory/gate` | Runs the `static`, `unit`, `bites` and `e2e` stages per Go, Node or Python profile; Go mutation testing for `bites`; signed results | Ready |
+| Egress proxy | `pkg/factory/egress` (`goflow-egress`) | `net/http` CONNECT proxy with per-sandbox SNI allow-lists, private-address refusal after DNS, a report mode and mTLS service listeners | Ready |
+| Laya | `pkg/factory/laya` (`goflow-laya`) | Local decision service (`/v1/decide`, `/v1/catalogue`) on rules or a gateway-backed model | Ready |
+| Document extraction | `pkg/factory/extract` | Pure-Go PDF, DOCX, XLSX and CSV to text, with limits on size, pages and time; fuzzed | Ready |
+| QA recorder | `pkg/factory/recorder` | Browser evidence with chromedp: captioned screenshots, console output, a redacted HAR, frames | Ready |
+| Previews | `pkg/factory/preview` | A Compose stack per mission on demand, with a TTL, holds and sweeps | Ready |
+| Preview proxy | `pkg/factory/previewproxy` | `httputil.ReverseProxy` that trades a single-use ticket for a preview cookie | Ready |
+
+## Interface
+
+| Component | Package (binary) | What it does | Status |
+| --- | --- | --- | --- |
+| Console | `pkg/console`, built from `ui/` | The embedded React UI for the factory and operations, with password sessions from the environment and a CSP | Ready |
+| Desktop | `desktop/` (Wails, a separate Go module) | A desktop shell around the console UI: token in the OS keychain, API proxied in Go, native notifications | Ready |
+
+<Cards>
+  <Card title="Factory playbook" href="/docs/guide/factory" description="How the pieces fit, and three ways to adopt them." />
+  <Card title="Console" href="/docs/guide/console" description="The UI for the factory and operations." />
+</Cards>

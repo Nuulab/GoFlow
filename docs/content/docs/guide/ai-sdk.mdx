@@ -1,0 +1,383 @@
+---
+title: AI SDK
+description: Generate text and typed objects, stream output, run tool-calling loops and compute embeddings with the provider-agnostic pkg/ai package.
+icon: Sparkles
+---
+
+`pkg/ai` gives you Vercel AI SDK-style primitives in Go: `GenerateText`, `StreamText`, `GenerateObject`, `StreamObject`, `Embed` and a multi-step `ToolLoopAgent`. Every function takes a `core.LLM`, so the same code runs against OpenAI, Anthropic, Gemini or a [gateway-routed model](/docs/guide/gateway).
+
+## Quick start
+
+```bash
+go get github.com/nuulab/goflow
+export OPENAI_API_KEY=sk-...
+```
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nuulab/goflow/pkg/ai"
+	"github.com/nuulab/goflow/pkg/llm/openai"
+)
+
+func main() {
+	model := openai.New("", openai.WithModel("gpt-4o")) // "" reads OPENAI_API_KEY
+
+	res, err := ai.GenerateText(context.Background(), ai.GenerateTextRequest{
+		Model:  model,
+		System: "You are a concise assistant.",
+		Prompt: "Explain goroutines in one sentence.",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(res.Text)
+	fmt.Println("tokens:", res.Usage.TotalTokens)
+}
+```
+
+<ChatPlayground />
+
+## How it fits together
+
+Every call is built on one loop, `ToolLoopAgent`. `GenerateText` and `StreamText` both run it (`StreamText` in streaming mode), and `GenerateObject` / `StreamObject` add a JSON schema derived from a Go type.
+
+<Mermaid
+  chart={`flowchart LR
+  GT[GenerateText] --> TLA[ToolLoopAgent]
+  GO[GenerateObject] --> GT
+  ST[StreamText] --> TLA
+  SO[StreamObject] --> TLA
+  TLA --> IM{model capability}
+  IM -->|ToolStreamer, streaming| SWT[StreamWithTools]
+  IM -->|ToolLLM| GWT[GenerateWithTools]
+  IM -->|plain LLM| GC[GenerateChat / StreamChat, tools ignored]
+  SWT --> TR
+  GWT --> TR[tools.Registry.Execute]
+  TR --> TLA`}
+/>
+
+Models are any `core.LLM`. The built-in OpenAI, Anthropic and Gemini clients (and gateway-routed models) also implement `core.ToolLLM` (`GenerateWithTools`: native tool calling, structured output and token usage) and `core.ToolStreamer` (`StreamWithTools`: the same request streamed, with tool calls and usage in the final event). A plain `core.LLM` still works, but tools and usage are not passed through: the loop falls back to `GenerateChat` / `StreamChat` with the system prompt and message text only.
+
+## Generating text
+
+`GenerateTextRequest` accepts a `Prompt`, a `Messages` history, or both. When both are set, `Prompt` is appended to `Messages` as the last user turn.
+
+```go title="chat.go"
+res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{
+	Model:        model,
+	Instructions: "Answer as a Go expert.", // alias for System; Instructions wins if both are set
+	Messages: []core.ChatMessage{
+		{Role: core.RoleUser, Content: "What is a channel?"},
+		{Role: core.RoleAssistant, Content: "A typed conduit between goroutines."},
+		{Role: core.RoleUser, Content: "And a buffered one?"},
+	},
+	Options: []core.Option{core.WithTemperature(0.2), core.WithMaxTokens(300)},
+})
+```
+
+`res.Messages` contains the full history after the call (input plus assistant and tool messages), so you can append the next user turn and call again.
+
+## Structured output
+
+Derive a JSON Schema from a Go type and get a typed value back with `GenerateObject`:
+
+```go title="object.go"
+type Recipe struct {
+	Name        string   `json:"name" description:"Dish name"`
+	Difficulty  string   `json:"difficulty" enum:"easy,medium,hard"`
+	Ingredients []string `json:"ingredients"`
+	Notes       string   `json:"notes,omitempty"`
+}
+
+out, err := ai.GenerateObject(ctx, ai.GenerateObjectRequest[Recipe]{
+	Model:      model,
+	Prompt:     "A quick weeknight pasta.",
+	SchemaName: "recipe", // defaults to "output"
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(out.Object.Name, out.Object.Ingredients)
+```
+
+Schema rules (`BuildJSONSchema`):
+
+- Field names come from the `json` tag. Fields tagged `json:"-"` and unexported fields are skipped.
+- Fields without `omitempty` are listed in `required`.
+- `description:"…"` and `enum:"a,b,c"` tags are copied into the property.
+- Structs get `additionalProperties: false`; maps become `additionalProperties` of the element type; unknown kinds fall back to `string`.
+
+With `GenerateText`, set `Output` to pick a mode. The decoded value lands in `res.Output` (an `any`) and the raw JSON in `res.RawJSON`:
+
+| Constructor | Kind | `res.Output` |
+| --- | --- | --- |
+| `ai.Output.Text()` | `text` | the plain text (no JSON instruction or response format is added) |
+| `ai.Output.JSON()` | `json` | any JSON value (`response_format: json_object`) |
+| `ai.ObjectOutput[T](name...)` | `object` | `map[string]any` matching T's schema |
+| `ai.ArrayOutput[T](name...)` | `array` | `map[string]any` with an `elements` array |
+| `ai.ChoiceOutput("a", "b")` | `choice` | the chosen `string` |
+
+```go title="classify.go"
+res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{
+	Model:  model,
+	Prompt: "Ticket: 'I was charged twice this month.'",
+	Output: ai.ChoiceOutput("billing", "bug", "feature_request"),
+})
+label := res.Output.(string) // "billing"
+```
+
+Every structured `Output` (all kinds except `text`) also appends an instruction to the system prompt ("Respond ONLY with valid JSON…", including the schema when there is one), so providers without native schema support still produce parseable JSON.
+
+## Tool calling
+
+Register tools in a `tools.Registry`. With tools and no `MaxSteps`, the loop runs up to `ai.DefaultMaxToolSteps` (5) steps, so the model can read tool results and answer.
+
+```go title="tools.go"
+type WeatherIn struct {
+	City string `json:"city"`
+}
+
+weather := tools.NewTool("get_weather", "Get current weather for a city",
+	func(ctx context.Context, in WeatherIn) (map[string]any, error) {
+		return map[string]any{"city": in.City, "temp_c": 21, "sky": "clear"}, nil
+	})
+
+reg := tools.NewRegistry()
+_ = reg.Register(weather)
+
+res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{
+	Model:    model,
+	Prompt:   "Should I bring an umbrella in Lisbon today?",
+	Tools:    reg,
+	MaxSteps: 5,
+	OnStepFinish: func(s ai.StepResult) {
+		log.Printf("step %d: %d tool call(s), finish=%s", s.StepNumber, len(s.ToolCalls), s.FinishReason)
+	},
+})
+```
+
+The step limit (`req.EffectiveMaxSteps()`) follows one rule:
+
+| Request | Step limit |
+| --- | --- |
+| `MaxSteps > 0` | `MaxSteps` |
+| `MaxSteps == 0`, `StopWhen` set | `ai.DefaultMaxStopWhenSteps` (20) |
+| `MaxSteps == 0`, at least one tool in `Tools` | `ai.DefaultMaxToolSteps` (5) |
+| otherwise | 1 |
+
+The loop also ends as soon as a step makes no tool calls. An explicit `MaxSteps: 1` with tools still runs the requested tools but never calls the model again, so `res.Text` is empty and `res.StoppedBy` is `"stop_condition"`.
+
+The loop, step by step:
+
+<Steps>
+<Step>
+**Prepare.** If `PrepareStep` is set it can override the model, instructions, tool choice, message list or the active tool subset for this step.
+</Step>
+<Step>
+**Call the model.** Tool schemas from the registry are sent with `ToolChoice` and the response format.
+</Step>
+<Step>
+**Approve or execute.** Each call runs through `Registry.Execute`; errors become `"Error: …"` tool messages instead of failing the run. Calls that need approval are held back; the other calls of the same step still run, and the loop then stops with `StoppedBy: "approval"`.
+</Step>
+<Step>
+**Stop or continue.** The loop ends with `"completed"` when the model makes no tool calls, or `"stop_condition"` when any `StopWhen` predicate returns true.
+</Step>
+</Steps>
+
+Tool selection is controlled with `core.ToolChoice`:
+
+```go
+ToolChoice: &core.ToolChoice{Type: core.ToolChoiceSpecific, ToolName: "get_weather"},
+```
+
+How each provider maps the shared request:
+
+| | OpenAI | Anthropic | Gemini |
+| --- | --- | --- | --- |
+| `auto` / `required` | `auto` / `required` | `auto` / `any` ¹ | `AUTO` / `ANY` |
+| `none` | `none` | `none` | `NONE` |
+| `tool` | `function` by name | `tool` by name ¹ | `ANY` + `allowedFunctionNames` |
+| Structured output | `response_format` (`json_schema`, strict) | `output_config.format` (`json_schema`); forced output tool on models without it | `responseMimeType: application/json` + sanitized `responseSchema` |
+| Tool call IDs | from API | from API | from API, else a unique `gemini_call_…` ID |
+| Default max tokens | provider default | 16000 | provider default |
+
+¹ Claude 5-generation, Fable and Mythos models reject forced tool choice, so `required` / `tool` are sent as `auto` plus a system-prompt instruction naming the tool. `tool_choice` is only sent when the step has tools.
+
+## Agents with stop conditions and approvals
+
+Use `ToolLoopAgent` directly for a reusable agent, custom stop conditions and human-in-the-loop approvals.
+
+```go title="agent.go"
+agent := ai.NewToolLoopAgent(ai.ToolLoopConfig{
+	Model:        model,
+	Instructions: "You manage files in the sandbox.",
+	Tools:        reg,
+	StopWhen: []ai.StopCondition{
+		ai.StepCountIs(8),
+		ai.HasToolCall("finish"),
+	},
+}).RequireApproval("delete_file")
+
+res, err := agent.Generate(ctx, "Remove the stale build artifacts.")
+if err != nil {
+	log.Fatal(err)
+}
+
+if res.StoppedBy == "approval" {
+	decisions := map[string]bool{}
+	for _, p := range res.PendingApprovals {
+		decisions[p.ToolCall.ID] = askHuman(p.ToolCall) // key by call ID or tool name
+	}
+	res, err = agent.ApproveAndResume(ctx, res, decisions)
+}
+fmt.Println(res.Text)
+```
+
+`RequireApproval(name)` always asks; pass an `ApprovalFunc` to decide per call:
+
+```go
+agent.RequireApproval("transfer", func(ctx context.Context, tool string, args json.RawMessage) bool {
+	var in struct{ Amount float64 `json:"amount"` }
+	_ = json.Unmarshal(args, &in)
+	return in.Amount > 1000
+})
+```
+
+`decisions` is looked up by call ID first, then by tool name. Approved calls run; denied calls are answered with `Tool execution '<name>' was denied by human reviewer.` Any other call of the paused step that still has no tool message is executed, so every tool call is answered before the model runs again (OpenAI rejects a history with unanswered calls). The resumed result keeps the earlier steps, tool calls, tool results and usage.
+
+Approvals work the same when streaming: `agent.Stream` / `agent.StreamMessages` emit a `tool-approval-request` part and finish with `StoppedBy: "approval"`, and `agent.StreamApproveAndResume(ctx, final.AsToolLoopResult(), decisions)` continues as a new stream. `GenerateTextRequest.NeedsApproval` gates tools for `GenerateText` / `StreamText` too.
+
+<Callout type="info">
+`StopWhen` set on `NewToolLoopAgent` replaces the default `StepCountIs(20)`. Always include a step bound.
+</Callout>
+
+## Streaming
+
+`StreamText` returns three channels plus `Wait()` for the aggregated result. The channels are independent views of one stream: read any of them, all of them, or none.
+
+```go title="stream.go"
+s, err := ai.StreamText(ctx, ai.GenerateTextRequest{
+	Model:  model,
+	Prompt: "Write a haiku about Go.",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+defer s.Close() // cancels generation if still running and frees unread buffers
+
+for chunk := range s.TextStream {
+	fmt.Print(chunk)
+}
+final, err := s.Wait()
+```
+
+The producer never waits for a reader. Parts nobody has read yet are buffered in memory, and `Wait()` returns as soon as generation ends. Unread channels are released when the context is cancelled or `Close()` is called; with a context that is never cancelled, call `Close()` when you are done.
+
+`StreamText` runs the same loop as `GenerateText`, with the same step limit. Each step streams text deltas as they arrive:
+
+- From `StreamWithTools` when the model implements `core.ToolStreamer` (all built-in providers and gateway models), with token usage.
+- From `StreamChat` when the model is a plain `core.LLM` and the step has no tools (no usage).
+- Otherwise the step's text arrives as a single `text-delta`.
+
+With a structured `Output`, an `object-delta` is emitted whenever the step's accumulated text becomes a new valid JSON value.
+
+| `FullStream` part | Fields |
+| --- | --- |
+| `text-delta` | `Text` |
+| `object-delta` | `Object` |
+| `tool-call` | `ToolCall`, before the tool runs |
+| `tool-result` | `ToolResult`, `ToolName` |
+| `tool-approval-request` | `ToolCall`, `Approval` |
+| `step-finish` | `Step`, `FinishReason`, `Usage` (of the step) |
+| `finish` | `FinishReason`, `StoppedBy`, `Usage` (total) |
+| `error` | `Error` |
+
+For typed objects, `StreamObject[T]` yields each decodable partial on `PartialStream` and the validated value from `Wait()` (reading `PartialStream` is optional):
+
+```go
+so, _ := ai.StreamObject(ctx, ai.GenerateObjectRequest[Recipe]{Model: model, Prompt: "Pancakes"})
+for partial := range so.PartialStream {
+	fmt.Printf("%+v\n", partial)
+}
+obj, err := so.Wait()
+```
+
+## Embeddings
+
+`Embed` embeds one query and `EmbedMany` a batch of documents with any `core.Embedder`. When the embedder also implements `core.UsageEmbedder` (the built-in clients and gateway models do), the results carry `Usage`, `Model` and `Provider`. `CosineSimilarity` returns a value in [-1, 1], or 0 for empty or mismatched vectors.
+
+```go title="search.go"
+docs, _ := ai.EmbedMany(ctx, ai.EmbedManyRequest{
+	Model:  embedder,
+	Values: []string{"Go channels", "Rust ownership", "Python decorators"},
+})
+q, _ := ai.Embed(ctx, ai.EmbedRequest{Model: embedder, Value: "concurrency in Go"})
+
+for i, v := range docs.Embeddings {
+	fmt.Printf("%-20s %.3f\n", docs.Values[i], ai.CosineSimilarity(q.Embedding, v))
+}
+```
+
+| Embedder | Default model | Notes |
+| --- | --- | --- |
+| `openai.New(key)` | `text-embedding-3-small` | `POST /v1/embeddings`, batches of 2048, reports usage. `openai.WithEmbeddingModel(...)` to change. |
+| `gemini.New(key)` | `gemini-embedding-001` | `embedContent` / `batchEmbedContents` (batches of 100). Queries use `RETRIEVAL_QUERY`, documents `RETRIEVAL_DOCUMENT`. `gemini.WithEmbeddingModel(...)` to change. |
+| `gw.EmbeddingModel("openai/text-embedding-3-small")` | per provider | Failover across embedding-capable providers. `""` or `"default"` uses each provider's default. |
+
+Anthropic has no embeddings API, so `anthropic.Client` does not implement `core.Embedder`.
+
+## Configuration
+
+| Setting | Where | Default |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | `openai.New("")` | model `gpt-4o` |
+| `ANTHROPIC_API_KEY` | `anthropic.New("")` | model `claude-sonnet-5-5` |
+| `GEMINI_API_KEY`, then `GOOGLE_API_KEY` | `gemini.New("")` | model `gemini-3-flash-preview` |
+| `GOFLOW_LLM_PROVIDER`, `GOFLOW_LLM_MODEL` | `goflow` server default model | first provider with a key set |
+| `MaxSteps` | `GenerateTextRequest` | 5 with tools, 20 with `StopWhen`, else 1 |
+| `StopWhen` | `ToolLoopConfig` | `StepCountIs(20)` |
+| Call options | `core.WithTemperature`, `WithMaxTokens`, `WithTopP`, `WithStopSequences` | provider defaults |
+
+## Over HTTP and from JS
+
+The GoFlow server exposes the same primitives:
+
+| Endpoint | Go function | JS SDK |
+| --- | --- | --- |
+| `POST /api/ai/generate` | `ai.GenerateText` | `client.ai.generateText()`, `client.ai.generateObject()` |
+| `POST /api/ai/stream` (SSE) | `ai.StreamText` | `client.ai.streamText()` |
+| `POST /api/ai/embed` | `ai.Embed` / `ai.EmbedMany` | `client.ai.embed()`, `client.ai.embedMany()` |
+
+Requests use snake_case fields (`prompt`, `messages`, `tools`, `tool_choice`, `output`, `max_steps`, `model`, `gateway`). `tools` is a list of tool **names** resolved from the server's registry. When `model` or `gateway` routing is set the call goes through the [AI Gateway](/docs/guide/gateway); otherwise the server's default LLM is used. `/api/ai/embed` needs an embedding-capable model: the OpenAI and Gemini clients and gateway-routed models implement `core.Embedder`.
+
+```ts title="app.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({ baseUrl: 'http://localhost:8080' });
+
+const { text } = await client.ai.generateText({ prompt: 'Hello!', model: 'openai/gpt-4o' });
+
+for await (const part of client.ai.streamText({ prompt: 'Tell me a story' })) {
+  if (part.type === 'text-delta') process.stdout.write(part.text ?? '');
+}
+```
+
+<ApiPlayground endpoint="ai.generate" />
+
+The SSE stream sends one `data: {"type": …}` event per stream part and finishes with a `{"type":"result","text":…,"output":…,"usage":…}` event. Step and part payloads use snake_case keys (`step_number`, `tool_calls`, `finish_reason`, …). See the [REST reference](/docs/api/rest) and the [JS SDK AI guide](/docs/sdk/ai).
+
+## Related
+
+<Cards>
+  <Card title="pkg/ai reference" href="/docs/api/ai" description="Every type, function and constant." />
+  <Card title="AI Gateway" href="/docs/guide/gateway" description="Route provider/model specs with fallbacks." />
+  <Card title="Tools" href="/docs/guide/tools" description="Build typed tools for the tool loop." />
+  <Card title="LLM providers" href="/docs/guide/llms" description="Configure OpenAI, Anthropic and Gemini." />
+</Cards>

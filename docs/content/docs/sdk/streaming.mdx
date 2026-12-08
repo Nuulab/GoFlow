@@ -1,0 +1,281 @@
+---
+title: Streaming
+description: Consume agent, AI, and workflow Server-Sent Event streams as async iterators, with AbortSignal cancellation, error handling, and UI rendering patterns.
+icon: Radio
+---
+
+The SDK has three streaming methods. Each returns an `AsyncGenerator` over a Server-Sent Events (SSE) response, so you read it with `for await`.
+
+| Method | HTTP | Yields | Best for |
+| --- | --- | --- | --- |
+| `client.ai.streamText(request, { signal })` | `POST /api/ai/stream` | `AIStreamPart` | Token-by-token model output, partial objects |
+| `client.agent(id).runStream(task, { signal })` | `POST /api/agents/:id/stream` | `string` | Agent output without holding a request open for JSON |
+| `client.workflow(runId).stream<T>({ signal })` | `GET /api/workflows/:id/stream` | `WorkflowStreamChunk<T>` | Progress chunks written by workflow steps |
+
+`ChatSession` from [UI stores](/docs/sdk/ui) is built on the first two and handles state, cancellation, and errors for you.
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant App
+  participant SDK as GoFlowClient
+  participant S as GoFlow server
+  App->>SDK: for await (part of ai.streamText(req))
+  SDK->>S: POST /api/ai/stream (fetch, signal)
+  S-->>SDK: data: {"type":"text-delta","text":"Hel"}
+  SDK-->>App: part
+  S-->>SDK: data: {"type":"text-delta","text":"lo"}
+  SDK-->>App: part
+  S-->>SDK: data: {"type":"finish"}
+  S-->>SDK: data: {"type":"result","text":"Hello",...}
+  SDK-->>App: part
+  S-->>SDK: (connection closes)
+  SDK-->>App: loop ends`}
+/>
+
+## Wire format
+
+Each event is a single `data: <json>` line followed by a blank line. The SDK's parser:
+
+- buffers across network chunks and splits on newlines,
+- ignores lines that don't start with `data: `, so comments, `event:`, `id:`, and `retry:` fields are skipped,
+- skips empty payloads and the `[DONE]` sentinel,
+- calls `JSON.parse` on every other payload, so a malformed line throws a `SyntaxError` and ends the iteration.
+
+The request is sent lazily. Calling `streamText(...)` only creates the generator, and `fetch` runs on the first `next()`, which is when your `for await` loop starts. HTTP errors (4xx/5xx) therefore surface as a rejection from the loop, not from the call.
+
+## ai.streamText
+
+```ts title="stream-text.ts"
+let text = '';
+for await (const part of client.ai.streamText({
+  model: 'openai/gpt-4o',
+  prompt: 'Write a limerick about retries.',
+})) {
+  switch (part.type) {
+    case 'text-delta':
+      text += part.text ?? '';
+      break;
+    case 'object-delta':
+      console.log('partial object', part.object);
+      break;
+    case 'step-finish':
+      console.log('step done', part.step);
+      break;
+    case 'result':
+      console.log('final', part.text, part.output, part.usage);
+      break;
+  }
+}
+```
+
+### Parts
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `text-delta` | `text` | Each text chunk |
+| `object-delta` | `object` | Accumulated text parsed as valid JSON (requests with `output`) |
+| `step-finish` | `step` | End of each model/tool step in multi-step runs |
+| `finish` | none | Model output is complete |
+| `result` | `text`, `output`, `usage` | Last part. Aggregated final result, sent only on success |
+| `error` | `error` | Never yielded. The SDK throws a `GoFlowError` with `code: 'stream_error'` instead |
+
+`AIStreamPart.type` also lists `tool-call` and `tool-result`, and allows any string for forward compatibility. The current server does not emit those two. Read tool activity from `step-finish` parts or from `generateText`'s `tool_calls` and `tool_results`.
+
+<Callout type="info">
+  **Token granularity depends on the request.** Single-step requests (no resolvable `tools` and `max_steps` of 1 or unset) stream provider tokens as many `text-delta` parts. Multi-step requests (with `tools` or `max_steps > 1`) run the full tool loop first, emitting `step-finish` per step, and then send the whole answer as **one** `text-delta`. In the single-step path `result.usage` is currently empty.
+</Callout>
+
+If a runtime returns a response without a readable body, `streamText` falls back to `generateText` and yields one `text-delta` followed by a `result`.
+
+<ApiPlayground endpoint="ai.stream" />
+
+## agent(id).runStream
+
+```ts
+for await (const chunk of client.agent('researcher').runStream('Compare Redis and Dragonfly')) {
+  process.stdout.write(chunk);
+}
+```
+
+The generator yields the `content` string of each event. Events with no `content`, such as the trailing `done` event, are skipped. An `error` event is thrown.
+
+<Callout type="warn">
+  The current server runs the agent to completion and then emits the full output as a single chunk. Progress is not streamed over this connection. For live progress, combine it with WebSocket hooks such as `agent.onStep(...)` and `agent.onToolCall(...)` (see [Agents](/docs/sdk/platform#agents)). The server rejects a stream with `409 agent is already running` while the agent is busy, and applies the server's `default_timeout`. `runStream` has no timeout parameter.
+</Callout>
+
+<ApiPlayground endpoint="agents.stream" />
+
+## workflow(id).stream
+
+Workflow steps emit chunks with `workflow.GetWritable(state).Write(stepName, data)` in Go. Clients read them by **run ID**, which is the `id` returned by `start()`:
+
+```ts title="watch-run.ts"
+interface Progress {
+  pct: number;
+  message: string;
+}
+
+const run = await client.workflow('nightly-import').start({ source: 's3://bucket/2026-12-07' });
+
+for await (const chunk of client.workflow(run.id).stream<Progress>()) {
+  console.log(`[${chunk.step_name}] ${chunk.data.pct}% ${chunk.data.message}`);
+}
+console.log('run finished');
+```
+
+<TypeTable
+  type={{
+    run_id: { type: 'string', description: 'Workflow run ID.', required: true },
+    step_name: { type: 'string', description: 'Step that wrote the chunk.' },
+    data: { type: 'T', description: 'Payload passed to Write. Typed by the generic parameter (a cast, not validated).', required: true },
+    timestamp: { type: 'string', description: 'ISO timestamp.', required: true },
+  }}
+/>
+
+Server behavior to plan for:
+
+- **Replay.** A new subscriber first receives chunks already written for the run. Up to 32 are buffered per subscriber, and older ones beyond that are dropped.
+- **Completion.** When the run finishes, the server drains the remaining chunks, sends `[DONE]`, and closes. Your loop then ends normally.
+- **5-minute cap.** The server closes any workflow stream after 5 minutes. Reconnect for longer runs. Replay means you will see earlier chunks again, so de-duplicate on `timestamp` and `step_name`.
+- **Unknown run IDs.** The server cannot tell an unknown ID from a pending run, so the stream stays open until the cap. Check `client.workflow(id).status()` first if the ID is untrusted.
+- **Slow consumers.** If you fall more than 32 chunks behind, new chunks are dropped rather than buffered.
+
+<ApiPlayground endpoint="workflows.stream" />
+
+## Cancellation
+
+Pass an `AbortSignal` to stop the HTTP request. The loop then rejects with an error whose `name` is `'AbortError'`:
+
+```ts title="cancel.ts"
+const controller = new AbortController();
+stopButton.onclick = () => controller.abort();
+
+try {
+  for await (const part of client.ai.streamText({ prompt: 'Very long answer…' }, { signal: controller.signal })) {
+    render(part);
+  }
+} catch (err) {
+  if ((err as Error).name === 'AbortError') {
+    // user cancelled; keep the partial output
+  } else {
+    throw err;
+  }
+}
+```
+
+Timeouts compose with `AbortSignal.timeout` and `AbortSignal.any`:
+
+```ts
+const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+for await (const chunk of client.agent('ops').runStream('Rotate the logs', { signal })) {
+  // ...
+}
+```
+
+Leaving the loop early with `break`, `return`, or `throw` closes the connection too. The SDK cancels the response body and aborts the request when iteration stops, so you do not need a signal for this:
+
+```ts
+for await (const part of client.ai.streamText(req)) {
+  if (part.type === 'text-delta' && part.text?.includes('STOP')) {
+    break; // cancels the body and aborts the HTTP request
+  }
+}
+```
+
+In a server route handler, forward the incoming request's signal (`request.signal` in Fetch-API frameworks) so a client disconnect cancels the upstream GoFlow call.
+
+## Errors
+
+| Failure | How it surfaces |
+| --- | --- |
+| Non-2xx response before streaming | The loop rejects with a `GoFlowError` carrying the HTTP `status` and the server's `error` message (or the text body, or `HTTP <status>`) |
+| `error` part (AI) or `error` event (agent) mid-stream | The loop rejects with a `GoFlowError` whose `code` is `'stream_error'` and whose `body` is the event. Earlier parts were already delivered |
+| Network drop mid-stream | The loop rejects with the runtime's fetch or stream error |
+| Abort | The loop rejects with `AbortError` |
+| Malformed SSE JSON | The loop rejects with `SyntaxError` |
+
+Always keep what you rendered before an error. Partial output is usually still useful to the user.
+
+## Patterns
+
+### Collect to a string
+
+```ts
+async function collectText(parts: AsyncIterable<AIStreamPart>): Promise<string> {
+  let out = '';
+  for await (const p of parts) if (p.type === 'text-delta' && p.text) out += p.text;
+  return out;
+}
+```
+
+### Convert to a ReadableStream
+
+Pull-based, so backpressure is preserved and cancelling the stream cancels the generator:
+
+```ts title="to-readable.ts"
+export function toReadableStream<T>(gen: AsyncGenerator<T, void, unknown>): ReadableStream<T> {
+  return new ReadableStream<T>({
+    async pull(controller) {
+      const { value, done } = await gen.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    async cancel() {
+      await gen.return(undefined);
+    },
+  });
+}
+```
+
+### Re-stream to a browser
+
+Re-emit parts as SSE from your own route. The frame format matches what the SDK parses, so a browser client with `baseUrl: ''` can read your route at the same path. See the [Remix / React Router example](/docs/sdk/frameworks#ui-frameworks).
+
+```ts
+const encoder = new TextEncoder();
+const body = new ReadableStream({
+  async start(controller) {
+    for await (const part of client.ai.streamText(request, { signal: req.signal })) {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(part)}\n\n`));
+    }
+    controller.close();
+  },
+});
+return new Response(body, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } });
+```
+
+### Node.js: pipe to stdout
+
+```ts
+for await (const chunk of client.agent('writer').runStream('Draft release notes')) {
+  if (!process.stdout.write(chunk)) await new Promise((r) => process.stdout.once('drain', r));
+}
+```
+
+## Backpressure and rendering
+
+- **Pull-based reads.** The SDK reads the response body only when your loop asks for the next part. If you `await` slow work inside the loop, TCP backpressure slows the server's writes for AI and agent streams. Workflow streams are the exception: they drop chunks for slow consumers (see above).
+- **Batch DOM updates.** Providers can emit dozens of deltas per second. Accumulate text in a variable and flush it to the UI once per animation frame instead of on every part:
+
+```ts title="raf-batching.ts"
+let buffer = '';
+let scheduled = false;
+
+for await (const part of client.ai.streamText(req, { signal })) {
+  if (part.type !== 'text-delta' || !part.text) continue;
+  buffer += part.text;
+  if (!scheduled) {
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      output.textContent = buffer;
+    });
+  }
+}
+output.textContent = buffer; // final flush
+```
+
+- **Parse markdown incrementally or late.** Re-parsing the whole message on every delta is O(n²). Render plain text while streaming and switch to formatted markdown on `result`, or use an incremental renderer.
+- **Partial objects.** `object-delta` carries the whole object parsed so far, not a patch, so replace your state rather than merging into it.
+- **Scroll anchoring.** Auto-scroll only when the user is already at the bottom, so you don't fight their scrolling while tokens arrive.
+- **Prefer `ChatSession` in UIs.** It applies these updates immutably, tracks `status` (`submitted`, `streaming`, `idle`, `error`), and wires `stop()` to an `AbortController`.

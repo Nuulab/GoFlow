@@ -13,22 +13,22 @@ import (
 
 // Workflow defines a multi-step job workflow.
 type Workflow struct {
-	ID          string
-	Name        string
-	Steps       []*WorkflowStep
-	OnError     WorkflowErrorHandler
-	OnComplete  func(ctx context.Context, results map[string]any)
-	client      *redis.Client
-	queue       Queue
+	ID         string
+	Name       string
+	Steps      []*WorkflowStep
+	OnError    WorkflowErrorHandler
+	OnComplete func(ctx context.Context, results map[string]any)
+	client     *redis.Client
+	queue      Queue
 }
 
 // WorkflowStep represents a single step in a workflow.
 type WorkflowStep struct {
-	Name        string
-	Handler     func(ctx context.Context, input any) (any, error)
-	Retry       int
-	Timeout     time.Duration
-	OnError     string // Step to go to on error (empty = fail workflow)
+	Name    string
+	Handler func(ctx context.Context, input any) (any, error)
+	Retry   int
+	Timeout time.Duration
+	OnError string // Step to go to on error (empty = fail workflow)
 }
 
 // WorkflowErrorHandler handles workflow errors.
@@ -102,13 +102,13 @@ func (wb *WorkflowBuilder) Build() *Workflow {
 
 // WorkflowState tracks workflow execution state.
 type WorkflowState struct {
-	WorkflowID   string           `json:"workflow_id"`
-	CurrentStep  int              `json:"current_step"`
-	Status       WorkflowStatus   `json:"status"`
-	Results      map[string]any   `json:"results"`
-	Errors       []string         `json:"errors"`
-	StartedAt    time.Time        `json:"started_at"`
-	CompletedAt  time.Time        `json:"completed_at,omitempty"`
+	WorkflowID  string         `json:"workflow_id"`
+	CurrentStep int            `json:"current_step"`
+	Status      WorkflowStatus `json:"status"`
+	Results     map[string]any `json:"results"`
+	Errors      []string       `json:"errors"`
+	StartedAt   time.Time      `json:"started_at"`
+	CompletedAt time.Time      `json:"completed_at,omitempty"`
 }
 
 // WorkflowStatus represents workflow execution status.
@@ -153,11 +153,11 @@ func (we *WorkflowEngine) Start(ctx context.Context, workflowName string, input 
 	we.mu.RLock()
 	workflow, ok := we.workflows[workflowName]
 	we.mu.RUnlock()
-	
+
 	if !ok {
 		return "", fmt.Errorf("workflow not found: %s", workflowName)
 	}
-	
+
 	// Create execution state
 	state := &WorkflowState{
 		WorkflowID:  workflow.ID,
@@ -167,14 +167,14 @@ func (we *WorkflowEngine) Start(ctx context.Context, workflowName string, input 
 		StartedAt:   time.Now(),
 	}
 	state.Results["_input"] = input
-	
+
 	if err := we.saveState(ctx, state); err != nil {
 		return "", err
 	}
-	
+
 	// Start execution
 	go we.execute(ctx, workflow, state)
-	
+
 	return workflow.ID, nil
 }
 
@@ -183,34 +183,34 @@ func (we *WorkflowEngine) execute(ctx context.Context, workflow *Workflow, state
 		state.CompletedAt = time.Now()
 		we.saveState(ctx, state)
 	}()
-	
+
 	input := state.Results["_input"]
-	
+
 	for i, step := range workflow.Steps {
 		state.CurrentStep = i
 		we.saveState(ctx, state)
-		
+
 		// Execute step with retries
 		var result any
 		var err error
-		
+
 		for attempt := 0; attempt <= step.Retry; attempt++ {
 			stepCtx, cancel := context.WithTimeout(ctx, step.Timeout)
 			result, err = step.Handler(stepCtx, input)
 			cancel()
-			
+
 			if err == nil {
 				break
 			}
-			
+
 			if attempt < step.Retry {
 				time.Sleep(time.Duration(attempt+1) * time.Second) // Backoff
 			}
 		}
-		
+
 		if err != nil {
 			state.Errors = append(state.Errors, fmt.Sprintf("%s: %v", step.Name, err))
-			
+
 			if workflow.OnError != nil {
 				if handlerErr := workflow.OnError(ctx, step.Name, err); handlerErr != nil {
 					state.Status = WorkflowFailed
@@ -218,17 +218,17 @@ func (we *WorkflowEngine) execute(ctx context.Context, workflow *Workflow, state
 				}
 				continue // Error was handled, continue
 			}
-			
+
 			state.Status = WorkflowFailed
 			return
 		}
-		
+
 		state.Results[step.Name] = result
 		input = result // Pass to next step
 	}
-	
+
 	state.Status = WorkflowCompleted
-	
+
 	if workflow.OnComplete != nil {
 		workflow.OnComplete(ctx, state.Results)
 	}
@@ -236,29 +236,29 @@ func (we *WorkflowEngine) execute(ctx context.Context, workflow *Workflow, state
 
 func (we *WorkflowEngine) saveState(ctx context.Context, state *WorkflowState) error {
 	key := fmt.Sprintf("goflow:workflow:%s", state.WorkflowID)
-	
+
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	
+
 	return we.client.Set(ctx, key, data, 7*24*time.Hour).Err()
 }
 
 // GetState retrieves workflow execution state.
 func (we *WorkflowEngine) GetState(ctx context.Context, workflowID string) (*WorkflowState, error) {
 	key := fmt.Sprintf("goflow:workflow:%s", workflowID)
-	
+
 	data, err := we.client.Get(ctx, key).Bytes()
 	if err != nil {
 		return nil, err
 	}
-	
+
 	var state WorkflowState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
-	
+
 	return &state, nil
 }
 
@@ -268,11 +268,11 @@ func (we *WorkflowEngine) Pause(ctx context.Context, workflowID string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	if state.Status != WorkflowRunning {
 		return fmt.Errorf("workflow is not running")
 	}
-	
+
 	state.Status = WorkflowPaused
 	return we.saveState(ctx, state)
 }
@@ -283,11 +283,11 @@ func (we *WorkflowEngine) Resume(ctx context.Context, workflowID string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	if state.Status != WorkflowPaused {
 		return fmt.Errorf("workflow is not paused")
 	}
-	
+
 	we.mu.RLock()
 	var workflow *Workflow
 	for _, w := range we.workflows {
@@ -297,14 +297,14 @@ func (we *WorkflowEngine) Resume(ctx context.Context, workflowID string) error {
 		}
 	}
 	we.mu.RUnlock()
-	
+
 	if workflow == nil {
 		return fmt.Errorf("workflow not found")
 	}
-	
+
 	state.Status = WorkflowRunning
 	go we.execute(context.Background(), workflow, state)
-	
+
 	return nil
 }
 
@@ -347,10 +347,10 @@ func (dw *DAGWorkflow) Edge(from, to string) *DAGWorkflow {
 func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, error) {
 	results := make(map[string]any)
 	results["_input"] = input
-	
+
 	completed := make(map[string]bool)
 	var mu sync.Mutex
-	
+
 	// Find nodes with no dependencies
 	var ready []string
 	for name := range dw.nodes {
@@ -358,21 +358,21 @@ func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, 
 			ready = append(ready, name)
 		}
 	}
-	
+
 	for len(completed) < len(dw.nodes) {
 		if len(ready) == 0 {
 			return results, fmt.Errorf("deadlock detected in DAG")
 		}
-		
+
 		// Execute ready nodes in parallel
 		var wg sync.WaitGroup
 		for _, name := range ready {
 			wg.Add(1)
 			go func(nodeName string) {
 				defer wg.Done()
-				
+
 				node := dw.nodes[nodeName]
-				
+
 				// Gather inputs from dependencies
 				inputs := make(map[string]any)
 				for _, dep := range dw.edges[nodeName] {
@@ -381,9 +381,9 @@ func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, 
 					mu.Unlock()
 				}
 				inputs["_input"] = input
-				
+
 				result, err := node.Handler(ctx, inputs)
-				
+
 				mu.Lock()
 				if err != nil {
 					results[nodeName] = fmt.Sprintf("error: %v", err)
@@ -395,14 +395,14 @@ func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, 
 			}(name)
 		}
 		wg.Wait()
-		
+
 		// Find newly ready nodes
 		ready = nil
 		for name := range dw.nodes {
 			if completed[name] {
 				continue
 			}
-			
+
 			allDepsComplete := true
 			for _, dep := range dw.edges[name] {
 				if !completed[dep] {
@@ -410,12 +410,12 @@ func (dw *DAGWorkflow) Execute(ctx context.Context, input any) (map[string]any, 
 					break
 				}
 			}
-			
+
 			if allDepsComplete {
 				ready = append(ready, name)
 			}
 		}
 	}
-	
+
 	return results, nil
 }

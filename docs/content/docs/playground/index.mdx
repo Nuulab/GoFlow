@@ -1,0 +1,39 @@
+---
+title: Playground
+description: Interactive builders, simulators and a live API console that run GoFlow logic in your browser.
+icon: FlaskConical
+---
+
+Learn GoFlow by poking at it. Every playground either runs a faithful port of the Go logic in your browser or talks to a real GoFlow server you point it at.
+
+<PlaygroundGrid />
+
+## Mock or live
+
+Networked playgrounds (API Explorer, AI Chat, Agent Builder) share one **Target** switch:
+
+- **Mock** returns example responses shaped exactly like the Go handlers. Nothing leaves your browser.
+- **Live server** sends real requests to the URL you enter. Start a server locally:
+
+```bash title="terminal"
+export OPENAI_API_KEY=sk-...
+go run ./cmd/server -port 8080
+```
+
+The server allows every origin by default (`settings.allowed_origins: ["*"]`), so the docs site can reach `localhost` directly. Your URL and API key are stored in this browser's `localStorage` only.
+
+<Callout type="warn" title="No server-side auth yet">
+  The GoFlow server does not validate API keys today: the SDK's `apiKey` is sent as a Bearer token but nothing checks it. Don't expose a live server to the internet without a proxy that authenticates requests. See [REST API › Authentication](/docs/api/rest).
+</Callout>
+
+## What's simulated
+
+| Playground | Runs in the browser | Calls the server |
+| --- | --- | --- |
+| API Explorer | Mock responses | Every endpoint in live mode |
+| AI Chat | Canned token stream | `POST /api/ai/stream` |
+| Agent Builder | Code generation | `POST /api/agents`, `POST /api/agents/:id/run` |
+| Workflow Builder | Retry, timeout, signal, approval and compensation semantics | — |
+| Gateway Simulator | `resolveTargets`, failover, cooldown and stats from `pkg/gateway` | — |
+| SDK Generator | Code generation | — |
+| Cron Lab | `ParseCron` and `Next` from `pkg/workflow/cron.go` | — |

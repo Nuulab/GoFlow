@@ -1,0 +1,39 @@
+---
+title: Gateway Simulator
+description: Watch the AI Gateway resolve candidates, fail over, cool down unhealthy providers and route by cost, latency or uptime.
+icon: Route
+full: true
+---
+
+The simulator runs the routing algorithm from `pkg/gateway` in your browser. Only the upstream call is simulated, using the latency and failure rate you set per provider.
+
+<GatewaySimulator />
+
+## Try this
+
+1. Set **google**'s failure rate to 100% and choose sort **cost**. Google is cheapest, so it's tried first, fails, and enters cooldown. The next requests skip it until the cooldown ends.
+2. Clear **Fallbacks** and **Only** to `openai`: one provider, no safety net. Raise its failure rate to see `gateway: all providers failed`.
+3. Register **vercel**: every `provider/model` spec also gets a Vercel AI Gateway proxy target.
+4. Turn on **BYOK** for a provider: the customer key is tried first, then the platform key if **BYOK fallback** is on.
+
+## Algorithm
+
+<Mermaid
+  chart={`flowchart TD
+  A["Model spec + Fallbacks"] --> B{"provider/model?"}
+  B -- yes --> C["Registered provider: BYOK key first, platform key if AllowBYOKFallback"]
+  C --> D["+ Vercel proxy target when registered"]
+  B -- "bare model" --> E["Every registered provider"]
+  D --> F{"Order set?"}
+  E --> F
+  F -- yes --> G["Sort by Order"]
+  F -- no --> H["Sort by cost / latency / uptime"]
+  G --> I["Healthy targets first, cooling targets last"]
+  H --> I
+  I --> J["Try each target: success clears cooldown, failure starts it"]`}
+/>
+
+<Cards>
+  <Card title="Gateway guide" href="/docs/guide/gateway" description="Configuration, env vars and production tips." />
+  <Card title="Gateway reference" href="/docs/api/gateway" description="Config, RoutingOptions, ProviderStats." />
+</Cards>

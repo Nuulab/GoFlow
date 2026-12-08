@@ -1,39 +1,60 @@
-import { cn } from '@/lib/utils'
+import { cva, type VariantProps } from 'class-variance-authority';
+import { Slot } from 'radix-ui';
+import * as React from 'react';
+import { cn } from '@/lib/cn';
+import { Spinner } from './spinner';
 
-interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'default' | 'outline' | 'ghost' | 'destructive'
-  size?: 'sm' | 'md' | 'lg'
+// shadcn Button with the console's sizes and a solid focus ring.
+export const buttonVariants = cva(
+  "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-sm font-medium transition-colors duration-100 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+  {
+    variants: {
+      variant: {
+        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+        secondary: 'bg-secondary text-secondary-foreground hover:bg-accent border border-transparent dark:hover:bg-secondary/70',
+        outline: 'border border-border bg-background text-foreground hover:bg-accent',
+        ghost: 'text-foreground hover:bg-accent hover:text-accent-foreground',
+        destructive: 'bg-destructive text-destructive-foreground hover:bg-destructive/90',
+        link: 'h-auto px-0 text-primary-text underline-offset-2 hover:underline',
+      },
+      size: {
+        xs: 'h-6 rounded-md px-2 text-xs [&_svg]:size-3.5',
+        sm: 'h-7 px-2.5 [&_svg]:size-3.5',
+        default: 'h-8 px-3 [&_svg]:size-4',
+        lg: 'h-9 px-4 [&_svg]:size-4',
+        icon: 'size-8 [&_svg]:size-4',
+        'icon-sm': 'size-7 [&_svg]:size-4',
+        'icon-xs': 'size-6 rounded-md [&_svg]:size-3.5',
+      },
+    },
+    defaultVariants: { variant: 'default', size: 'default' },
+  },
+);
+
+export interface ButtonProps extends React.ComponentProps<'button'>, VariantProps<typeof buttonVariants> {
+  asChild?: boolean;
+  /** In flight: a spinner replaces the icon, the label stays, clicks are ignored. */
+  loading?: boolean;
 }
 
-export function Button({ 
-  variant = 'default', 
-  size = 'md', 
-  className, 
-  children, 
-  ...props 
-}: ButtonProps) {
+export function Button({ className, variant, size, asChild = false, loading, children, onClick, ...props }: ButtonProps) {
+  const Comp = asChild ? Slot.Root : 'button';
   return (
-    <button
-      className={cn(
-        'inline-flex items-center justify-center rounded-md font-medium transition-all active:scale-95',
-        'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
-        'disabled:opacity-50 disabled:pointer-events-none',
-        {
-          'bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm hover:shadow': variant === 'default',
-          'border border-input bg-background/50 hover:bg-accent hover:text-accent-foreground backdrop-blur-sm': variant === 'outline',
-          'hover:bg-accent hover:text-accent-foreground': variant === 'ghost',
-          'bg-destructive text-destructive-foreground hover:bg-destructive/90 shadow-sm': variant === 'destructive',
-        },
-        {
-          'h-8 px-3 text-xs': size === 'sm',
-          'h-9 px-4 text-sm': size === 'md',
-          'h-11 px-8 text-base': size === 'lg',
-        },
-        className
-      )}
+    <Comp
+      data-slot="button"
+      className={cn(buttonVariants({ variant, size, className }), loading && '[&>svg:not([data-spinner])]:hidden')}
+      aria-busy={loading || undefined}
+      onClick={loading ? (e: React.MouseEvent<HTMLButtonElement>) => e.preventDefault() : onClick}
       {...props}
     >
-      {children}
-    </button>
-  )
+      {asChild ? (
+        children
+      ) : (
+        <>
+          {loading ? <Spinner data-spinner /> : null}
+          {children}
+        </>
+      )}
+    </Comp>
+  );
 }

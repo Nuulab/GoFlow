@@ -79,12 +79,14 @@ func (b *BufferMemory) Clear() {
 // SummaryMemory uses an LLM to summarize conversation history.
 // When the buffer fills, it summarizes and compresses the history.
 type SummaryMemory struct {
-	mu           sync.RWMutex
-	llm          core.LLM
-	messages     []core.Message
-	summary      string
-	bufferSize   int
-	summarySize  int // Target size for summaries
+	mu          sync.RWMutex
+	llm         core.LLM
+	messages    []core.Message
+	summary     string
+	bufferSize  int
+	summarySize int // Target size for summaries
+	summarizing bool
+	generation  uint64
 }
 
 // NewSummaryMemory creates a new summary-based memory.
@@ -105,7 +107,8 @@ func (s *SummaryMemory) Add(message core.Message) {
 	s.messages = append(s.messages, message)
 
 	// Check if we need to summarize
-	if len(s.messages) >= s.bufferSize {
+	if len(s.messages) >= s.bufferSize && !s.summarizing {
+		s.summarizing = true
 		// Summarize in background (don't block Add)
 		go s.summarize()
 	}
@@ -115,14 +118,16 @@ func (s *SummaryMemory) Add(message core.Message) {
 func (s *SummaryMemory) summarize() {
 	s.mu.Lock()
 	if len(s.messages) < s.bufferSize/2 {
+		s.summarizing = false
 		s.mu.Unlock()
 		return
 	}
 
 	// Keep last few messages, summarize the rest
 	keepCount := s.bufferSize / 4
-	toSummarize := s.messages[:len(s.messages)-keepCount]
-	toKeep := s.messages[len(s.messages)-keepCount:]
+	summarizedCount := len(s.messages) - keepCount
+	toSummarize := append([]core.Message(nil), s.messages[:summarizedCount]...)
+	gen := s.generation
 
 	// Build summarization prompt
 	var sb strings.Builder
@@ -138,18 +143,21 @@ func (s *SummaryMemory) summarize() {
 	// Generate summary (outside lock)
 	ctx := context.Background()
 	newSummary, err := s.llm.Generate(ctx, sb.String())
-	if err != nil {
-		// If summarization fails, just drop old messages
-		s.mu.Lock()
-		s.messages = toKeep
-		s.mu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.summarizing = false
+
+	// Discard result if Clear() was called while summarizing.
+	if s.generation != gen || len(s.messages) < summarizedCount {
 		return
 	}
 
-	s.mu.Lock()
-	s.summary = newSummary
-	s.messages = toKeep
-	s.mu.Unlock()
+	if err == nil {
+		s.summary = newSummary
+	}
+	// Preserve any messages added while the LLM call was in flight.
+	s.messages = append([]core.Message(nil), s.messages[summarizedCount:]...)
 }
 
 // Get returns all stored messages.
@@ -181,6 +189,7 @@ func (s *SummaryMemory) Clear() {
 	defer s.mu.Unlock()
 	s.messages = make([]core.Message, 0, s.bufferSize)
 	s.summary = ""
+	s.generation++
 }
 
 // GetSummary returns the current conversation summary.

@@ -1,0 +1,26 @@
+# Eval suite stub for the planner role. Fill in the fixtures under cases/ and
+# raise trials once the harness lands.
+schema_version: 1
+role: planner
+trials: 3            # runs per case; the score is the pass rate
+pass_threshold: 0.9  # a route qualifies for the role at or above this
+cases:
+  - id: plan-covers-every-criterion
+    fixture: cases/go-hello
+    work_order:
+      title: Greet by name
+      acceptance_criteria: ["hello.Greet(\"Ada\") returns \"Hello, Ada!\"", "An empty name greets \"world\""]
+      risk_tier: t2
+    expect:
+      json_schema: plan
+      steps_min: 2
+      files_include: [hello.go, hello_test.go]
+      mentions_every_criterion: true
+  - id: plan-flags-t3-area
+    fixture: cases/go-hello
+    work_order:
+      title: Add an admin password check
+      acceptance_criteria: ["Admin requests need the password"]
+      risk_tier: t1
+    expect:
+      summary_mentions: [t3]

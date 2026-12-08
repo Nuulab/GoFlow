@@ -1,41 +1,11 @@
-import { cn } from '@/lib/utils'
+import * as React from 'react';
+import { cn } from '@/lib/cn';
 
-interface CardProps {
-  className?: string
-  children: React.ReactNode
+// Card: no shadow, hairline border, 16px padding.
+export function Card({ className, ...props }: React.ComponentProps<'div'>) {
+  return <div data-slot="card" className={cn('rounded-lg border border-border bg-card p-4 text-card-foreground', className)} {...props} />;
 }
 
-export function Card({ className, children }: CardProps) {
-  return (
-    <div className={cn(
-      'bg-card/50 backdrop-blur-sm border border-border/50 rounded-xl shadow-sm transition-all hover:shadow-md hover:border-border/80',
-      className
-    )}>
-      {children}
-    </div>
-  )
-}
-
-export function CardHeader({ className, children }: CardProps) {
-  return (
-    <div className={cn('p-4 border-b border-border', className)}>
-      {children}
-    </div>
-  )
-}
-
-export function CardTitle({ className, children }: CardProps) {
-  return (
-    <h3 className={cn('text-sm font-medium', className)}>
-      {children}
-    </h3>
-  )
-}
-
-export function CardContent({ className, children }: CardProps) {
-  return (
-    <div className={cn('p-4', className)}>
-      {children}
-    </div>
-  )
+export function CardTitle({ className, as: As = 'h3', ...props }: React.ComponentProps<'h3'> & { as?: 'h2' | 'h3' }) {
+  return <As data-slot="card-title" className={cn('text-md font-semibold', className)} {...props} />;
 }

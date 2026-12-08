@@ -1,0 +1,16 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "GoFlow Factory",
+  "outputfilename": "goflow-desktop",
+  "frontend:dir": "../ui",
+  "frontend:install": "npm ci",
+  "frontend:build": "npm run build",
+  "author": {
+    "name": "Nuulab"
+  },
+  "info": {
+    "companyName": "Nuulab",
+    "productName": "GoFlow Factory",
+    "comments": "GoFlow Factory desktop by Nuulab"
+  }
+}

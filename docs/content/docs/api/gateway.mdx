@@ -1,0 +1,313 @@
+---
+title: pkg/gateway
+description: Reference for the GoFlow AI Gateway package, covering configuration, routing options, routed models, provider stats and model ID parsing.
+icon: Route
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/gateway"
+```
+
+A multi-provider router that resolves `provider/model` specs to a `core.LLM` / `core.ToolLLM` / `core.ToolStreamer` / `core.Embedder` with ordered failover, cooldowns and usage stats. For concepts see the [AI Gateway guide](/docs/guide/gateway).
+
+## Constants
+
+```go
+const DefaultVercelGatewayURL = "https://ai-gateway.vercel.sh/v1"
+const DefaultModelAlias = "default"     // model name meaning "this provider's default"
+const EmbeddingModelAlias = "embedding" // DefaultModels key for the default embedding model
+```
+
+### SortStrategy
+
+```go
+type SortStrategy string
+
+const (
+	SortDefault SortStrategy = "default" // Priority (desc), then name
+	SortLatency SortStrategy = "latency" // lowest AvgLatencyMs first
+	SortCost    SortStrategy = "cost"    // lowest CostPer1K first
+	SortUptime  SortStrategy = "uptime"  // highest Successes/Requests first (1.0 when untried)
+)
+```
+
+## Constructors
+
+### New
+
+```go
+func New(cfg Config) *Gateway
+```
+
+Registers each `cfg.Providers` entry with [`RegisterProvider`](#registerprovider). `cfg.AllowBYOKFallback` turns on `Routing.AllowBYOKFallback`. When `cfg.GatewayAPIKey` is set and `Providers` has no `vercel` entry, it also registers `vercel` with that key, `BaseURL` = `cfg.GatewayURL` (or `DefaultVercelGatewayURL`), `CostPer1K: 0.003` and `Priority: -10`.
+
+```go
+gw := gateway.New(gateway.Config{
+	Providers:        []gateway.ProviderConfig{{Name: "openai", APIKey: key}},
+	CooldownDuration: time.Minute,
+})
+```
+
+### NewFromEnv
+
+```go
+func NewFromEnv() *Gateway
+```
+
+Calls `New` with `AllowBYOKFallback: true`, no cooldown, and these providers (default factories) when their variables are set:
+
+| Variable | Provider | `CostPer1K` |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | `openai` | 0.005 |
+| `ANTHROPIC_API_KEY` | `anthropic` | 0.008 |
+| `GEMINI_API_KEY`, else `GOOGLE_API_KEY` | `google` | 0.001 |
+| `AI_GATEWAY_API_KEY` (+ `AI_GATEWAY_URL`) | `vercel`, via `Config.GatewayAPIKey` | 0.003 |
+
+`AI_GATEWAY_URL` defaults to `DefaultVercelGatewayURL`.
+
+## Types
+
+### Config
+
+<TypeTable
+  type={{
+    Providers: { type: '[]ProviderConfig', description: 'Providers to register.' },
+    Routing: { type: 'RoutingOptions', description: 'Default routing for every Model call.' },
+    GatewayURL: { type: 'string', description: 'Vercel AI Gateway base URL.', default: 'DefaultVercelGatewayURL' },
+    GatewayAPIKey: { type: 'string', description: 'When set, New registers the vercel provider (unless Providers has one).' },
+    AllowBYOKFallback: { type: 'bool', description: 'Sets Routing.AllowBYOKFallback when true.' },
+    CooldownDuration: { type: 'time.Duration', description: 'After a failure, the provider is tried last until this elapses. 0 disables cooldowns.', default: '0' },
+  }}
+/>
+
+### ProviderConfig
+
+<TypeTable
+  type={{
+    Name: { type: 'string', description: 'Provider name. Lower-cased and trimmed; "gemini" becomes "google".', required: true },
+    APIKey: { type: 'string', description: 'Platform key.' },
+    BaseURL: { type: 'string', description: 'Custom base URL passed to the default factory; reported in ProviderSummary.' },
+    BYOKKey: { type: 'string', description: 'Customer key, tried before APIKey.' },
+    CostPer1K: { type: 'float64', description: 'Estimated USD per 1K tokens, for SortCost and EstimatedCostUSD.' },
+    Priority: { type: 'int', description: 'Default ordering for bare and default specs, and the tie-breaker after Order/Sort: higher first, then name.', default: '0' },
+    Factory: { type: 'ProviderFactory', description: 'Builds a chat client per attempt. Defaults exist for openai, vercel, anthropic, google/gemini; other names need one.' },
+    EmbedderFactory: { type: 'EmbedderFactory', description: 'Builds an embedding client per attempt. Defaults exist for openai, vercel and google; otherwise Factory is used when its client implements core.Embedder.' },
+    DefaultModels: { type: 'map[string]string', description: 'Alias to model: "default" = chat default, "embedding" = embedding default, any other key maps a bare model name.' },
+  }}
+/>
+
+### ProviderFactory
+
+```go
+type ProviderFactory func(model string, apiKey string) core.LLM
+```
+
+Called once per attempt with the resolved model (aliases and `default` already mapped) and the selected key. Return a `core.ToolLLM` (and `core.ToolStreamer`) to keep tool calling, streaming and usage reporting.
+
+### EmbedderFactory
+
+```go
+type EmbedderFactory func(model string, apiKey string) core.Embedder
+```
+
+Called once per embedding attempt with the resolved embedding model. Return a `core.UsageEmbedder` to record token usage.
+
+### RoutingOptions
+
+<TypeTable
+  type={{
+    Order: { type: '[]string', description: 'Provider names in preferred order, applied within each spec. Listed providers go first. Takes precedence over Sort.' },
+    Only: { type: '[]string', description: 'Allow-list of provider names (also filters the vercel candidate).' },
+    Sort: { type: 'SortStrategy', description: 'Ordering applied within each spec after Order. Ties fall back to Priority, then name. Missing stats count as untried.' },
+    Fallbacks: { type: '[]string', description: '"provider/model" (or bare model) specs tried after the primary spec.' },
+    AllowBYOKFallback: { type: 'bool', description: 'After a BYOK key, also try the platform APIKey.' },
+  }}
+/>
+
+### ProviderStats
+
+<TypeTable
+  type={{
+    Requests: { type: 'int64', description: 'JSON "requests".' },
+    Successes: { type: 'int64', description: 'JSON "successes".' },
+    Failures: { type: 'int64', description: 'JSON "failures".' },
+    AvgLatencyMs: { type: 'float64', description: 'First success, then 0.8 × old + 0.2 × new. JSON "avg_latency_ms".' },
+    TotalTokens: { type: 'int64', description: 'Usage reported by the provider for any call: generate, chat, streams (added when the stream finishes) and embeddings. JSON "total_tokens".' },
+    EstimatedCostUSD: { type: 'float64', description: 'TotalTokens / 1000 × CostPer1K. JSON "estimated_cost_usd".' },
+    CooldownUntil: { type: 'time.Time', description: 'Set on failure when cooldown is enabled; cleared on success. JSON "cooldown_until".' },
+    LastError: { type: 'string', description: 'JSON "last_error".' },
+    LastUpdated: { type: 'time.Time', description: 'JSON "last_updated".' },
+  }}
+/>
+
+### ProviderSummary
+
+<TypeTable
+  type={{
+    Name: { type: 'string', description: 'JSON "name".' },
+    BaseURL: { type: 'string', description: 'JSON "base_url".' },
+    CostPer1K: { type: 'float64', description: 'JSON "cost_per_1k".' },
+    Priority: { type: 'int', description: 'JSON "priority".' },
+    HasBYOK: { type: 'bool', description: 'True when a BYOKKey is set. The key itself is never returned. JSON "has_byok".' },
+    DefaultModel: { type: 'string', description: 'Model used for "default". JSON "default_model".' },
+    DefaultEmbeddingModel: { type: 'string', description: 'Embedding model used for "default", empty when the provider cannot embed. JSON "default_embedding_model".' },
+    Stats: { type: 'ProviderStats', description: 'JSON "stats".' },
+  }}
+/>
+
+## Gateway methods
+
+### RegisterProvider
+
+```go
+func (g *Gateway) RegisterProvider(cfg ProviderConfig)
+```
+
+Adds or replaces a provider by normalized name, installs a default `Factory` / `EmbedderFactory` for known names when nil (a `vercel` provider without `BaseURL` gets the gateway URL), and creates a stats entry if none exists (existing stats are kept). Safe for concurrent use.
+
+```go
+gw.RegisterProvider(gateway.ProviderConfig{Name: "anthropic", APIKey: key, CostPer1K: 0.008})
+```
+
+### Model
+
+```go
+func (g *Gateway) Model(modelSpec string, overrides ...RoutingOptions) *RoutedModel
+```
+
+Returns a routed model. `modelSpec` is `"provider/model"`, a bare model name, or `""` / `"default"` for each provider's default model. Only the first override is used; it replaces non-empty `Order`, `Only`, `Fallbacks`, a non-empty `Sort`, and sets `AllowBYOKFallback` when true. Targets are resolved on every call, so providers registered later are picked up.
+
+```go
+m := gw.Model("openai/gpt-4o", gateway.RoutingOptions{Fallbacks: []string{"google/gemini-3-flash-preview"}})
+def := gw.Model("") // first provider by Priority, then name, with its default model
+```
+
+### EmbeddingModel
+
+```go
+func (g *Gateway) EmbeddingModel(modelSpec string, overrides ...RoutingOptions) *RoutedModel
+```
+
+Returns a routed embedder. `modelSpec` names an embedding model (`"openai/text-embedding-3-small"`, `"google/gemini-embedding-001"`), or is `""` / `"default"` for each embedding-capable provider's default. Providers that cannot embed are skipped and not counted as failures.
+
+```go
+emb := gw.EmbeddingModel("")
+res, err := ai.EmbedMany(ctx, ai.EmbedManyRequest{Model: emb, Values: docs})
+```
+
+### Default model helpers
+
+```go
+func IsDefaultModel(model string) bool
+func (g *Gateway) DefaultModel(provider string) string
+func (g *Gateway) DefaultEmbeddingModel(provider string) string
+func (g *Gateway) ResolveModel(spec string) (provider, model string, err error)
+```
+
+| Function | Returns |
+| --- | --- |
+| `IsDefaultModel` | true for `""`, `"default"` (any case) and `"<provider>/default"` |
+| `DefaultModel` | `DefaultModels["default"]`, else the package default (`openai.DefaultModel`, `anthropic.DefaultModel`, `gemini.DefaultModel`, `openai/<openai default>` for vercel); `""` for unknown providers |
+| `DefaultEmbeddingModel` | `DefaultModels["embedding"]`, else `openai.DefaultEmbeddingModel` / `gemini.DefaultEmbeddingModel`; `""` when the provider has none |
+| `ResolveModel` | the first provider and concrete model `Model(spec)` would try with default routing, ignoring cooldowns; error `gateway: no eligible provider registered for model "<spec>"` |
+
+### Providers
+
+```go
+func (g *Gateway) Providers() []ProviderSummary
+```
+
+Summaries in default routing order: `Priority` descending, then name.
+
+### Stats
+
+```go
+func (g *Gateway) Stats() map[string]ProviderStats
+```
+
+A copy of the per-provider stats.
+
+```go
+for name, st := range gw.Stats() {
+	fmt.Println(name, st.Requests, st.LastError)
+}
+```
+
+## RoutedModel
+
+```go
+type RoutedModel struct { /* unexported */ }
+
+func (rm *RoutedModel) Generate(ctx context.Context, prompt string, opts ...core.Option) (string, error)
+func (rm *RoutedModel) GenerateChat(ctx context.Context, messages []core.Message, opts ...core.Option) (string, error)
+func (rm *RoutedModel) Stream(ctx context.Context, prompt string, opts ...core.Option) (<-chan string, error)
+func (rm *RoutedModel) StreamChat(ctx context.Context, messages []core.Message, opts ...core.Option) (<-chan string, error)
+func (rm *RoutedModel) GenerateWithTools(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error)
+func (rm *RoutedModel) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-chan core.ModelStreamEvent, error)
+func (rm *RoutedModel) Embed(ctx context.Context, texts []string) ([][]float32, error)
+func (rm *RoutedModel) EmbedQuery(ctx context.Context, query string) ([]float32, error)
+func (rm *RoutedModel) EmbedWithUsage(ctx context.Context, req core.EmbeddingRequest) (*core.EmbeddingResponse, error)
+func (rm *RoutedModel) Spec() string
+func (rm *RoutedModel) Candidates() []Candidate
+
+type Candidate struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	BYOK     bool   `json:"byok,omitempty"`
+}
+```
+
+Implements `core.LLM`, `core.ToolLLM`, `core.ToolStreamer`, `core.Embedder` and `core.UsageEmbedder`. Every call runs the same failover loop:
+
+1. Resolve candidates for the primary spec, then each `Fallbacks` spec (see the [routing rules](/docs/guide/gateway#how-a-request-is-routed)), mapping aliases and `default` to concrete models.
+2. Within each spec, apply `Order`, then `Sort`, then `Priority` and name.
+3. Move providers in cooldown to the end.
+4. For each candidate: build a client, call it, record stats; return on the first success.
+
+`Generate` and `GenerateChat` call the client's `GenerateWithTools` when it implements `core.ToolLLM` (so usage is recorded), else `GenerateChat`. `GenerateWithTools` falls back to `GenerateChat` with the system prompt and message text (tools are dropped) for plain clients. `StreamWithTools` uses the client's `StreamWithTools`, else `StreamChat` (no tools) or one `GenerateWithTools` call delivered as a single event; `Stream` / `StreamChat` are built on it. Stream methods fail over only on errors returned while opening the stream, and add the final event's usage to the stats.
+
+Embedding calls on a `Model(...)` result use each provider's default embedding model unless the model spec names an embedding model; on an `EmbeddingModel(...)` result they use the model it names. `Candidates` lists the attempts (chat attempts for `Model`, embedding attempts for `EmbeddingModel`) in order, ignoring cooldowns.
+
+Errors:
+
+| Error | When |
+| --- | --- |
+| `gateway: no eligible provider registered for model "<spec>"` (or `embedding model`) | No candidates after `Only` filtering and registration checks |
+| `gateway: all providers failed for "<spec>": <provider>/<model>: <err>; …` | Every candidate failed (or none had a `Factory`) |
+
+```go
+res, err := gw.Model("anthropic/claude-sonnet-5-5").GenerateWithTools(ctx, core.ModelRequest{
+	Messages: []core.ChatMessage{{Role: core.RoleUser, Content: "Hello"}},
+})
+```
+
+## Functions
+
+### ParseModelID
+
+```go
+func ParseModelID(spec string) (string, string) // (provider, model)
+```
+
+Splits on the first `/`. The provider is lower-cased and trimmed, with `gemini` mapped to `google`. Without a `/` the provider is `""`.
+
+```go
+gateway.ParseModelID("Gemini/gemini-3-flash-preview") // "google", "gemini-3-flash-preview"
+gateway.ParseModelID("openai/org/model")              // "openai", "org/model"
+gateway.ParseModelID("gpt-4o")                        // "", "gpt-4o"
+```
+
+## HTTP and JS
+
+| Go | REST | JS SDK |
+| --- | --- | --- |
+| `Providers` | `GET /api/gateway/providers` | `client.gateway.providers()` |
+| `Stats` | `GET /api/gateway/stats` | `client.gateway.stats()` |
+| `Model(...)` + `ai.GenerateText` | `POST /api/gateway/generate` (503 if no gateway) | `client.gateway.generate()` |
+
+Routing in request bodies: `gateway` or `routing` with `order`, `only`, `sort`, `fallbacks`, `allow_byok_fallback`. See the [REST reference](/docs/api/rest) and [JS platform guide](/docs/sdk/platform).
+
+<Cards>
+  <Card title="AI Gateway guide" href="/docs/guide/gateway" description="Routing, BYOK and stats explained." />
+  <Card title="pkg/ai" href="/docs/api/ai" description="Use a RoutedModel with GenerateText and agents." />
+</Cards>

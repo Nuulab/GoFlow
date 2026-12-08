@@ -1,0 +1,137 @@
+---
+title: Operations
+description: Inspect and recover the dead-letter queue, read queue statistics, and tail the event log.
+icon: Activity
+---
+
+The operations commands talk to the API server at `api.url` (default `http://localhost:8080`), sending the API key when one is set, and exit with status 1 on failure. They are most useful when the server runs with Redis (`--redis` or `GOFLOW_REDIS`), which enables the persistent DLQ and event store.
+
+| Command | Endpoint |
+| --- | --- |
+| `goflow dlq list` | `GET /api/queue/dlq` |
+| `goflow dlq retry <job-id>` | `POST /api/queue/jobs/:id/retry` |
+| `goflow dlq retry-all` | `POST /api/queue/dlq/retry-all` |
+| `goflow dlq purge` | `POST /api/queue/dlq/purge` |
+| `goflow queue stats` | `GET /api/queue/stats` |
+| `goflow events` | `GET /api/events` |
+
+## dlq list
+
+```bash title="Usage"
+goflow dlq list
+```
+
+Lists dead-letter entries (up to 100 from Redis when configured).
+
+```text title="Output"
+💀 Dead Letter Queue
+
+JOB ID                            TYPE        ERROR                     FAILED AT
+------                            ----        -----                     ---------
+9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60  send_email  smtp: connection refused  10:15:02
+
+Total: 1 entries
+```
+
+## dlq retry
+
+```bash title="Usage"
+goflow dlq retry <job-id>
+```
+
+Moves one job back to the queue using the job retry endpoint.
+
+```bash title="Example"
+goflow dlq retry 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60
+```
+
+```text title="Output"
+✓ Job 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60 moved back to queue
+```
+
+<Callout type="warn">
+The retry endpoint only looks at jobs and DLQ entries held in the server's memory. An entry that exists only in the Redis DLQ (for example, after a server restart, or a job enqueued by another process) returns `job not found`. Use `goflow dlq retry-all`, which reads the Redis DLQ directly.
+</Callout>
+
+## dlq retry-all
+
+```bash title="Usage"
+goflow dlq retry-all
+```
+
+Re-queues every DLQ entry. With Redis configured for both queue and DLQ, entries are moved from the Redis DLQ; otherwise in-memory entries are retried.
+
+```text title="Output"
+✓ Re-queued 4 DLQ entries
+```
+
+## dlq purge
+
+```bash title="Usage"
+goflow dlq purge
+```
+
+Asks for confirmation, then permanently deletes every DLQ entry (Redis and in-memory). Only `y` or `Y` proceeds; anything else prints `Cancelled`.
+
+```text title="Output"
+⚠ This will permanently delete all DLQ entries.
+Continue? [y/N]: y
+✓ DLQ purged
+```
+
+There is no flag to skip the prompt. For scripts, pipe the answer (`echo y | goflow dlq purge`) or call [`DELETE /api/dlq`](/docs/api/rest#delete-apidlq).
+
+## queue stats
+
+```bash title="Usage"
+goflow queue stats
+```
+
+```text title="Output"
+📊 Queue Statistics
+
+Pending Jobs:     3
+Processing:       1
+Completed (24h):  42
+Failed (24h):     2
+DLQ Size:         1
+```
+
+`Pending` uses the Redis queue length when it is larger than the server's own count. The "24h" figures are lifetime counts of jobs recorded by this server; no time window is applied.
+
+## events
+
+Print the event log, oldest first.
+
+```bash title="Usage"
+goflow events [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--job-id` | `-j` | `""` | Only events for this job or workflow run ID. |
+| `--tail` | `-n` | `20` | Number of recent events to fetch (sent as `limit`). |
+| `--follow` | `-f` | `false` | Keep polling every second and print new events until Ctrl+C. |
+
+```bash title="Examples"
+goflow events
+goflow events -n 100
+goflow events -j 9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60
+goflow events -f
+```
+
+```text title="Output"
+📜 Event Log
+
+10:15:00  job.queued    9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60  send_email
+10:15:02  job.failed    9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60  send_email worker=worker-1 error=smtp: connection refused
+10:16:10  job.retried   9f2c4e1ab7d34c0f8e6a1b2c3d4e5f60  send_email
+```
+
+Each line shows time, type, job ID, and job type, plus `worker=` and `error=` when present. Failed events are red and completed events green. Follow mode polls `GET /api/events`; events older than the `--tail` window between polls are not shown. For push delivery use the [WebSocket](/docs/api/websocket).
+
+## Related
+
+- [Jobs](/docs/cli/jobs)
+- [Queues guide](/docs/guide/queues)
+- [Dead-letter REST endpoints](/docs/api/rest#dead-letter-queue)

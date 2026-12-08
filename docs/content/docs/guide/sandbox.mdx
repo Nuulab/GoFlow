@@ -1,0 +1,303 @@
+---
+title: Sandbox
+description: pkg/factory/sandbox, GoFlow's Go-native security boundary for unattended AI agents. Hardened Docker containers created through the Engine API with no SDK, an allow-list policy checked before any Docker call, verification after create, a driver daemon on a Unix socket, and E2B and in-memory providers.
+icon: ShieldCheck
+---
+
+`pkg/factory/sandbox` is where an unattended agent's commands run. The caller decides a **spec**, a **policy** refuses anything not explicitly allowed before Docker is touched, the provider creates a **hardened** container, and then **reads it back and compares it with that spec** before anyone may use it.
+
+The package is standalone: it imports only the standard library, `pkg/trace` and (for the hosted provider) `pkg/integrations/e2b`. Use it inside the factory or in any system that runs untrusted code.
+
+<Callout type="warn" title="A sandbox is one layer">
+  The container stops a hostile command from reaching the host, other sandboxes and the network. It does not make a leaked credential harmless. Keep tokens out of the sandbox spec (the policy refuses credential-like env names), deliver them as files in a read-only run folder, bind them to the sandbox, and route all traffic through an egress proxy.
+</Callout>
+
+## Threat model
+
+What the sandbox assumes: **everything inside it is hostile**. The repository, its build scripts, its dependencies and the model's output may all try to escape.
+
+| Threat | Control |
+| --- | --- |
+| Hostile code tries to become root or gain capabilities | Non-root user `10001:10001`; all capabilities dropped; `no-new-privileges`; Docker's default seccomp profile (or a stricter host profile); optional gVisor (`runsc`) |
+| Code writes outside its workspace or plants files for the host | Read-only root filesystem; writable only `/work`, `/out`, a tmpfs `/tmp` and `/home/agent`; the run folder is mounted read-only |
+| A spec asks for the Docker socket, `/etc`, or another sandbox's folder | Bind sources must lie under allowed roots after symlinks are resolved; per-sandbox roots require the sandbox's own name; the engine socket, `/etc`, `/proc`, `/sys`, `/dev` and `/var/lib/docker` are never mountable |
+| A symlink is swapped after the check | The provider mounts the resolved path, not the one in the sandbox spec |
+| Fork bombs and runaway builds | Memory (no swap), CPU, pids and ulimit limits (`core 0`, so no core dump can hold a token) |
+| Exfiltration or calling arbitrary hosts | No network, or a per-sandbox **internal** network whose only peer is the egress proxy |
+| A compromised caller asks for privileged mode, host namespaces, devices, ports or volumes | A Spec has no field for any of them; a request with such a field is refused as an unknown field |
+| The engine or a buggy layer creates something other than what was asked | Verify reads the container back through the Engine API and fails on any difference; Create destroys it |
+| The runner process is compromised | Run the driver daemon as its own account: the runner talks to a Unix socket and never holds Docker access |
+| The provider is pointed at a container it did not create | Every call resolves the id to a container labelled `goflow.managed=true` with a matching `goflow.sandbox`; anything else is "not found" |
+
+## Hardening defaults
+
+Every container the Docker provider creates gets all of these, whatever the sandbox spec says:
+
+| Setting | Value |
+| --- | --- |
+| User | `10001:10001` (root is refused by validation and by Verify) |
+| Capabilities | `CapDrop: [ALL]`, no `CapAdd` |
+| Security options | `no-new-privileges`; seccomp default or a named host profile; `apparmor=docker-default` only where the policy allows it |
+| Root filesystem | Read-only, with tmpfs `/tmp` (mode 1777) and `/home/agent` (owned by the sandbox user), both `nosuid,nodev` and size-capped |
+| Namespaces | Private IPC and cgroup namespace; never host PID, IPC, UTS, user or network |
+| Init | `docker-init` as PID 1 (reaps zombies); a waiting entrypoint keeps the sandbox alive |
+| Limits | Memory with swap equal to memory, `NanoCpus`, `PidsLimit`, ulimits `nofile 8192` and `core 0` |
+| Network | `none`, or the sandbox's own internal bridge network with `HTTP(S)_PROXY` set to the egress proxy |
+| Mounts | The sandbox spec's bind mounts with their read-only flags, and nothing else (no volumes, no `Binds`, no `VolumesFrom`) |
+| Never | Privileged mode, devices, published ports, restart policies, OOM-kill disable |
+| Labels | `goflow.sandbox`, `goflow.job` (and `goflow.hire`, `goflow.team`, `goflow.role`), plus `goflow.managed`, `goflow.key`, `goflow.provider`, `goflow.created`, `goflow.expires` |
+
+## The order of a create
+
+<Steps>
+<Step>
+
+**Validate.** `Spec.Validate` applies the schema rules. Every problem is reported at once.
+
+</Step>
+<Step>
+
+**Policy.** `Policy.Resolve` enforces the allow-lists: image, mount roots (symlinks resolved), env names, user, runtime, seccomp profile, ceilings, network name. A refusal returns `*RefusedError` and **no Docker call has been made**.
+
+</Step>
+<Step>
+
+**Create.** The provider negotiates the Engine API version, creates the per-sandbox internal network if the sandbox spec asks for one (and connects the egress proxy), pulls the image if missing, then creates and starts the container.
+
+</Step>
+<Step>
+
+**Verify.** The provider inspects the container, its image (the pinned digest must be among its `RepoDigests`) and its network (still internal), and diffs them against the sandbox spec. Any difference destroys the sandbox and returns `*MismatchError`.
+
+</Step>
+<Step>
+
+**Started.** Only now does `Create` return the sandbox with `State: started` and `Verified: true`.
+
+</Step>
+</Steps>
+
+<Mermaid
+  chart={`flowchart LR
+  R[Runner] -->|Spec over Unix socket| D[goflow-sandboxd]
+  D --> V[Validate + Policy]
+  V -->|refused| X[RefusedError, nothing created]
+  V -->|allowed| E[Docker Engine API]
+  E --> C[Hardened container]
+  C --> I[Inspect + diff]
+  I -->|mismatch| K[Destroy, MismatchError]
+  I -->|match| S[Started, Verified]`}
+/>
+
+## Spec reference
+
+Labels use the `goflow.` prefix, host roots and image registries live in the Policy rather than the sandbox spec, and schema version 1.1 adds two optional fields (`readOnlyRootfs`, `ulimits`).
+
+<TypeTable
+  type={{
+    schema_version: { type: 'string', description: '"1" or "1.x" (this package writes "1.1").', required: true },
+    provider: { type: '"docker" | "kubernetes-kata" | "e2b" | "memory"', description: 'Must match the provider that receives the sandbox spec (memory accepts any).', required: true },
+    key: { type: 'string', description: 'Stable key; creating the same key again reconnects to the existing sandbox after verifying it.', required: true },
+    sandbox: { type: 'string', description: 'The sandbox name and id: a lower-case DNS label. Also the container name and hostname.', required: true },
+    image: { type: 'string', description: 'Image reference. The policy requires a digest (name@sha256:...) unless allowUnpinnedImages.', required: true },
+    user: { type: 'string', description: 'Numeric uid:gid, never 0. The policy allows only 10001:10001 by default.', required: true },
+    capDrop: { type: '["ALL"]', description: 'Exactly ["ALL"]. There is no capAdd field.', required: true },
+    securityOpt: { type: 'string[]', description: 'Must contain no-new-privileges; apparmor=docker-default is the only other entry allowed.', required: true },
+    seccompProfile: { type: 'string', description: '"default" (Docker\'s profile) or a name the policy maps to a host JSON file. Never unconfined.', required: true },
+    pidsLimit: { type: 'int', description: '16 to 4096.', required: true },
+    size: { type: '"small" | "medium" | "large" | {cpu, memoryMb}', description: 'Presets are 1/2048, 2/4096 and 4/8192. Explicit: cpu in (0, 16], memoryMb 512 to 32768.', required: true },
+    runtime: { type: '"runsc"', description: 'Optional gVisor runtime; the policy must list it.' },
+    networkMode: { type: 'string', description: 'The per-sandbox internal network: exactly the policy\'s networkPrefix plus the sandbox name. Exclusive with network.' },
+    network: { type: '"none"', description: 'No network at all. Exclusive with networkMode.' },
+    mounts: { type: 'Mount[]', description: '1 to 12. bind targets: /work, /out, /cache, /opt/factory, /run/factory, /run/factory/handoff.json, /run/factory/events.sock (/cache, /opt/factory and /run/factory must be readOnly). tmpfs targets: /tmp, /home/agent.', required: true },
+    labels: { type: 'map[string]string', description: 'goflow.sandbox (must equal sandbox) and goflow.job are required; goflow.hire, goflow.team and goflow.role are optional. Nothing else.', required: true },
+    env: { type: 'map[string]string', description: 'Upper-case names on the policy\'s allow-list; credential-like names (TOKEN, SECRET, PASSWORD, API_KEY, CREDENTIAL, ...) are always refused. Values up to 2000 bytes.', required: true },
+    timeoutMs: { type: 'int', description: '60000 to 90000000. A backstop: Reap with Expired destroys sandboxes past it.', required: true },
+    readOnlyRootfs: { type: 'bool', description: '1.1. Defaults to true; false needs allowWritableRootfs. A read-only root needs a tmpfs at /tmp.' },
+    ulimits: { type: '{name, soft, hard}[]', description: '1.1. Replaces the defaults (nofile 8192, core 0) within the policy\'s maxUlimits.' },
+  }}
+/>
+
+```json title="spec.json"
+{
+  "schema_version": "1.1",
+  "provider": "docker",
+  "key": "H-dev2-00017",
+  "sandbox": "gf-h-dev2-00017-8f4a",
+  "image": "registry.example.com/goflow/sandbox-go@sha256:4f1c2a9d7b3e6f805a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6",
+  "user": "10001:10001",
+  "capDrop": ["ALL"],
+  "securityOpt": ["no-new-privileges"],
+  "seccompProfile": "default",
+  "pidsLimit": 1024,
+  "size": { "cpu": 2, "memoryMb": 6144 },
+  "networkMode": "goflow-net-gf-h-dev2-00017-8f4a",
+  "mounts": [
+    { "type": "bind", "source": "/srv/goflow/work/gf-h-dev2-00017-8f4a", "target": "/work" },
+    { "type": "bind", "source": "/srv/goflow/out/gf-h-dev2-00017-8f4a", "target": "/out" },
+    { "type": "bind", "source": "/run/goflow/sandboxes/gf-h-dev2-00017-8f4a/ctx", "target": "/run/factory", "readOnly": true },
+    { "type": "tmpfs", "target": "/tmp" },
+    { "type": "tmpfs", "target": "/home/agent" }
+  ],
+  "labels": { "goflow.sandbox": "gf-h-dev2-00017-8f4a", "goflow.job": "019a7c2e-8f4a-7b1e-9c3d-5a6b7c8d9e0f", "goflow.hire": "H-dev2-00017" },
+  "env": { "ANTHROPIC_BASE_URL": "http://gateway.internal", "GOFLOW_WORKDIR": "/work" },
+  "timeoutMs": 5700000
+}
+```
+
+## Policy
+
+The Policy is the allow-list. It **denies by default**: the zero Policy allows no image, no bind mount and no environment variable. `DefaultPolicy()` adds the user, the gVisor runtime, common ulimits and a list of non-secret env names; you still add images and mount roots for your hosts.
+
+<TypeTable
+  type={{
+    imageDigests: { type: '[]string', description: 'Approved sha256 digests; an image pinned to one is allowed from any repository.' },
+    imageRegistries: { type: '[]string', description: 'Approved repository prefixes (normalised: "alpine" means docker.io/library/alpine). Images must still be pinned unless allowUnpinnedImages.' },
+    allowUnpinnedImages: { type: 'bool', description: 'Allow tag-only references from imageRegistries. Development only.' },
+    mountRoots: { type: '[]string', description: 'Host directories bind sources must lie under (both sides symlink-resolved). Empty: no bind mounts.' },
+    perSandboxRoots: { type: '[]string', description: 'Roots whose first path component must be the sandbox name.' },
+    envNames: { type: '[]string', description: 'Exact names or "PREFIX_*" / "*_SUFFIX" patterns.' },
+    user: { type: 'string', description: 'The only user allowed (10001:10001 when empty).' },
+    runtimes: { type: '[]string', description: 'Runtimes a spec may name, e.g. runsc.' },
+    seccompProfiles: { type: 'map[string]string', description: 'Profile name to an absolute host JSON file; the provider reads it and passes seccomp=<json>.' },
+    allowAppArmor: { type: 'bool', description: 'Allow apparmor=docker-default (rootful or userns-remap engines only).' },
+    allowWritableRootfs: { type: 'bool', description: 'Allow readOnlyRootfs: false.' },
+    networkPrefix: { type: 'string', description: 'networkMode must equal this plus the sandbox name (goflow-net- when empty).' },
+    maxCpu: { type: 'float64', description: 'CPU ceiling (0: the schema maximum, 16).' },
+    maxMemoryMb: { type: 'int', description: 'Memory ceiling (0: 32768).' },
+    maxPids: { type: 'int', description: 'pidsLimit ceiling (0: 4096).' },
+    maxTimeoutMs: { type: 'int64', description: 'timeoutMs ceiling (0: 90000000).' },
+    maxUlimits: { type: 'map[string]int64', description: 'Ulimit names a spec may set, with hard ceilings.' },
+  }}
+/>
+
+## Providers
+
+Every provider implements the same interface:
+
+```go
+type Provider interface {
+	Name() string
+	Capabilities() Capabilities
+	Create(ctx context.Context, spec Spec) (*Sandbox, error)
+	Start(ctx context.Context, id string, cmd []string, opts StartOptions) (string, error)
+	Exec(ctx context.Context, id string, cmd []string, opts ExecOptions) (*ExecResult, error)
+	WriteFile(ctx context.Context, id, path string, data []byte, mode fs.FileMode) error
+	ReadFile(ctx context.Context, id, path string) ([]byte, error)
+	Logs(ctx context.Context, id string, opts LogOptions) (io.ReadCloser, error)
+	Inspect(ctx context.Context, id string) (*Sandbox, error)
+	Verify(ctx context.Context, id string, spec Spec) error
+	Destroy(ctx context.Context, id string) error
+	List(ctx context.Context, labels map[string]string) ([]*Sandbox, error)
+	Reap(ctx context.Context, opts ReapOptions) ([]string, error)
+}
+```
+
+| Capability | Docker | Driver daemon (`Client`) | E2B | Memory |
+| --- | --- | --- | --- | --- |
+| Verify | Full: every field from the engine's view | Full (the daemon verifies) | Limited: exists, right template | The stored spec |
+| User, capabilities, limits, read-only root | Enforced | Enforced | E2B's own | Not isolated |
+| Network | none or internal + egress proxy | Same | Always online (refused unless `AllowNetwork`) | n/a |
+| Host bind mounts | Yes, policy-checked | Yes | Refused | Recorded |
+| gVisor runtime | Yes | Yes | No | n/a |
+| Exec streaming | Yes | Yes (NDJSON frames) | Output at the end | Yes |
+| Logs | Yes | Yes | No | Yes |
+| List / Reap | Engine-wide, by label | Same | This process's sandboxes | Yes |
+
+### Docker
+
+`NewDockerProvider` talks to the Engine API over its Unix socket with `net/http`: no Docker SDK, no dependency. The socket is `DockerConfig.Socket`, else `DOCKER_HOST` (`unix://` only), else `/var/run/docker.sock`. The API version is negotiated from `/version` (1.41 to 1.47) or pinned with `APIVersion`.
+
+- **Exec** creates an exec as the container's verified user (never root), hijacks the connection for stdin, and demultiplexes stdout and stderr as they arrive. Each exec carries a random `GOFLOW_EXEC_ID` in its environment; on timeout the provider kills every process carrying it, so the whole command tree dies.
+- **Files** go through tar: `WriteFile` pipes a one-file tar into `tar -x` running as the sandbox user, so files land with the right owner on a tmpfs or a bind mount alike (the archive API cannot write to a tmpfs under a read-only root). `ReadFile` refuses anything that is not a regular file and caps size at 64 MiB.
+- **Start** runs a detached process whose output is appended to PID 1's stdout and stderr, so it appears in `Logs`.
+- **Images** need `/bin/sh` and `tar` (the images in `images/` carry both).
+
+### Driver daemon
+
+`cmd/goflow-sandboxd` serves a Docker provider on a Unix socket. Run it as its own account (the only one with the Docker socket) and give the runner's group the daemon socket:
+
+```bash
+goflow-sandboxd -config /etc/goflow/sandboxd.json -socket /run/goflow/sandbox.sock
+goflow-sandboxd -config /etc/goflow/sandboxd.json -check spec.json   # dry-run a spec against the policy
+```
+
+```json title="/etc/goflow/sandboxd.json"
+{
+  "socketGid": 2001,
+  "allowedUids": [2000],
+  "docker": {
+    "socket": "/run/user/2002/docker.sock",
+    "runtime": "runsc",
+    "egress": { "proxyUrl": "http://egress.internal:3128", "noProxy": "gateway.internal", "container": "goflow-egress", "aliases": ["egress.internal", "gateway.internal"] }
+  },
+  "policy": {
+    "imageDigests": ["sha256:4f1c2a9d7b3e6f805a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6"],
+    "mountRoots": ["/srv/goflow", "/run/goflow/sandboxes"],
+    "perSandboxRoots": ["/srv/goflow/work", "/srv/goflow/out", "/run/goflow/sandboxes"],
+    "envNames": ["GOFLOW_*", "*_BASE_URL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"],
+    "runtimes": ["runsc"],
+    "maxCpu": 8, "maxMemoryMb": 16384
+  },
+  "reapEvery": "1m"
+}
+```
+
+The socket is created with mode `0660` (any world bit is refused) and the configured group. On Linux, `allowedUids` also checks each peer's `SO_PEERCRED`; on other platforms setting it fails closed. The daemon validates every request itself (unknown fields refused), logs `sandbox.refused`, `sandbox.verify_failed` and `sandbox.reaped` as JSON lines, and never runs anything on the host.
+
+The runner uses `sandbox.NewClient(socket)`, which implements `Provider`, so code written against the Docker provider runs unchanged.
+
+### E2B
+
+`NewE2BProvider` wraps `pkg/integrations/e2b` for hosted sandboxes. It validates the sandbox spec, accepts only allowed templates (its `image`), refuses bind mounts and, unless `AllowNetwork` is set, refuses every spec, because a hosted sandbox always has internet. Use it for low-risk code execution, not for agents holding project access.
+
+### Memory
+
+`NewMemoryProvider(policy)` checks specs exactly like a real provider but runs nothing: files live in a map and commands go to a `Handler` (builtins: `echo`, `cat`, `true`, `false`, `sleep`, `env`, `pwd`). Use it in tests and in the factory's simulated mode.
+
+## gVisor
+
+To run every sandbox under gVisor, install `runsc`, register it with the daemon (`"runtimes": {"runsc": {"path": "/usr/local/bin/runsc"}}` in `/etc/docker/daemon.json`), allow it in the policy and set it as the provider default:
+
+```go
+policy.Runtimes = []string{"runsc"}
+p, err := sandbox.NewDockerProvider(sandbox.DockerConfig{Policy: policy, Runtime: "runsc"})
+```
+
+A spec may also name `"runtime": "runsc"` itself. Verify checks the container's `HostConfig.Runtime`, so a sandbox that silently fell back to `runc` is refused.
+
+## Usage from Go
+
+```go
+import "github.com/nuulab/goflow/pkg/factory/sandbox"
+
+policy := sandbox.DefaultPolicy()
+policy.ImageDigests = []string{"sha256:4f1c..."}
+policy.MountRoots = []string{"/srv/goflow"}
+policy.PerSandboxRoots = []string{"/srv/goflow/work"}
+
+p, err := sandbox.NewDockerProvider(sandbox.DockerConfig{Policy: policy})
+if err != nil {
+	return err
+}
+
+spec := sandbox.NewSpec("H-dev2-00017", "gf-h-dev2-00017-8f4a", "registry.example.com/goflow/sandbox-go@sha256:4f1c...", jobID)
+spec.Mounts = append(spec.Mounts, sandbox.Mount{Type: "bind", Source: "/srv/goflow/work/gf-h-dev2-00017-8f4a", Target: "/work"})
+
+sb, err := p.Create(ctx, spec) // refused, mismatched or started and verified
+if err != nil {
+	return err
+}
+defer p.Destroy(context.WithoutCancel(ctx), sb.ID)
+
+res, err := p.Exec(ctx, sb.ID, []string{"go", "test", "./..."}, sandbox.ExecOptions{
+	WorkDir: "/work",
+	Timeout: 10 * time.Minute,
+	Stdout:  os.Stdout, // streamed as it runs
+})
+fmt.Println(res.ExitCode, res.TimedOut)
+```
+
+Errors are typed: `errors.Is(err, sandbox.ErrRefused)` (with `*RefusedError.Reasons`), `ErrMismatch` (with `*MismatchError.Diffs`), `ErrNotFound`, `ErrExists` and `ErrUnsupported`. They cross the driver daemon's socket unchanged.
+
+Every create, start, exec, verify and destroy opens a [trace](/docs/guide/tracing) span: kind `internal` for lifecycle calls and `tool` for exec, with the attributes `sandbox_id`, `image`, `command` and, on exec, `exit_code` and `timed_out`.

@@ -1,0 +1,274 @@
+---
+title: GoFlow Factory
+description: Turn approved work orders into merged, tested and reviewed code with a mission loop of agents, an independent validator, a signed QA receipt and a merge decision by risk tier.
+icon: Factory
+---
+
+GoFlow Factory (`pkg/factory`) is a software factory: you write a **work order** with acceptance criteria and a risk tier, press start, and a **mission** of agents plans the change, builds it on its own branch, has it checked by an independent validator and a critic, runs your project's checks at the exact head commit, signs a **QA receipt**, and merges it, by itself for low-risk work, or after one person's review for `t3` work.
+
+## Concepts
+
+| Term | What it is |
+| --- | --- |
+| Project | A repository (GitHub `owner/name`, or a local git path) with its default branch, its **required checks** (commands such as `go test ./...`), the risk tiers it may merge automatically, the commands agents may run, and the model they use. |
+| Work order | One piece of work, keyed like `GF-12`: title, description, acceptance criteria, risk tier, priority, labels and an assignee (the factory's agents, or a person). |
+| Mission | One start of a work order, keyed like `GF-M3`, run as a durable `pkg/workflow` run on branch `factory/<wo-key>-<n>` in its own git worktree (or clone). |
+| Stage | One step of a mission: `plan`, `implement`, `validate`, `critic`, `qa`, `merge`. Each records its status, attempts, agent role, summary and trace span. |
+| QA receipt | The `qa` stage's signed statement of which checks ran on exactly one head commit and what each found. Ed25519 over canonical JSON. |
+| Merge decision | A pure function of the receipt, the tier and any approval: `auto_merge`, `needs_approval` or `blocked`, always with its reason. |
+| Approval | One person's decision on a `t3` mission's receipt and diff (`merge_t3`). |
+
+## The mission loop
+
+<Mermaid
+  chart={`flowchart TD
+  WO[Work order<br/>approved or ready, assigned to the factory] -->|start| P[plan<br/>SA agent, read-only]
+  P --> I[implement<br/>dev agent; fixer on later attempts<br/>the factory commits]
+  I --> V[validate<br/>acceptance agent checks every criterion]
+  V --> C[critic<br/>code-standard review]
+  C --> Q[qa: the QA gate<br/>checks at the exact head<br/>signed receipt]
+  I -->|no new commit| F{failed attempt}
+  V -->|criterion not delivered| F
+  C -->|blocking finding| F
+  Q -->|receipt fail| F
+  F -->|attempts left| I
+  F -->|3 counted failures| B[blocked<br/>qa_retries_exhausted]
+  Q -->|receipt pass| D{merge decision}
+  D -->|t0 to t2: auto_merge| M[merge at the receipt's head]
+  D -->|t3: needs_approval| R[t3 review<br/>one person: receipt + diff]
+  D -->|blocked| B2[blocked<br/>merge_denied]
+  R -->|approve| M
+  R -->|reject| CR[changes_requested]
+  CR -->|retry| I
+  M --> DONE[merged · work order done]`}
+/>
+
+A stage that **fails** (a criterion not delivered, a blocking finding, a failing receipt, a build with no new commit) counts toward the retry ladder: the next attempt goes to a **fixer** with every finding, and after `RetryLimit` (3) counted failures the mission is `blocked` with `qa_retries_exhausted` for a person. A stage that **errors** (a provider error, a crash, a result that is not the required JSON) is "not tested", never a pass: it is re-run `StageAttempts` times and then the mission is blocked with `stage_error`. Agents never change state; the factory does every transition, commit, push and merge.
+
+### States
+
+<Tabs items={['Mission', 'Work order']}>
+  <Tab value="Mission">
+    `draft` → `planning` → `in_progress` → `merge_queued` → `merged`, or `in_progress` → `awaiting_review` (the `t3` review) → `merge_queued` or `changes_requested`. Any active status → `blocked` (with a reason); a person retries a blocked mission (it re-plans) or one with changes requested (it goes back to the builder with the reviewer's comment). A person cancels anything not merged; a merged mission is never cancelled.
+  </Tab>
+  <Tab value="Work order">
+    Created `new`, `approved` (the default) or `ready`. Starting moves it to `planning`; the mission then moves it to `in_mission`, `in_review` and `done`. `blocked` remembers the status it was blocked from and returns to it. A cancelled mission returns its work order to `ready`. A move outside the table answers `409 invalid_transition`; a system-only move made by a person answers `403 forbidden`.
+  </Tab>
+</Tabs>
+
+## Risk tiers
+
+| Tier | Covers | Merge |
+| --- | --- | --- |
+| `t0` | Documentation and new tests | Automatically on a passing, verified receipt |
+| `t1` | Display-only UI | Automatically on a passing, verified receipt |
+| `t2` | Business logic; the default | Automatically on a passing, verified receipt |
+| `t3` | Money, sign-in, access control, secrets, infrastructure, migrations, the pipeline | Exactly one person approves the receipt and the diff |
+
+`settings.auto_merge_tiers` (default `["t0","t1","t2"]`) can narrow automatic merges; a tier outside it waits for a person like `t3` (mismatch `tier_above_max`). `t3` can never be listed. The rules the merge decision never breaks:
+
+- **It never fabricates an approval.** Only a person approves: `decided_by` is required, and names like `agent:…`, `system` or `…[bot]` are refused with `403`. The workflow is woken by a run-scoped signal, but the merge reads the approval from the store and checks that it approves the mission's current receipt at its current head.
+- **It never relabels a failure.** A failing, errored, stale (another head) or unverifiable receipt is `blocked`, whatever the tier, and a rejected review is `blocked` with `review_rejected`.
+- **It never force-merges.** Locally the branch must still point at the receipt's head and the default branch is moved by a merge commit (compare-and-swap); on GitHub the merge call carries `sha`, so GitHub refuses if the head moved.
+
+## Receipts and verification
+
+The `qa` stage refuses a dirty workspace, runs every check with `sh -c` in the workspace at the mission head (scrubbed environment, per-check timeout, default 10 minutes), checks that the head did not move, and issues:
+
+```json title="GET /api/factory/v1/receipts/{id}"
+{
+  "id": "01a2…",
+  "mission_id": "01a2…",
+  "repo": "acme/app",
+  "branch": "factory/GF-12-1",
+  "head_sha": "8d41e07c2b9a6f5e4d3c2b1a0f9e8d7c6b5a4f3e",
+  "checks": [
+    { "name": "test", "status": "pass", "duration_ms": 1520, "output_tail": "ok  github.com/acme/app 1.2s" }
+  ],
+  "verdict": "pass",
+  "created_at": "2026-12-07T10:00:00Z",
+  "key_id": "goflow-qa:5d0c3f2e1b4a6978",
+  "signature": "base64…"
+}
+```
+
+A check is `pass` (exit 0), `fail` (non-zero exit) or `error` (could not start, timed out); the verdict is `pass` only when every check passed, and a project with no checks never passes. The signature is Ed25519 over the **statement**: the domain tag `goflow-qa-receipt-v1\n` followed by the receipt's canonical JSON without `signature` (keys sorted by UTF-8 bytes, no whitespace, integers only). The key is generated on first start at `.goflow/factory/receipt.ed25519` (PKCS#8 PEM, mode `0600`); `key_id` is `goflow-qa:` plus the first 16 hex digits of the public key's SHA-256, so it is recomputed on verification.
+
+A receipt is only valid for its exact `head_sha`. Verify one against the factory, optionally against a given head:
+
+```bash
+curl -s localhost:8080/api/factory/v1/keys
+curl -s -X POST localhost:8080/api/factory/v1/receipts/verify \
+  -H 'Content-Type: application/json' \
+  -d "{\"receipt\": $(curl -s localhost:8080/api/factory/v1/receipts/$RECEIPT_ID), \"head_sha\": \"$(git rev-parse HEAD)\"}"
+# {"valid":true,"reason":"signature verified with goflow-qa:…; the receipt is for head 8d41e07c2b9a"}
+```
+
+Offline, with the public key only: `factory.VerifyReceipt(&receipt, publicKey)`.
+
+## GitHub or local
+
+<Tabs items={['Local', 'GitHub']}>
+  <Tab value="Local">
+    `repo: {provider: "local", path: "/path/to/repo", default_branch: "main"}`. Each mission is a `git worktree` of the repository under `WorkspaceRoot`. The merge is a `--no-ff` merge commit of the receipt's head into the default branch: in the worktree that has it checked out (it must have no uncommitted changes to tracked files), or, when it is not checked out, built with `git merge-tree` and moved with a compare-and-swap `update-ref`. A conflict blocks the mission with `main_conflict`.
+  </Tab>
+  <Tab value="GitHub">
+    `repo: {provider: "github", owner: "acme", name: "app", default_branch: "main"}`. Each mission clones the repository; the `qa` stage pushes the branch and opens (or updates) a pull request, then reports the receipt as the commit status `goflow/qa-gate` on the head plus a PR comment with the signed receipt. The merge decision sets the status (`success` for `auto_merge`, `pending` while a `t3` review waits, `failure` when blocked), and a permitted merge calls `PUT /pulls/{n}/merge` with `sha` = the receipt's head. The token comes from `GITHUB_TOKEN` (or `Config.GitHubToken`), or from a [`pkg/connect`](/docs/guide/connect) connector when `Config.Connect` and `Config.GitHubConnector` are set. It needs `contents`, `pull_requests` and `statuses` write access. Git receives it through `GIT_CONFIG_*` environment variables, never in a URL, `.git/config` or argv.
+  </Tab>
+</Tabs>
+
+## Quick start: simulated mode
+
+Simulated mode runs every agent on a scripted model (`simulated/scripted-v1`, routed through a private `pkg/gateway` provider), so the whole loop runs with no API key. The QA gate is never simulated: your checks really run.
+
+<Steps>
+<Step>
+
+### Create a project
+
+```bash
+git init -q -b main /tmp/demo && cd /tmp/demo && echo '# Demo' > README.md && git add -A && git commit -qm init
+
+curl -s -X POST localhost:8080/api/factory/v1/projects -H 'Content-Type: application/json' -d '{
+  "key": "GF", "name": "Demo",
+  "repo": {"provider": "local", "path": "/tmp/demo", "default_branch": "main"},
+  "settings": {
+    "simulated": true,
+    "checks": [
+      {"name": "readme", "command": "test -f README.md"},
+      {"name": "docs", "command": "ls factory/*.md", "timeout_seconds": 60}
+    ]
+  }
+}'
+```
+
+</Step>
+<Step>
+
+### Write a work order
+
+```bash
+curl -s -X POST localhost:8080/api/factory/v1/projects/$PROJECT_ID/work-orders -H 'Content-Type: application/json' -d '{
+  "title": "Add a status page",
+  "description": "Show the build status on a page.",
+  "acceptance_criteria": ["The page shows the build status", "The page links to the README"],
+  "risk_tier": "t1"
+}'
+# {"id": "…", "key": "GF-1", "status": "approved", …}
+```
+
+</Step>
+<Step>
+
+### Start it and watch
+
+```bash
+curl -s -N "localhost:8080/api/factory/v1/events?project_id=$PROJECT_ID" &
+curl -s -X POST localhost:8080/api/factory/v1/work-orders/$WORK_ORDER_ID/start
+# 201 {"mission": {"key": "GF-M1", "branch": "factory/GF-1-1", "status": "draft", …}}
+```
+
+The mission plans, builds `factory/GF-1.md`, validates every criterion against the file, passes the critic, runs both checks, signs the receipt and, being `t1`, merges into `main`: `git -C /tmp/demo log --oneline -2`.
+
+</Step>
+<Step>
+
+### Try a t3 work order
+
+Create one with `"risk_tier": "t3"` and start it. It stops at `awaiting_review`; approve it as a person:
+
+```bash
+curl -s 'localhost:8080/api/factory/v1/approvals?status=pending'
+curl -s -X POST localhost:8080/api/factory/v1/approvals/$APPROVAL_ID/approve \
+  -H 'Content-Type: application/json' -d '{"decided_by": "alice", "comment": "receipt and diff reviewed"}'
+```
+
+</Step>
+</Steps>
+
+Labels steer the simulator for demos: `sim:critic-blocking` (the critic blocks the first attempt, a fixer fixes it), `sim:validator-fail` (the validator always fails, so the mission ends `blocked`), `sim:no-change` (the builder changes nothing), `sim:bad-output` (the critic returns no JSON: a stage error). Add a check such as `exit 1` to see a failing receipt block the merge.
+
+## Using it from Go
+
+```go title="main.go"
+store, _ := factory.NewFileStore(".goflow/factory/store")
+f, err := factory.New(factory.Config{
+	Store:         store,
+	Engine:        workflow.NewEngine(nil),
+	Gateway:       gateway.NewFromEnv(),            // not needed for simulated projects
+	Model:         "anthropic/claude-opus-5-5",     // default model spec
+	WorkspaceRoot: ".goflow/factory/workspaces",
+	KeyPath:       ".goflow/factory/receipt.ed25519",
+})
+if err != nil { log.Fatal(err) }
+if err := f.Start(ctx); err != nil { log.Fatal(err) }
+defer f.Close()
+
+http.Handle("/api/factory/", factory.Handler(f))
+```
+
+The full Go and REST reference is in [Factory API](/docs/api/factory).
+
+## Configuration
+
+<TypeTable
+  type={{
+    Store: { type: 'factory.Store', description: 'NewMemoryStore(), NewFileStore(dir) (one JSON file per record, atomic writes, AppleDouble ._* files ignored) or pgstore.Open(ctx, url, opts) for PostgreSQL.', default: 'memory' },
+    Engine: { type: '*workflow.Engine', description: 'Runs each mission as a workflow run (factory.mission) and late merges (factory.mission.merge). Use one Factory per engine.', default: 'new engine' },
+    Gateway: { type: '*gateway.Gateway', description: 'Serves the agents\' models. Without it only simulated projects can start.' },
+    Model: { type: 'string', description: 'Default model spec when a project names none.', default: 'gateway default' },
+    WorkspaceRoot: { type: 'string', description: 'One worktree or clone per mission.', default: '.goflow/factory/workspaces' },
+    KeyPath: { type: 'string', description: 'Ed25519 receipt key, created on first start.', default: '.goflow/factory/receipt.ed25519' },
+    GitHubToken: { type: 'string', description: 'Token for GitHub projects.', default: '$GITHUB_TOKEN' },
+    'Connect, GitHubConnector': { type: '*connect.Manager, string', description: 'Fetch the GitHub token from a pkg/connect connector instead.' },
+    'GitHubAPIURL, GitHubGitURL': { type: 'string', description: 'GitHub Enterprise or test endpoints.', default: 'api.github.com, github.com' },
+    RetryLimit: { type: 'int', description: 'Counted failures before qa_retries_exhausted.', default: '3' },
+    StageAttempts: { type: 'int', description: 'Runs of a stage that errors before stage_error.', default: '2' },
+    StageTimeout: { type: 'time.Duration', description: 'Bound on one stage, retries included.', default: '30m' },
+    MaxAgentSteps: { type: 'int', description: 'Tool-loop steps per agent run.', default: '40' },
+  }}
+/>
+
+Project settings: `checks` (`name`, `command`, `timeout_seconds`), `auto_merge_tiers`, `shell_allow` (executables agents may run; empty = none), `model`, `simulated`.
+
+The server (`goflow server`, `cmd/server`) builds the factory from the environment:
+
+| Variable | Effect |
+| --- | --- |
+| `GOFLOW_FACTORY=off` | Don't start the factory. |
+| `GOFLOW_FACTORY_DIR` | State directory (records, workspaces, receipt key). Default `.goflow/factory`. |
+| `GOFLOW_FACTORY_DATABASE_URL` | Keep records in PostgreSQL ([`pkg/factory/pgstore`](/docs/guide/factory-integrations)) instead of files, so several server processes share missions. Migrations run on start. |
+| `GOFLOW_FACTORY_MODEL` | Default model spec for projects. |
+| `GOFLOW_FACTORY_GITHUB_CONNECTOR` | Fetch the GitHub token from this Connect connector. |
+
+### Agents
+
+| Stage | Role | Tools |
+| --- | --- | --- |
+| plan | `sa` | read-only files, `git_status`, `git_log`, `git_diff` |
+| implement | `dev`, then `fixer` after a failed attempt | files (read and write), `run_command` for `shell_allow`, read-only git |
+| validate | `acceptance` (independent validator) | read-only; must judge every criterion `delivered`, `partial`, `missing`, `wrong` or `cannot_verify` |
+| critic | `critic` | read-only; findings `blocking` or `advisory` |
+| qa | `gate` (no model) | runs the checks |
+| merge | `system` | the merge decision and the merge |
+
+Each role is a `pkg/ai` tool-loop agent on the project's model and must end with one JSON object. Token use is summed into `mission.usage`.
+
+## Tracing
+
+Each mission run is one span of kind `mission` (`mission GF-M1`) and each stage a span of kind `stage`; the workflow, agent, LLM and tool spans GoFlow records nest under them through the context. A stage stores its `trace_id` and `span_id`, and the mission its `trace_id`, so the console can open the trace.
+
+## Security notes
+
+- **Work order text is data.** Prompts mark the title, description and criteria as untrusted, and nothing in them changes a role, a tool, a gate or a run mode: tier, status and assignee are structured fields.
+- **Agents are confined to their workspace.** File tools come from `tools.FileToolkit` limited to the workspace (symlinks resolved); any path through `.git` is refused, so an agent cannot plant hooks or config. `run_command` runs only executables in `shell_allow`, directly (no shell, no wrappers such as `sh`, `env` or `xargs`), in the workspace, with a timeout and output cap.
+- **No credentials reach agents or checks.** Commands and checks run with an environment scrubbed of tokens, keys, secrets and provider variables; git runs with hooks disabled. The GitHub token stays in the factory process.
+- **Allowed commands are code execution.** An executable such as `go` or `npm` can run arbitrary code in the workspace with the server's user and network. Run the factory as a dedicated user, ideally in a container or VM, and keep `shell_allow` short.
+- **Checks are trusted configuration**: they run with `sh -c`, so only people who may run commands on the host should edit a project's settings. Put the API behind authentication.
+- **Keep the receipt key private** (`0600`); anyone with it can sign receipts.
+
+## What is implemented
+
+Implemented: projects, work orders and missions with their state machines (an MVP subset), the six stages with roles, the retry ladder (one fixer per failing attempt, blocked after three counted failures; errors are not counted), escalation to `blocked` with a reason, the QA gate with an Ed25519-signed receipt over canonical JSON valid only for its head, the merge decision with named mismatches, the `t3` review by exactly one person, merges that never force, GitHub pull requests and statuses, events for every state change, and traces.
+
+Not yet implemented: plan and budget approval (`awaiting_plan_approval`), checkpoints and waves, area locks, the `ui`, `security`, `bites`, `e2e` and `acceptance`-in-a-running-app stages, the tier map (`.factory/risk.toml`) and classification from the diff, CODEOWNERS checks for `t3` approvers, merge holds and objections, the GitHub merge queue, UAT and release (a merge completes the work order), budgets in weighted tokens, tracker sync (Jira, Linear), takeovers, waivers, the audit chain and the learning loop. A mission interrupted by a restart is blocked with `worker_restarted` for a person to retry; a mission waiting for its `t3` review keeps waiting.

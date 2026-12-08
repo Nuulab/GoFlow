@@ -1,0 +1,293 @@
+---
+title: Agents
+description: Build ReAct-style agents that reason over a task, call tools from a registry and return a final answer.
+icon: Bot
+---
+
+An agent pairs an LLM (`core.LLM`) with a tool registry (`*tools.Registry`). On each iteration it asks the model what to do next, runs the chosen tool, feeds the observation back, and stops when the model returns a final answer or the iteration limit is hit.
+
+<AgentBuilder />
+
+## Create and run an agent
+
+```go title="main.go"
+import (
+    "github.com/nuulab/goflow/pkg/agent"
+    "github.com/nuulab/goflow/pkg/llm/openai"
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+llm := openai.New("") // reads OPENAI_API_KEY
+
+registry := tools.NewRegistry()
+_ = registry.Register(tools.CalculatorTool())
+
+a := agent.New(llm, registry, agent.WithMaxIterations(10))
+
+result, err := a.Run(ctx, "What is 25 * 4?")
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(result.Output)
+```
+
+`agent.New` never fails; errors surface from `Run`. Any provider that implements `core.LLM` works, see [LLM providers](/docs/guide/llms).
+
+## How the loop works
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant App
+  participant Agent
+  participant LLM
+  participant Tool
+  App->>Agent: Run(ctx, task)
+  loop until final_answer or MaxIterations
+    Agent->>LLM: GenerateChat(messages)
+    LLM-->>Agent: thought + {"action": ..., "action_input": ...}
+    alt action == final_answer
+      Agent-->>App: RunResult{Output}
+    else tool call
+      Agent->>Tool: Execute(ctx, input)
+      Tool-->>Agent: observation
+      Agent->>Agent: append "Observation: ..." as a user message
+    end
+  end`}
+/>
+
+The agent does not use provider-native function calling. The system prompt tells the model to reply with a JSON object:
+
+```json
+{"action": "calculator", "action_input": {"operation": "multiply", "a": 25, "b": 4}}
+```
+
+and to finish with `{"action": "final_answer", "action_input": "..."}`. Text before the JSON is treated as the model's thought. The agent appends the list of registered tools (name and description) to the system prompt automatically.
+
+How `action_input` reaches the tool:
+
+- A JSON object or array is passed to `Tool.Execute` as raw JSON.
+- A JSON string is unquoted first, so `"action_input": "2+2"` arrives as `2+2`.
+- If the reply has no parseable JSON, the step records an error observation asking the model to answer in JSON and the loop continues, so the model can self-correct.
+
+<Callout type="info">
+  For native tool calling (OpenAI, Anthropic and Gemini `tool_calls`), structured output and token usage, use the `ToolLoopAgent` in the [AI SDK](/docs/guide/ai-sdk).
+</Callout>
+
+## Options
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `WithMaxIterations(n)` | Maximum think/act cycles before `Run` returns an error | `10` |
+| `WithSystemPrompt(s)` | Replaces the whole system prompt | Built-in JSON protocol prompt |
+| `WithVerbose(b)` | Sets `Config.Verbose` (not read by the loop today) | `false` |
+| `WithMemory(m)` | Replaces the memory implementation | `NewBufferMemory(20)` |
+| `WithHooks(h)` | Lifecycle callbacks | none |
+| `WithConfig(cfg)` | Replaces the whole `Config` | `DefaultConfig()` |
+
+<TypeTable
+  type={{
+    MaxIterations: { type: 'int', description: 'Upper bound on think/act cycles.', default: '10' },
+    SystemPrompt: { type: 'string', description: 'Prompt sent as the first message. Tool descriptions are appended to it.', default: 'built-in protocol prompt' },
+    Verbose: { type: 'bool', description: 'Reserved. Use hooks for logging.', default: 'false' },
+    StopOnError: { type: 'bool', description: 'Return immediately when a step fails with an LLM error, instead of trying the next iteration.', default: 'false' },
+  }}
+/>
+
+`StopOnError` has no option function; set it through `WithConfig`:
+
+```go
+cfg := agent.DefaultConfig()
+cfg.StopOnError = true
+a := agent.New(llm, registry, agent.WithConfig(cfg))
+```
+
+### Timeouts and cancellation
+
+There is no timeout option. Bound a run with the context:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+defer cancel()
+result, err := a.Run(ctx, task)
+```
+
+The context is checked before every iteration and after every step, and passed to the LLM and tools. If it is cancelled while a tool runs, `Run` returns right away even when the tool ignores `ctx` (the tool's goroutine is left to finish on its own). A cancelled run returns `ctx.Err()` (`context.Canceled` or `context.DeadlineExceeded`) together with the partial `*RunResult`.
+
+`a.Cancel()` stops the run currently in progress on that agent from another goroutine (for example a "stop" button) and reports whether one was running.
+
+### Custom system prompts
+
+<Callout type="warn" title="Keep the JSON protocol">
+  `WithSystemPrompt` replaces the default prompt, including the instructions that tell the model to answer in `{"action": ..., "action_input": ...}` form. A prompt like `"You are a helpful assistant."` on its own makes the model reply in prose and the agent never reaches a final answer. Prepend your persona to the default prompt instead.
+</Callout>
+
+```go
+prompt := "You are a research assistant. Cite sources.\n\n" + agent.DefaultConfig().SystemPrompt
+a := agent.New(llm, registry, agent.WithSystemPrompt(prompt))
+```
+
+`Agent.Name()` is derived from the prompt: a prompt starting `You are a researcher.` yields the name `researcher`. Multi-agent networks key agents by this name.
+
+## Results
+
+`Run` returns a `*RunResult` even when it also returns an error, so you can inspect partial progress.
+
+```go
+type RunResult struct {
+    Output     string           // final answer
+    Steps      []StepResult     // every iteration
+    Iterations int              // think/act cycles performed
+    Error      error            // last error seen, if any
+    ToolCalls  []ToolCallRecord // Name, Input, Output for each tool call
+}
+
+type StepResult struct {
+    Action      AgentAction // Action, ActionInput, Thought, RawResponse
+    Observation string      // tool output or error text
+    Error       error
+    IsFinal     bool
+}
+```
+
+`Run` returns an error when the context is cancelled (or `Cancel` is called), when `StopOnError` is set and the LLM call fails, or when `MaxIterations` is reached without a final answer (`agent reached max iterations (N) without final answer`). Tool errors are not fatal: they become an observation such as `Error executing tool 'x': ...` and the model can try again.
+
+## Lifecycle hooks
+
+Hooks observe a run without changing it. Build them with the fluent builder:
+
+```go
+hooks := agent.NewHooks().
+    OnStart(func(ctx context.Context, task string) {
+        log.Println("start:", task)
+    }).
+    OnThought(func(ctx context.Context, thought string) {
+        log.Println("thought:", thought)
+    }).
+    OnToolCall(func(ctx context.Context, name, input string) {
+        log.Printf("tool %s(%s)", name, input)
+    }).
+    OnToolResult(func(ctx context.Context, name, output string, err error) {
+        log.Printf("tool %s -> %q err=%v", name, output, err)
+    }).
+    OnComplete(func(ctx context.Context, r *agent.RunResult) {
+        log.Printf("done after %d iterations", r.Iterations)
+    }).
+    Build()
+
+a := agent.New(llm, registry, agent.WithHooks(hooks))
+```
+
+| Hook | Fires |
+| --- | --- |
+| `OnStart(ctx, task)` | Once, when `Run` begins |
+| `OnBeforeStep(ctx, iteration)` | Before each iteration (1-based) |
+| `OnThought(ctx, thought)` | When the reply has text before the JSON action |
+| `OnToolCall(ctx, name, input)` | Before a tool executes |
+| `OnToolResult(ctx, name, output, err)` | After a tool returns |
+| `OnAfterStep(ctx, step)` | After each iteration |
+| `OnError(ctx, err)` | On LLM errors, cancellation and the max-iterations error |
+| `OnComplete(ctx, result)` | Always, when `Run` returns |
+
+Ready-made sets:
+
+```go
+agent.WithHooks(agent.LoggingHooks(log.Printf)) // one log line per event
+agent.WithHooks(agent.DebugHooks())             // verbose println output
+
+hooks, m := agent.MetricsHooks() // returns *Hooks and *AgentMetrics
+a := agent.New(llm, registry, agent.WithHooks(*hooks))
+// after Run: m.TotalSteps, m.ToolCalls, m.ToolUsage, m.Errors, m.Duration, m.Success
+```
+
+Only one `Hooks` value is active per agent; a second `WithHooks` replaces the first. To export Prometheus counters, call the [metrics package](/docs/guide/scaling#metrics) from your hooks.
+
+## Memory
+
+The agent writes every task, assistant reply and observation to its `Memory`, and each `Run` starts from it: the conversation is the system prompt, a `SummaryMemory` summary if there is one, the messages in memory from earlier runs, then the new task. A second `Run` therefore remembers the first.
+
+| Implementation | Behaviour |
+| --- | --- |
+| `NewBufferMemory(n)` | Keeps the last `n` messages (default for new agents, `n = 20`) |
+| `NewWindowMemory(n)` | Keeps `n` messages, evicting from the middle and preserving system messages and the first message |
+| `NewSummaryMemory(llm, n)` | When `n` messages accumulate, summarizes older ones with the LLM in the background; `GetSummary()` returns the summary |
+
+```go
+mem := agent.NewWindowMemory(30)
+a := agent.New(llm, registry, agent.WithMemory(mem))
+
+_, _ = a.Run(ctx, "My name is Alice.")
+result, _ := a.Run(ctx, "What is my name?") // sees the first exchange
+```
+
+The memory size bounds how much history is replayed, including intermediate tool calls and observations. Implement the `Memory` interface (`Add`, `Get`, `GetContext`, `Clear`) to back it with your own store; `a.Memory()` returns the active one. `a.Reset()` clears both the message history and the memory, so the next `Run` starts fresh.
+
+## Streaming steps
+
+`Run` returns only when the agent finishes. To follow a run as it happens, use `RunWithEvents` (callback) or `Stream` (channel):
+
+```go
+result, err := a.RunWithEvents(ctx, task, func(ev agent.RunEvent) {
+    switch ev.Type {
+    case agent.EventThought:
+        fmt.Println("thinking:", ev.Content)
+    case agent.EventToolCall:
+        fmt.Printf("calling %s(%s)\n", ev.Tool, ev.Input)
+    case agent.EventToolResult:
+        fmt.Printf("%s -> %s %s\n", ev.Tool, ev.Output, ev.Error)
+    case agent.EventToken:
+        fmt.Print(ev.Content) // only with WithStreamTokens(true)
+    }
+})
+```
+
+```go
+for ev := range a.Stream(ctx, task) {
+    data, _ := json.Marshal(ev) // ready for SSE or WebSocket
+    fmt.Fprintf(w, "data: %s\n\n", data)
+    if ev.Type == agent.EventDone || ev.Type == agent.EventError {
+        // ev.Result holds the *RunResult; ev.Err the error
+    }
+}
+```
+
+| Event | Fields | When |
+| --- | --- | --- |
+| `start` | `Content` = task | Run began |
+| `token` | `Content` = chunk | LLM output chunk, only with `WithStreamTokens(true)` |
+| `thought` | `Content` | Text before the JSON action |
+| `tool_call` | `Tool`, `Input` | Before a tool runs |
+| `tool_result` | `Tool`, `Output`, `Error` | After a tool returns |
+| `step` | `Step` (`*StepResult`), `Content` = observation | After each iteration |
+| `done` | `Content` = output, `Result` | Last event of a successful run |
+| `error` | `Error`, `Err`, `Result` | Last event of a failed or cancelled run |
+
+Every event has `Iteration` and `Time`; `Step`, `Result` and `Err` are not serialized to JSON. Hooks still fire alongside events. The callback runs on the run's goroutine, so keep it fast. `Stream` closes its channel after the last event; if you stop reading, cancel `ctx` so the run can finish.
+
+`WithStreamTokens(true)` makes `RunWithEvents` and `Stream` call `llm.StreamChat` and emit `token` events (falling back to `GenerateChat` when streaming fails to start). Plain `Run` never streams.
+
+`StreamingLoop` (`OnThought`, `OnAction`, `OnResult`) is a thin wrapper over `RunWithEvents`.
+
+## Plan-and-execute
+
+`PlanExecuteLoop` asks the LLM for a JSON plan (`{"goal": ..., "steps": [...]}`) up front, then runs each step through an agent (at most 5 iterations per step), passing earlier step results as context:
+
+```go
+pe := agent.NewPlanExecuteLoop(llm, registry)
+res, err := pe.Execute(ctx, "Research three Go web frameworks and compare them")
+// res.Plan.Steps, res.StepResults[i].Observation, res.FinalOutput
+```
+
+A failed step is recorded in `StepResults[i].Error` and the loop moves on. `FinalOutput` is a plain-text digest of the step observations, not an LLM-written summary.
+
+## Concurrency
+
+`Run`, `RunWithEvents` and `Stream` calls on one `*agent.Agent` are serialized: a second call waits until the first finishes, and both share the agent's memory. For parallel work, create one agent per goroutine or request. `Cancel`, `GetMessages` and `Reset` are safe to call during a run. Tool registries are safe to share.
+
+## Next
+
+<Cards>
+  <Card title="Tools" href="/docs/guide/tools" description="Built-in tools, toolkits and writing your own." />
+  <Card title="Multi-agent systems" href="/docs/guide/multi-agent" description="Supervisors, pipelines, consensus, hierarchies and networks." />
+  <Card title="LLM providers" href="/docs/guide/llms" description="OpenAI, Anthropic, Gemini or your own model." />
+  <Card title="Agent API reference" href="/docs/api/agent" description="Every exported type and function in pkg/agent." />
+</Cards>

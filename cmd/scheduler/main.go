@@ -1,4 +1,5 @@
-// GoFlow Scheduler - Runs cron jobs in Swarm mode
+// Command scheduler runs the GoFlow cron scheduler only (same as
+// `server -mode scheduler`).
 package main
 
 import (
@@ -10,86 +11,23 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/nuulab/goflow/pkg/queue"
-	"github.com/nuulab/goflow/pkg/workflow"
+	"github.com/nuulab/goflow/internal/app"
 )
 
 func main() {
-	// Flags
-	redisAddr := flag.String("redis", "localhost:6379", "Redis/DragonflyDB address")
-	flag.Parse()
-
-	// Environment overrides
-	if envRedis := os.Getenv("GOFLOW_REDIS"); envRedis != "" {
-		*redisAddr = envRedis
-	}
-
-	// Banner
-	fmt.Println("⏰ GoFlow Scheduler")
-	fmt.Printf("   Redis: %s\n", *redisAddr)
-
-	// Connect to queue
-	q, err := queue.NewDragonflyQueue(queue.Config{
-		Address:   *redisAddr,
-		QueueName: "goflow:jobs",
-	})
+	cfg, err := app.ParseFlags(flag.CommandLine, os.Args[1:], os.Getenv, app.ModeScheduler)
 	if err != nil {
-		log.Fatalf("Failed to connect to queue: %v", err)
+		os.Exit(2)
 	}
-	log.Println("✅ Connected to queue")
+	fmt.Fprint(os.Stderr, app.Banner)
 
-	// Create workflow engine
-	engine := workflow.NewEngine(nil)
-
-	// Create cron scheduler
-	cron := workflow.NewCron(engine)
-
-	// Register scheduled jobs from environment or config
-	// In production, load from config file or database
-	registerScheduledJobs(cron, q)
-
-	// Graceful shutdown
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		log.Println("\n🛑 Shutting down scheduler...")
-		cancel()
-		cron.Stop()
-	}()
-
-	// Start scheduler
-	log.Println("🚀 Starting scheduler...")
-	cron.Start(ctx)
-
-	// Keep running
-	<-ctx.Done()
-	log.Println("👋 Scheduler stopped")
-}
-
-// registerScheduledJobs registers cron jobs
-// In production, load from config or database
-func registerScheduledJobs(cron *workflow.Cron, q queue.Queue) {
-	// Example scheduled jobs
-	schedules := []struct {
-		ID         string
-		Workflow   string
-		Expression string
-	}{
-		// {"daily-report", "generate_report", "@daily"},
-		// {"hourly-sync", "sync_data", "@hourly"},
-		// {"every-5m", "health_check", "*/5 * * * *"},
+	a, err := app.New(cfg)
+	if err != nil {
+		log.Fatalf("goflow: %v", err)
 	}
-
-	for _, s := range schedules {
-		if err := cron.Add(s.ID, s.Workflow, s.Expression, nil); err != nil {
-			log.Printf("⚠️  Failed to add schedule %s: %v", s.ID, err)
-		} else {
-			log.Printf("📅 Scheduled: %s (%s)", s.ID, s.Expression)
-		}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := a.Run(ctx); err != nil {
+		log.Fatalf("goflow: %v", err)
 	}
-
-	log.Printf("📋 Registered %d scheduled jobs", len(schedules))
 }

@@ -1,0 +1,147 @@
+---
+title: goflow workflow
+description: Start, inspect, signal, pause, and resume workflow runs on a running GoFlow API server.
+icon: Workflow
+---
+
+`goflow workflow` controls workflow runs through the API server at `api.url` (default `http://localhost:8080`), sending the API key when one is set. Every subcommand exits with status 1 on failure.
+
+```bash title="Usage"
+goflow workflow <command> [flags]
+```
+
+| Command | Endpoint |
+| --- | --- |
+| `goflow workflow list` | `GET /api/workflows` |
+| `goflow workflow start <workflow-name>` | `POST /api/workflows/:name/start` |
+| `goflow workflow status <run-id>` | `GET /api/workflows/:id` |
+| `goflow workflow signal <run-id> <signal-name>` | `POST /api/workflows/:id/signal` |
+| `goflow workflow pause <run-id>` | `POST /api/workflows/:id/pause` |
+| `goflow workflow resume <run-id>` | `POST /api/workflows/:id/resume` |
+
+`start` takes a registered workflow name. Every other command takes the **run ID** printed by `start` (for example `ai_generate-1765102500000000000-1`).
+
+Servers started with `goflow server` or `cmd/server` register two workflows, `agent_task` and `ai_generate`, plus any added through [registration hooks](/docs/cli/service#registration-hooks). Their inputs are the same as the [built-in jobs](/docs/cli/service#built-in-jobs-and-workflows).
+
+## workflow list
+
+List runs started through the server, newest first.
+
+```bash title="Usage"
+goflow workflow list
+```
+
+```text title="Output"
+🔄 Workflow Runs
+
+ID                                 WORKFLOW     STATUS     STEP       STARTED
+ai_generate-1765102500000000000-1  ai_generate  completed  completed  2026-12-07 10:15:00
+```
+
+## workflow start
+
+Start a new run.
+
+```bash title="Usage"
+goflow workflow start <workflow-name> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--input` | `-i` | `{}` | Initial input as a JSON object, sent as `input`. |
+
+```bash title="Examples"
+goflow workflow start agent_task -i '{"task":"Summarize https://example.com","tools":["web"]}'
+goflow workflow start ai_generate -i '{"prompt":"Write a haiku about queues"}'
+```
+
+```text title="Output"
+✓ Workflow started: ai_generate (ai_generate-1765102500000000000-1)
+```
+
+Starting a name that isn't registered fails with `API error (404): workflow not found: <name>`.
+
+## workflow status
+
+```bash title="Usage"
+goflow workflow status <run-id> [flags]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--json` | `false` | Print the raw JSON record. |
+
+The command prints the server's run record:
+
+| Field | Description |
+| --- | --- |
+| `id`, `name` | Run ID and workflow name. |
+| `status` | `running`, `paused`, `completed`, `failed`, ... (synced from the engine). |
+| `current_state`, `current_step` | Current lifecycle state from `states` (`started`, `running`, `completed`) and the engine's step index. |
+| `started_at`, `created_at`, `completed_at` | Timestamps. |
+| `input`, `result`, `error` | The run's input, its result once finished, and the last error. |
+
+```bash title="Example"
+goflow workflow status ai_generate-1765102500000000000-1
+```
+
+```text title="Output"
+Workflow run: ai_generate-1765102500000000000-1
+Workflow:   ai_generate
+Status:     completed
+Step:       completed (1)
+Started:    2026-12-07T10:15:00-06:00
+Completed:  2026-12-07T10:15:02-06:00 (1.842s)
+Input:
+{
+  "prompt": "Write a haiku about queues"
+}
+Result:
+{ ... }
+```
+
+## workflow signal
+
+Send a named signal with optional JSON data.
+
+```bash title="Usage"
+goflow workflow signal <run-id> <signal-name> [flags]
+```
+
+| Flag | Shorthand | Default | Description |
+| --- | --- | --- | --- |
+| `--data` | `-d` | `{}` | Signal data as a JSON string. |
+
+```bash title="Example"
+goflow workflow signal order-process-1765102500000000000-1 approved -d '{"approver":"ops@example.com"}'
+```
+
+```text title="Output"
+✓ Signal approved sent to order-process-1765102500000000000-1
+```
+
+## workflow pause
+
+```bash title="Usage"
+goflow workflow pause <run-id>
+```
+
+Pauses a live run in the engine. It stops before its next step until resumed.
+
+## workflow resume
+
+```bash title="Usage"
+goflow workflow resume <run-id>
+```
+
+Unpauses a paused run, or reloads a persisted run and continues it from its saved step.
+
+## Not available in the CLI
+
+Hook resumption (`POST /api/workflows/hooks/:token`), webhooks, and step streaming (`GET /api/workflows/:id/stream`) have no dedicated commands. Use the [REST API](/docs/api/rest#workflows), the [SDK](/docs/sdk/workflows), or the `goflow.workflow_resume_hook` tool through [`goflow tools call`](/docs/cli/tools#tools-call).
+
+## Related
+
+- [Workflows guide](/docs/guide/workflows)
+- [Durable workflows](/docs/guide/durable-workflows)
+- [Cron jobs](/docs/cli/service#cron-jobs)

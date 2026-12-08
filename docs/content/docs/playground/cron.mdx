@@ -1,0 +1,33 @@
+---
+title: Cron Lab
+description: Validate cron expressions with GoFlow's own parser and preview the next runs in your timezone.
+icon: CalendarClock
+full: true
+---
+
+This lab is a line-by-line port of `workflow.ParseCron` and `CronExpression.Next`. If it errors here, `cron.Add` errors too.
+
+<CronPlayground />
+
+## Supported syntax
+
+| Form | Example | Notes |
+| --- | --- | --- |
+| Five fields | `30 9 * * 1-5` | minute hour day-of-month month day-of-week (0 or 7 = Sunday) |
+| Steps | `*/15`, `1-30/5`, `5/15` | `a/n` runs from `a` to the field maximum |
+| Ranges and lists | `0 9,13 1-7 * *` | |
+| Names | `0 9 * JAN-MAR MON-FRI` | Case-insensitive month and weekday names |
+| Macros | `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`, `@annually` | |
+| Intervals | `@every 15m`, `@every 90m`, `@every 36h` | Exact interval (at least `1s`), anchored when the schedule is added |
+
+<Callout type="info" title="Semantics">
+  - **Day OR weekday.** When both day-of-month and day-of-week are restricted, a day matches if **either** matches, as in classic cron: `0 9 1-7 * 1` runs on days 1–7 and on every Monday. A field covering its whole range (such as `1-31`) counts as unrestricted.
+  - **Exact `@every`.** `@every 90m` runs every 90 minutes, counted from the moment `cron.Add` (or `Enable`) is called, so the preview assumes the schedule is added now.
+  - **Impossible expressions are errors.** `0 0 30 2 *` is rejected by `ParseCron` and `cron.Add`. Rare dates such as `0 0 29 2 *` work: the search covers nine years.
+  - The scheduler checks schedules every second in the process's local time zone. Times skipped by a daylight-saving change don't fire that day.
+</Callout>
+
+<Cards>
+  <Card title="Workflows guide" href="/docs/guide/workflows" description="Register workflows and attach schedules." />
+  <Card title="Workflow reference" href="/docs/api/workflow" description="Cron, Schedule and helper functions." />
+</Cards>

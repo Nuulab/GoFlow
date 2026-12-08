@@ -1,0 +1,17 @@
+{
+  "socket": "/run/goflow/sandbox.sock",
+  "docker": {
+    "socket": "/var/run/docker.sock",
+    "pullPolicy": "missing"
+  },
+  "policy": {
+    "imageRegistries": ["docker.io/library/alpine", "docker.io/library/golang", "docker.io/library/node", "docker.io/library/python"],
+    "allowUnpinnedImages": true,
+    "envNames": ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "GOFLOW_*", "CI", "TZ", "LANG", "GOCACHE", "GOMODCACHE", "GOFLAGS", "NPM_CONFIG_CACHE", "PIP_CACHE_DIR"],
+    "runtimes": ["runsc"],
+    "maxCpu": 4,
+    "maxMemoryMb": 8192,
+    "maxPids": 1024
+  },
+  "reapEvery": "1m"
+}

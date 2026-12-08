@@ -1,0 +1,304 @@
+---
+title: Tracing
+description: Follow any run end to end, from the inbound request through queue jobs, workflow steps, agent iterations, tool calls and every LLM gateway attempt, then browse it in the console, persist it to disk or export it to Jaeger, Tempo or Honeycomb.
+icon: Activity
+---
+
+GoFlow records what it does as a tree of **spans**. One trace follows a unit of work across every package it touches: the HTTP request that enqueued a job, the worker that ran it, the workflow it started, each step, the agent inside a step, its tool calls and each LLM call the gateway made, including the attempts that failed over.
+
+Tracing lives in `github.com/nuulab/goflow/pkg/trace` and has no dependencies outside the standard library. It is **off until you install a recorder**: without one, `trace.Start` returns a nil span after a single context lookup, and every span method is nil-safe.
+
+## The span tree
+
+A job enqueued by an API request that runs a workflow with an agent step looks like this:
+
+<Mermaid
+  chart={`graph TD
+  H["http · POST /api/queue/enqueue"] --> E["internal · enqueue onboarding"]
+  E -.->|trace ids on job.Metadata| J["job · onboarding (attempt 1)"]
+  E -.-> J2["job · onboarding (attempt 2, after a retry event)"]
+  J2 --> W["workflow · onboarding"]
+  W --> S1["step · charge (retry events)"]
+  W --> S2["step · approve (await.approval events)"]
+  W --> S3["step · research"]
+  S3 --> A["agent · researcher"]
+  A --> I1["internal · iteration 1 (thought event)"]
+  I1 --> L1["llm · openai/gpt-5 (error, failover event)"]
+  I1 --> L2["llm · anthropic/claude-sonnet-5-5"]
+  I1 --> T["tool · crm.search_customers"]
+  A --> I2["internal · iteration 2 (final_answer event)"]
+  I2 --> L3["llm · anthropic/claude-sonnet-5-5"]
+  W --> C["step · compensate charge (on failure)"]`}
+/>
+
+The dotted edges cross a process boundary: the enqueue span's ids are stored on the job, and the worker that dequeues it, in this process or another, starts the job span with that parent. Each retry is a sibling attempt under the same enqueue span.
+
+## Concepts
+
+<TypeTable
+  type={{
+    Trace: { type: 'trace id', description: '32 hex chars. Every span of one run shares it.' },
+    Span: { type: 'span id', description: '16 hex chars, plus a parent id (empty for a root), name, kind, status, start/end, attributes, events, and input/output previews.' },
+    Kind: { type: 'string', description: 'workflow, step, job, agent, llm, tool, http, mission, stage or internal.' },
+    Status: { type: 'string', description: 'running, ok, error or cancelled (an error wrapping context.Canceled).' },
+    Event: { type: '{time, name, attrs}', description: 'A point in time inside a span: a retry, a signal, a failover, a thought. At most 256 per span.' },
+    Recorder: { type: 'interface', description: 'Receives an immutable SpanData snapshot when a span starts (OnStart) and ends (OnEnd).' },
+  }}
+/>
+
+Spans travel through `context.Context`. A span started from a context that already carries one becomes its child, so passing `ctx` along is all it takes for work to nest. String attributes, errors and the `Input`/`Output` previews are truncated to `trace.MaxPreviewBytes` (4 KiB).
+
+## Enable tracing
+
+Install a recorder once at startup. `MemoryStore` keeps the most recent traces in memory (2,000 by default, oldest evicted first), serves the console and implements `Recorder`:
+
+```go title="main.go"
+import "github.com/nuulab/goflow/pkg/trace"
+
+store := trace.NewMemoryStore(5000)
+trace.SetRecorder(store)
+```
+
+Fan out to several recorders with `trace.Multi`, for example to keep traces across restarts and send them to a tracing backend:
+
+```go title="main.go"
+store, err := trace.RestoreMemoryStore("data/traces/spans.jsonl", 5000) // reload previous runs
+if err != nil {
+    log.Printf("trace restore: %v", err)
+}
+file, err := trace.NewFileRecorder(trace.FileRecorderOptions{Path: "data/traces/spans.jsonl"})
+if err != nil {
+    log.Fatal(err)
+}
+defer file.Close()
+
+recorders := trace.Multi{store, file}
+if cfg, ok := trace.OTLPConfigFromEnv(); ok {
+    exp, err := trace.NewOTLPExporter(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer exp.Shutdown(context.Background())
+    recorders = append(recorders, exp)
+}
+trace.SetRecorder(recorders)
+```
+
+`trace.WithRecorder(ctx, r)` overrides the recorder for one context, which is how the package tests assert span trees without touching global state. `trace.Enabled(ctx)` reports whether spans started from `ctx` are recorded.
+
+### Serve the API
+
+The API server mounts the middleware around its mux and the trace handler under `/api/traces`:
+
+```go
+mux.Handle("/api/traces", trace.Handler(store))
+mux.Handle("/api/traces/", trace.Handler(store))
+
+handler := trace.Middleware(mux) // one http span per request
+```
+
+## What gets recorded
+
+Every instrumented package uses the same attribute keys (constants in `trace`, such as `trace.AttrRunID`), so a search like `attr=run_id:onboarding-17…` finds the trace no matter which span carries it.
+
+| Kind | Spans | Attributes |
+| --- | --- | --- |
+| `http` | One per inbound request (`trace.Middleware`) and per standalone webhook request | `http.method`, `http.route` (the ServeMux pattern), `http.path`, `http.status`, `http.bytes`, `remote_addr`. Status ≥ 500 is an error. |
+| `internal` | `enqueue <type>` when a traced context enqueues a job | `job_id`, `job_type`, `queue`, `priority`, `run_at` |
+| `job` | One per handler attempt (`Worker`, `PartitionedWorker`, `BatchProcessor`), named after the job type; `batch <type>` for a batch | `job_id`, `job_type`, `attempt` (1-based), `max_retries`, `worker_id`, `queue_wait_ms`, `shard`, `dlq`; events `retry` and `dlq`. Batches: `batch_size`, `job_ids`, `failed`; each job span links back with `batch_trace_id` / `batch_span_id`. |
+| `workflow` | One per execution of a run (a resumed run gets a new one) | `run_id`, `workflow`, `workflow_id`, `version`, `status` (completed, failed, compensated), `resumed`, `resumed_from_step`, `trigger=cron` and `cron_schedule_id`; events `paused`, `unpaused`, `error_handled`, `compensated` |
+| `step` | One per step, nested for `If`, `Loop` and `Parallel` children; `compensate <step>` per saga compensation | `run_id`, `step`, `step_type`, `step_index`, `attempts`, `branch` (If), `iterations` (Loop), `signal`, `approvers`, `child_run_id`; events `retry`, `await.signal`, `signal.received`, `await.approval`, `approval.granted`, `approval.rejected`, `await.timeout`, `hook.wait`, `hook.resumed`, `webhook.wait`, `webhook.received` |
+| `agent` | One per `agent.Agent` run (named after `WithID`), `supervisor`, `team`, `pipeline`, `network <name>`, and `ai.generate` / `ai.stream` for the AI SDK tool loop | `agent_id`, `max_iterations`, `tools`, `iterations`, `tool_calls`, `routed_to`, `members`, `stages`; AI SDK: `mode`, `steps`, `stopped_by`, `finish_reason`, `tokens_in`, `tokens_out`, `pending_approvals`; events `route`, `spawn`, `stage` |
+| `internal` | `iteration N` per agent think/act cycle, `ai.step N` per AI SDK model round trip | `iteration`, `action`, `error` (recoverable); events `thought`, `parse_error`, `final_answer`, `approval.requested` |
+| `llm` | One per gateway attempt, named `provider/model`. Direct (non-gateway) model calls from agents and the AI SDK get one span named `llm` or `embed`. | `provider`, `model`, `attempt`, `byok`, `operation` (chat, stream, embed), `model_spec`, `latency_ms`, `ttft_ms` (streams), `tokens_in`, `tokens_out`, `tokens_total`, `cost_usd`, `finish_reason`, `tool_calls`, `error`, `cooldown_until`, `in_cooldown`; event `failover` with `from`, `to`, `reason` |
+| `tool` | One per tool call: agent tools, AI SDK tools, `toolhub` calls (direct and remote), and `codemode.run` per script | `tool`, `agent_id`, `tool_call_id`, `source`, `args_bytes`, `output_bytes`, `remote`; code mode: `code_bytes`, `calls`, `result_bytes`, `truncated`, `timeout_ms` |
+| `internal` | `toolhub.batch` per batch (its calls are child tool spans), `webhook.send` per outgoing webhook, `cron <workflow>` when a scheduled start fails | `calls`, `tools`, `concurrency`, `ok`, `failed`, `skipped`, `truncated`; event `skipped` |
+| `mission`, `stage` | One per factory mission (`mission <key>`) and one per stage (`plan`, `implement`, `qa`, ...) and gate | `mission.id`, `mission.key`, `project.id`, `work_order.id`, `mission.attempt`, `mission.tier`, `workflow`; stages: `stage`, `role`, `build_attempt` |
+
+Inputs and outputs are recorded as previews: a job's payload, a step's result, an agent's task and answer, a tool's arguments and output, an LLM call's last message and reply.
+
+### Redaction
+
+Attributes and event attributes whose name is a secret are recorded as `[redacted]`: `api_key`, `apikey`, `x_api_key`, `authorization`, `bearer`, `password`, `passwd`, `passphrase`, `secret`, `client_secret`, `secret_key`, `private_key`, `token`, `access_token`, `refresh_token`, `id_token`, `auth_token`, `session_token`, `cookie` and `set_cookie`. Names match whole, case-insensitively, after the last `.` and with `-` read as `_`, so `http.Authorization` and `X-Api-Key` are redacted and `tokens_in` is kept (`trace.IsSecretKey`). The same keys are redacted inside input and output previews that are JSON objects or arrays, at any depth. Hook and webhook tokens are not recorded either: the middleware rewrites `/.well-known/workflow/v1/webhook/<token>` to `.../{token}` (see `MiddlewareOptions.RedactPath` to redact your own URL secrets).
+
+<Callout type="warn" title="Sensitive data">
+  Redaction works on key names only. Free text in prompts, tool output and payloads is recorded as is (truncated at 4 KiB), so treat the trace store, the JSONL files and your tracing backend like logs.
+</Callout>
+
+### How the pieces link
+
+- **Queue.** `Enqueue` on `MemoryQueue` and `DragonflyQueue` (and every queue built on them) records an `enqueue` span when the context carries a span, and writes its ids into `job.Metadata` under `traceparent`, `goflow-trace-id` and `goflow-span-id`. The worker passes them to `trace.WithParent`. A retried or DLQ-replayed job keeps its ids, so every attempt lands in the original trace, and a job added with `EnqueueWithDependency` is stamped when it is added, not when its dependency completes. Jobs enqueued without a traced context start their own trace at the worker.
+- **Workflows.** The first execution stores its trace and span ids on the run's `State` (`trace_id`, `span_id`, persisted with it). `Resume` and `ResumeFromCheckpoint`, even in another process, continue that trace, with the new workflow span as a child of the first.
+- **LLM calls.** `gateway.RoutedModel` records its own `llm` span per provider attempt and implements `trace.SelfTracer`, so agents and the AI SDK don't wrap it again and nothing is counted twice. When an attempt fails, its span gets a `failover` event naming the next candidate, and the caller's span gets a `gateway.failover` event.
+- **Tool hub.** `toolhub.Client` sends `traceparent` with every request, so a remote hub behind `trace.Middleware` continues the caller's trace.
+
+## Instrument your own code
+
+```go
+ctx, span := trace.Start(ctx, trace.KindTool, "geocode",
+    trace.WithAttrs(map[string]any{trace.AttrTool: "geocode"}),
+    trace.WithInput(address))
+defer func() { span.End(err) }() // nil → ok, context.Canceled → cancelled, else error
+
+span.AddEvent("cache.miss", map[string]any{"key": address})
+span.SetAttr("provider", "mapbox")
+span.SetOutput(result)
+```
+
+`End` is idempotent. Use `EndStatus(trace.StatusError, "3 of 5 checks failed")` for failures that aren't Go errors. `trace.StartLLM(ctx, client, name, ...)` starts an `llm` span unless `client` traces itself, and `span.SetUsage(in, out, total)` records token counts.
+
+## REST and SSE API
+
+`trace.Handler(store)` serves JSON. It strips the `/api/traces` prefix when present, so it can be mounted with or without `http.StripPrefix`.
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/traces` | `{"traces": [Summary], "next": "<cursor>"}`, newest first. `next` is set when older traces match too. |
+| `GET /api/traces/spans` | `{"spans": [SpanData]}`: matching spans across every trace, newest start first. Takes `kind`, `status`, `q`, `since`, `attr` and `limit`, applied to each span itself. |
+| `GET /api/traces/{trace_id}` | `{"trace_id": "...", "spans": [SpanData]}` ordered by start time; 404 if unknown. `?format=otlp` returns the trace as an OTLP/JSON `ExportTraceServiceRequest` (the body `POST /v1/traces` accepts). |
+| `GET /api/traces/{trace_id}/spans/{span_id}` | one `SpanData`; 404 if unknown |
+| `GET /api/traces/stream` | Server-Sent Events of span updates |
+
+List filters, all optional and combinable:
+
+<TypeTable
+  type={{
+    kind: { type: 'string', description: 'Kind of the root span, e.g. workflow or job.' },
+    status: { type: 'string', description: 'Root status. error also matches traces with any failed span.' },
+    q: { type: 'string', description: 'Case-insensitive substring of the trace id, or of any span name, error or attribute value.' },
+    since: { type: 'RFC3339 | duration', description: 'Root started at or after this time; a duration such as 15m means that long ago.' },
+    until: { type: 'RFC3339 | duration', description: 'Root started before this time.' },
+    attr: { type: 'key:value', description: 'Some span has this attribute (case-insensitive value). Repeat for several.' },
+    min_duration: { type: 'duration', description: 'Trace took at least this long, e.g. 250ms.' },
+    max_duration: { type: 'duration', description: 'Trace took less than this.' },
+    before: { type: 'cursor', description: 'The next value of the previous page: returns the traces recorded before it.' },
+    limit: { type: 'int', description: 'Default 100, max 1000.' },
+  }}
+/>
+
+```bash
+curl 'localhost:8080/api/traces?status=error&attr=job_type:send_email&since=1h'
+curl 'localhost:8080/api/traces?min_duration=2s&limit=50&before=4bf92f3577b34da6a3ce929d0e0e4736'
+curl 'localhost:8080/api/traces/spans?kind=llm&status=error&since=24h'          # failed model calls
+curl 'localhost:8080/api/traces/4bf92f3577b34da6a3ce929d0e0e4736?format=otlp' > trace.otlp.json
+```
+
+```json
+{
+  "traces": [{
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "root": {"name": "POST /api/queue/enqueue", "kind": "http", "status": "ok", "...": "..."},
+    "spans": 14, "errors": 1, "running": 0, "duration_ms": 2381.4,
+    "kinds": ["http", "internal", "job", "llm", "step", "workflow"]
+  }]
+}
+```
+
+A `Summary` describes a trace by its root span (the span whose parent is not in the trace) and counts its spans, errors and running spans.
+
+### Live updates
+
+`GET /api/traces/stream` streams every span start and end as an `event: span` whose `data` is a `SpanData`. `?trace_id=` limits the stream to one trace and first replays the spans already recorded for it; `?kind=` filters by span kind. A `: ping` comment is sent every 15 seconds, and the stream ends when the client disconnects.
+
+```js
+const es = new EventSource(`/api/traces/stream?trace_id=${traceId}`);
+es.addEventListener('span', (e) => upsertSpan(JSON.parse(e.data))); // same span_id: replace
+```
+
+A span arrives twice: once with `status: "running"` and again when it ends. A subscriber that falls more than 1,024 updates behind misses updates rather than slowing down instrumented code; refetch `GET /api/traces/{trace_id}` to resynchronize.
+
+## W3C Trace Context
+
+`trace.Middleware` records an `http` span for every request except health checks (`/health`, `/healthz`, `/readyz`, `/livez`), CORS preflights, websocket upgrades, reads of the trace API itself (`GET /api/traces...`, so polling the trace list never buries the runs it lists), and reads (`GET`, `HEAD`) that carry an `X-GoFlow-Client` header (`trace.ClientHeader`). The console sends `X-GoFlow-Client: console` on every request, so its polling is not traced while the actions it takes (start, retry, signal) are. The GoFlow server also skips its long-lived streams and the console's own pages and assets. Use `trace.NewMiddleware(trace.MiddlewareOptions{Skip: ..., RedactPath: ...})` to choose which requests are traced and how their paths are recorded. When a request carries a [`traceparent`](https://www.w3.org/TR/trace-context/) header and no span is active yet, its span continues the caller's trace. Every traced response carries an `X-Trace-Id` header to look the trace up.
+
+GoFlow ids are W3C-shaped (32 and 16 lowercase hex characters), so traces join those of other services. To propagate outward or across your own transports:
+
+```go
+// Outgoing HTTP: traceparent plus goflow-trace-id / goflow-span-id.
+trace.InjectHeader(ctx, req.Header)
+
+// Any map[string]string carrier: message metadata, job metadata, webhook headers.
+carrier := map[string]string{}
+trace.Inject(ctx, carrier)
+
+// On the receiving side.
+ctx, span := trace.Start(ctx, trace.KindJob, "process", trace.ExtractOption(carrier))
+```
+
+`Extract` matches keys case-insensitively and falls back to parsing `traceparent`, so header maps from other systems work as carriers. Inbound webhooks served by `webhook.WebhookHandler` honor `traceparent` the same way, and outgoing webhooks sent by `WebhookTool.SendWebhook` include it.
+
+## Persist traces with FileRecorder
+
+`FileRecorder` appends each span start and end as a JSON line and rotates by size: `spans.jsonl` is the active file, `spans.jsonl.1` the newest rotation.
+
+<TypeTable
+  type={{
+    Path: { type: 'string', description: 'Active file. Its directory is created.', required: true },
+    MaxBytes: { type: 'int64', description: 'Rotate past this size.', default: '64 MiB' },
+    MaxFiles: { type: 'int', description: 'Rotated files kept besides the active one.', default: '5' },
+    SkipRunning: { type: 'bool', description: 'Write only finished spans (half the volume, but running work is lost on a crash).', default: 'false' },
+    FlushInterval: { type: 'time.Duration', description: 'How often the write buffer reaches the disk. Flush and Close write immediately.', default: '1s' },
+  }}
+/>
+
+`trace.LoadFile(path, store)` replays the rotated files oldest first, keeps the last record of each span and skips a torn final line. `trace.RestoreMemoryStore(path, maxTraces)` creates the store and loads it in one call. Spans still running when the previous process stopped are loaded as `cancelled` with the error `interrupted: process restarted`; pass `trace.LoadOptions{KeepRunning: true}` to keep them as running. Attribute numbers come back as `float64` after the JSON round trip.
+
+## Export to Jaeger, Tempo or Honeycomb
+
+`OTLPExporter` posts finished spans to any OTLP/HTTP collector as JSON, batched (512 spans or every 2 seconds) on a background goroutine. It never blocks instrumented code: when its queue (8,192 spans) is full, spans are dropped and counted in `Dropped()`. `Err()` reports the last export error, and `Shutdown(ctx)` flushes on exit.
+
+<Tabs items={['Environment', 'Jaeger', 'Grafana Tempo', 'Honeycomb']}>
+  <Tab value="Environment">
+    `trace.OTLPConfigFromEnv()` reads the standard OpenTelemetry variables and returns `ok == false` when no endpoint is set, so export stays off by default:
+
+    ```bash
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # /v1/traces is appended
+    OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=YOUR_KEY
+    OTEL_SERVICE_NAME=goflow
+    ```
+
+    `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` take precedence when set.
+  </Tab>
+  <Tab value="Jaeger">
+    ```bash
+    docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/all-in-one:latest
+    ```
+
+    ```go
+    exp, _ := trace.NewOTLPExporter(trace.OTLPConfig{Endpoint: "http://localhost:4318", ServiceName: "goflow"})
+    ```
+
+    Open `http://localhost:16686` and pick the `goflow` service.
+  </Tab>
+  <Tab value="Grafana Tempo">
+    Point the exporter at Tempo's OTLP HTTP receiver (port 4318), or at an OpenTelemetry Collector or Grafana Alloy in front of it:
+
+    ```go
+    exp, _ := trace.NewOTLPExporter(trace.OTLPConfig{
+        Endpoint:      "http://tempo:4318",
+        ResourceAttrs: map[string]string{"deployment.environment": "production"},
+    })
+    ```
+  </Tab>
+  <Tab value="Honeycomb">
+    ```go
+    exp, _ := trace.NewOTLPExporter(trace.OTLPConfig{
+        Endpoint: "https://api.honeycomb.io",
+        Headers:  map[string]string{"x-honeycomb-team": os.Getenv("HONEYCOMB_API_KEY")},
+    })
+    ```
+
+    The service name becomes the Honeycomb dataset.
+  </Tab>
+</Tabs>
+
+The exporter maps GoFlow spans onto OTLP: `http` spans are `SERVER`, `llm` spans `CLIENT`, `job` spans `CONSUMER` and the rest `INTERNAL`. Every span carries a `goflow.kind` attribute, the input and output previews as `goflow.input` / `goflow.output`, and semantic-convention aliases backends recognize: `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` on `llm` spans, `http.request.method` and `http.response.status_code` on `http` spans. A trace started with a custom, non-hex id via `trace.WithTraceID` is exported under a stable hashed id, with the original in `goflow.trace_id`.
+
+## Related
+
+<Cards>
+  <Card title="Queues" href="/docs/guide/queues" description="Workers, retries, DLQ, batch and partitioned processing." />
+  <Card title="Workflows" href="/docs/guide/workflows" description="Steps, retries, awaits, saga compensation and cron." />
+  <Card title="AI Gateway" href="/docs/guide/gateway" description="Failover, cooldowns and provider stats." />
+  <Card title="Tool Hub & Code Mode" href="/docs/guide/tool-hub" description="Batches and sandboxed scripts over many tools." />
+</Cards>

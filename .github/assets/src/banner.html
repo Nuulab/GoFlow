@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=block" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<style>
+#b{position:relative;width:1200px;height:430px;overflow:hidden}
+.glow{position:absolute;right:-80px;top:-120px;width:760px;height:640px;border-radius:50%;background:radial-gradient(closest-side,var(--glowA),var(--glowB) 55%,transparent);filter:blur(10px)}
+.copy{position:absolute;left:64px;top:52px;width:700px}
+h1{margin:26px 0 0;white-space:nowrap;font-size:60px;line-height:1.02;letter-spacing:-.045em;font-weight:600}
+.sub{margin-top:18px;font-size:18px;color:var(--muted);line-height:1.5}
+.brand{display:flex;align-items:center;gap:12px;font-size:24px;font-weight:600;letter-spacing:-.02em}
+.cmd{margin-top:22px;display:inline-flex;gap:12px;align-items:center;border:1px solid var(--border);background:var(--chip);border-radius:999px;padding:9px 18px;font-size:15px}
+.g{position:absolute;right:20px;top:-40px;width:500px;height:500px}
+.toast{position:absolute;right:332px;top:62px;display:flex;gap:8px;align-items:center;font-size:13px;padding:8px 12px;border-radius:12px;transform:perspective(900px) rotateY(12deg)}
+.toast i{width:7px;height:7px;border-radius:9px;background:#10b981}
+.toast2{right:40px;top:300px;transform:perspective(900px) rotateY(-14deg)}
+.by{position:absolute;left:66px;bottom:16px;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.nl{display:inline-block;width:72px;height:16px;background:var(--muted);-webkit-mask:url(nuulab-logo.svg) center/contain no-repeat}
+</style></head><body>
+<div id="b">
+  <div class="grid"></div><div class="glow"></div>
+  <img class="g" id="gimg" src="gopher-dark.png">
+  <div class="toast card mono"><i></i><span style="color:var(--muted)">queue</span><span>send_email · completed</span></div>
+  <div class="toast toast2 card mono"><i style="background:#8b5cf6"></i><span style="color:var(--muted)">mcp</span><span>call_tools · 3 in one batch</span></div>
+  <div class="copy">
+    <div class="brand"><img class="px" src="gopher-pixel.png" width="40" height="40">GoFlow <span class="pill" style="margin-left:8px"><b class="bgflow">New in 0.2</b>MCP platform · Workflow Kit · Factory</span></div>
+    <h1>Production AI systems,<br><span class="flow">in plain Go.</span></h1>
+    <div class="sub">Agents, an AI gateway, an MCP tool hub, durable workflows,<br>queues and tracing in one Go module.</div>
+    <div class="cmd mono"><span style="color:var(--muted)">$</span>go get github.com/nuulab/goflow</div>
+  </div>
+  <div class="by">Open source by <span class="nl"></span></div>
+</div>
+<script>const t=location.hash.slice(1)||'dark';document.documentElement.dataset.theme=t;document.getElementById('gimg').src='gopher-'+t+'.png';</script>
+</body></html>

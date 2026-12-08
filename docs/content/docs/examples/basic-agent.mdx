@@ -1,0 +1,106 @@
+---
+title: Basic Agent
+description: A complete agent with three tools, lifecycle hooks, a persona and a timeout.
+icon: Bot
+---
+
+This program builds an agent that can do arithmetic, think out loud and read the clock, and logs every step through hooks.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "strings"
+    "time"
+
+    "github.com/nuulab/goflow/pkg/agent"
+    "github.com/nuulab/goflow/pkg/llm/openai"
+    "github.com/nuulab/goflow/pkg/tools"
+)
+
+func main() {
+    llm := openai.New("", openai.WithModel("gpt-4o-mini"))
+
+    registry := tools.NewRegistry()
+    _ = registry.Register(tools.CalculatorTool())
+    _ = registry.Register(tools.ThinkTool())
+    _ = registry.Register(tools.QuickTool(
+        "current_time",
+        "Returns the current UTC time in RFC 3339 format. Input is ignored.",
+        func(ctx context.Context, _ string) (string, error) {
+            return time.Now().UTC().Format(time.RFC3339), nil
+        },
+    ))
+
+    hooks := agent.NewHooks().
+        OnThought(func(ctx context.Context, thought string) {
+            log.Printf("thought: %s", thought)
+        }).
+        OnToolCall(func(ctx context.Context, name, input string) {
+            log.Printf("-> %s %s", name, input)
+        }).
+        OnToolResult(func(ctx context.Context, name, out string, err error) {
+            if err != nil {
+                log.Printf("<- %s failed: %v", name, err)
+                return
+            }
+            log.Printf("<- %s %s", name, out)
+        }).
+        OnComplete(func(ctx context.Context, r *agent.RunResult) {
+            log.Printf("finished after %d iteration(s)", r.Iterations)
+        }).
+        Build()
+
+    // Keep the built-in JSON protocol and add a persona in front of it.
+    prompt := "You are a precise math assistant. Always use tools for arithmetic.\n\n" +
+        agent.DefaultConfig().SystemPrompt
+
+    a := agent.New(llm, registry,
+        agent.WithSystemPrompt(prompt),
+        agent.WithMaxIterations(8),
+        agent.WithHooks(hooks),
+    )
+
+    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+    defer cancel()
+
+    result, err := a.Run(ctx, "What is (1234 * 56) / 7? Also tell me the current UTC time.")
+    if err != nil {
+        log.Fatalf("agent failed after %d iterations: %v", result.Iterations, err)
+    }
+
+    fmt.Println(strings.Repeat("-", 40))
+    fmt.Println(result.Output)
+}
+```
+
+## Run it
+
+```bash
+go mod init example.com/basic-agent
+go get github.com/nuulab/goflow
+export OPENAI_API_KEY=sk-...
+go run .
+```
+
+The log shows the model's thoughts and each tool call as it happens, for example `-> calculator {"operation":"multiply","a":1234,"b":56}` followed by `<- calculator 69104`, then the final answer. Exact steps vary by model.
+
+## What to notice
+
+- **`QuickTool`** turns a function into a tool with a single `input` string parameter, enough for tools that ignore their input.
+- **Hooks** observe the run without changing it. `OnThought` receives any text the model writes before its JSON action.
+- **The persona is prepended** to `agent.DefaultConfig().SystemPrompt`, which carries the JSON action protocol the agent depends on. Replacing the prompt entirely breaks the loop.
+- **The timeout** comes from the context; there is no agent timeout option.
+- **`Run` returns a result even on error**, so the failure message can report `result.Iterations`.
+
+<Callout type="info">
+  To use Claude instead, see the wrapper in [Anthropic](/docs/guide/llms/anthropic#thinking-and-generatechat); to use Gemini, swap in `gemini.New("")`.
+</Callout>
+
+<Cards>
+  <Card title="Agents guide" href="/docs/guide/agents" description="Options, hooks, memory and the loop." />
+  <Card title="Custom tools" href="/docs/examples/custom-tools" description="Every way to define a tool." />
+</Cards>

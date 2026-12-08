@@ -1,0 +1,6 @@
+# Per-runner build outputs and isolated environments (recreated by run.sh)
+bin/
+node_modules/
+.venv/
+__pycache__/
+._*

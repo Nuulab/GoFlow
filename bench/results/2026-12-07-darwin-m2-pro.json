@@ -1,0 +1,1174 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-07T19:57:42+00:00",
+  "goflow_commit": "dd7ba54-dirty",
+  "machine": {
+    "os": "macOS 26.6.2 (25G83)",
+    "arch": "arm64",
+    "cpu": "Apple M2 Pro",
+    "cpu_cores": 10,
+    "cpu_perf_cores": 6,
+    "ram_gb": 16.0,
+    "model": "Mac14,12",
+    "bench_volume": "exfat (external volume)",
+    "power": "Now drawing from 'AC Power'",
+    "load_avg_1_5_15_at_start": [
+      2.71,
+      4.28,
+      4.92
+    ],
+    "load_avg_1_5_15_at_end": [
+      4.61,
+      3.94,
+      4.64
+    ]
+  },
+  "runtimes": {
+    "go": "go version go1.26.1 darwin/arm64",
+    "node": "v26.13.0",
+    "python (langgraph venv)": "Python 3.14.3"
+  },
+  "methodology": {
+    "summary": "Framework overhead only. Every runner uses an in-process mocked model with zero latency (no network, no tokens) that decides its reply from the conversation it is given, so all frameworks run the same conversation. Times are wall-clock per complete task run; lower is better.",
+    "iterations": 200,
+    "warmup": 50,
+    "repetitions": 3,
+    "aggregation": "Each repetition reports median/p95/mean/min over `iterations` timed runs after `warmup` untimed runs; the file reports the median of those values across repetitions. fanout_10ms uses max(5, iterations/20) runs and 1 warm-up.",
+    "coldstart_spawns": 15,
+    "tasks": {
+      "agent_loop": "One prompt; the mocked model asks for one tool call per turn for 10 turns, then answers (11 model calls, 10 tool executions). Time per complete run.",
+      "fanout_0ms": "One model turn returns 100 tool calls; the framework executes them and joins the results, then the model answers. Tools return immediately. Time per complete run.",
+      "fanout_10ms": "Same as fanout_0ms, but each tool waits 10 ms (simulated I/O). Ideal concurrent execution is about 10 ms; fully sequential execution is about 1,000 ms.",
+      "workflow": "A 10-step sequential pipeline (each step increments a counter) using the framework's workflow/graph primitive, in memory with no persistence. Time per complete run.",
+      "queue": "Enqueue 10,000 no-op jobs on an in-memory queue and drain them with GOMAXPROCS workers (GoFlow only; the others have no in-process queue).",
+      "coldstart": "Fresh process start until the runner prints the result of one agent_loop run (includes runtime start-up, module loading and one run). Median of N spawns after one discarded spawn.",
+      "memory": "rss_after_warmup_kb: resident set size (ps) right after the agent_loop task. peak_rss_kb: maximum RSS (getrusage) over the whole measured run.",
+      "artifact": "Go: size of the compiled benchmark binary (default build and with -ldflags='-s -w'). Node/Python: total apparent size of installed dependencies (node_modules / venv lib), which is not a deployable bundle size."
+    },
+    "docs": "https://github.com/nuulab/goflow/tree/main/bench"
+  },
+  "frameworks": {
+    "goflow": {
+      "status": "ok",
+      "name": "GoFlow",
+      "version": "working tree (replace ../..)",
+      "runtime": "go1.26.1",
+      "tasks": {
+        "agent_loop": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 10.084,
+          "p95": 15.75,
+          "mean": 12.449219999999999,
+          "min": 8.083
+        },
+        "fanout_0ms": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 60.583,
+          "p95": 83.958,
+          "mean": 67.41151499999998,
+          "min": 56.167
+        },
+        "fanout_10ms": {
+          "unit": "us",
+          "n_per_rep": 10,
+          "reps": 3,
+          "median": 1171886.833,
+          "p95": 1185899.292,
+          "mean": 1172285.2375000003,
+          "min": 1161116.792
+        },
+        "queue": {
+          "description": "in-memory queue.MemoryQueue + queue.Worker, no-op handler",
+          "elapsed_ms": 58.083,
+          "jobs": 10000,
+          "jobs_per_s": 219530.5339531412,
+          "unit": "jobs/s",
+          "workers": 10,
+          "reps": 3
+        },
+        "workflow": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 5.292,
+          "p95": 9.166,
+          "mean": 6.200839999999999,
+          "min": 4.208
+        }
+      },
+      "memory": {
+        "peak_rss_kb": 18240,
+        "rss_after_warmup_kb": 15216
+      },
+      "coldstart": {
+        "unit": "ms",
+        "n": 15,
+        "median": 4.204042001219932,
+        "min": 3.9015410002321005,
+        "max": 4.811042002984323,
+        "samples": [
+          3.9,
+          4.06,
+          4.09,
+          4.1,
+          4.13,
+          4.17,
+          4.17,
+          4.2,
+          4.21,
+          4.22,
+          4.35,
+          4.37,
+          4.48,
+          4.6,
+          4.81
+        ]
+      },
+      "artifact": {
+        "kind": "go_binary",
+        "bytes": 6331554,
+        "stripped_bytes": 4352002
+      },
+      "raw_runs": [
+        {
+          "framework": "goflow",
+          "memory": {
+            "peak_rss_kb": 18240,
+            "rss_after_warmup_kb": 15424
+          },
+          "name": "GoFlow",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 9.833,
+              "p95": 14.334,
+              "mean": 11.668379999999999,
+              "min": 7.75,
+              "max": 160.291
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 61,
+              "p95": 78.458,
+              "mean": 67.41151499999998,
+              "min": 56.416,
+              "max": 268.5
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 1173747.584,
+              "p95": 1185899.292,
+              "mean": 1172376.7044,
+              "min": 1156800.375,
+              "max": 1185899.292
+            },
+            "queue": {
+              "description": "in-memory queue.MemoryQueue + queue.Worker, no-op handler",
+              "elapsed_ms": 58.083,
+              "jobs": 10000,
+              "jobs_per_s": 172165.93352673305,
+              "unit": "jobs/s",
+              "workers": 10
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 1.792,
+              "p95": 5.083,
+              "mean": 2.231645,
+              "min": 1.666,
+              "max": 11.625
+            }
+          },
+          "version": "working tree (replace ../..)"
+        },
+        {
+          "framework": "goflow",
+          "memory": {
+            "peak_rss_kb": 17904,
+            "rss_after_warmup_kb": 15152
+          },
+          "name": "GoFlow",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 10.375,
+              "p95": 16.958,
+              "mean": 12.49474,
+              "min": 8.125,
+              "max": 258.667
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 60.583,
+              "p95": 95.791,
+              "mean": 68.45015,
+              "min": 56.167,
+              "max": 260.375
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 1171886.833,
+              "p95": 1186110.084,
+              "mean": 1172285.2375000003,
+              "min": 1165018.083,
+              "max": 1186110.084
+            },
+            "queue": {
+              "description": "in-memory queue.MemoryQueue + queue.Worker, no-op handler",
+              "elapsed_ms": 44.727,
+              "jobs": 10000,
+              "jobs_per_s": 223578.1841619316,
+              "unit": "jobs/s",
+              "workers": 10
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 5.292,
+              "p95": 13.125,
+              "mean": 10.479575,
+              "min": 4.208,
+              "max": 502.333
+            }
+          },
+          "version": "working tree (replace ../..)"
+        },
+        {
+          "framework": "goflow",
+          "memory": {
+            "peak_rss_kb": 18592,
+            "rss_after_warmup_kb": 15216
+          },
+          "name": "GoFlow",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 10.084,
+              "p95": 15.75,
+              "mean": 12.449219999999999,
+              "min": 8.083,
+              "max": 319.583
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 60.417,
+              "p95": 83.958,
+              "mean": 67.17643,
+              "min": 56,
+              "max": 244.625
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 1170524.5,
+              "p95": 1182701.542,
+              "mean": 1169811.8292999999,
+              "min": 1161116.792,
+              "max": 1182701.542
+            },
+            "queue": {
+              "description": "in-memory queue.MemoryQueue + queue.Worker, no-op handler",
+              "elapsed_ms": 45.551,
+              "jobs": 10000,
+              "jobs_per_s": 219530.5339531412,
+              "unit": "jobs/s",
+              "workers": 10
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 5.333,
+              "p95": 9.166,
+              "mean": 6.200839999999999,
+              "min": 4.916,
+              "max": 33.709
+            }
+          },
+          "version": "working tree (replace ../..)"
+        }
+      ]
+    },
+    "eino": {
+      "status": "ok",
+      "name": "Eino (CloudWeGo)",
+      "version": "v0.9.23",
+      "runtime": "go1.26.1",
+      "tasks": {
+        "agent_loop": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 71.458,
+          "p95": 153.708,
+          "mean": 86.33836500000001,
+          "min": 56.417
+        },
+        "fanout_0ms": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 119.5,
+          "p95": 157.875,
+          "mean": 124.66120999999994,
+          "min": 93.791
+        },
+        "fanout_10ms": {
+          "unit": "us",
+          "n_per_rep": 10,
+          "reps": 3,
+          "median": 12196.709,
+          "p95": 12272.083,
+          "mean": 12016.2626,
+          "min": 10652.958
+        },
+        "queue": {
+          "skipped": "Eino has no job queue."
+        },
+        "workflow": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 38.542,
+          "p95": 53.708,
+          "mean": 41.81174,
+          "min": 28.875
+        }
+      },
+      "memory": {
+        "peak_rss_kb": 53280,
+        "rss_after_warmup_kb": 23040
+      },
+      "coldstart": {
+        "unit": "ms",
+        "n": 15,
+        "median": 4.679999998188578,
+        "min": 4.210792001686059,
+        "max": 6.28349999897182,
+        "samples": [
+          4.21,
+          4.31,
+          4.52,
+          4.53,
+          4.56,
+          4.6,
+          4.64,
+          4.68,
+          5.12,
+          5.25,
+          5.36,
+          5.42,
+          5.45,
+          6.08,
+          6.28
+        ]
+      },
+      "artifact": {
+        "kind": "go_binary",
+        "bytes": 16657362,
+        "stripped_bytes": 11396914
+      },
+      "raw_runs": [
+        {
+          "framework": "eino",
+          "memory": {
+            "peak_rss_kb": 72880,
+            "rss_after_warmup_kb": 23648
+          },
+          "name": "Eino (CloudWeGo)",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 52.417,
+              "p95": 67.708,
+              "mean": 64.67564999999999,
+              "min": 46.833,
+              "max": 508
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 111.792,
+              "p95": 133.25,
+              "mean": 113.74687999999998,
+              "min": 92.292,
+              "max": 170.708
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 12196.709,
+              "p95": 12272.083,
+              "mean": 12016.2626,
+              "min": 10652.958,
+              "max": 12272.083
+            },
+            "queue": {
+              "skipped": "Eino has no job queue."
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 36.333,
+              "p95": 53.708,
+              "mean": 38.167894999999966,
+              "min": 27.542,
+              "max": 82
+            }
+          },
+          "version": "v0.9.23"
+        },
+        {
+          "framework": "eino",
+          "memory": {
+            "peak_rss_kb": 51104,
+            "rss_after_warmup_kb": 23040
+          },
+          "name": "Eino (CloudWeGo)",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 71.458,
+              "p95": 277.583,
+              "mean": 87.58616999999997,
+              "min": 56.417,
+              "max": 468.208
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 119.5,
+              "p95": 157.875,
+              "mean": 124.66120999999994,
+              "min": 93.791,
+              "max": 358
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 12241.375,
+              "p95": 12365.625,
+              "mean": 11946.5583,
+              "min": 10287.416,
+              "max": 12365.625
+            },
+            "queue": {
+              "skipped": "Eino has no job queue."
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 43.541,
+              "p95": 56.875,
+              "mean": 44.42202999999995,
+              "min": 29.541,
+              "max": 118.417
+            }
+          },
+          "version": "v0.9.23"
+        },
+        {
+          "framework": "eino",
+          "memory": {
+            "peak_rss_kb": 53280,
+            "rss_after_warmup_kb": 21360
+          },
+          "name": "Eino (CloudWeGo)",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 73.208,
+              "p95": 153.708,
+              "mean": 86.33836500000001,
+              "min": 57.042,
+              "max": 460.667
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 130,
+              "p95": 164.083,
+              "mean": 136.35098499999992,
+              "min": 103,
+              "max": 420.459
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 12181.75,
+              "p95": 12244.542,
+              "mean": 12099.7459,
+              "min": 11654,
+              "max": 12244.542
+            },
+            "queue": {
+              "skipped": "Eino has no job queue."
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 38.542,
+              "p95": 49.167,
+              "mean": 41.81174,
+              "min": 28.875,
+              "max": 337.459
+            }
+          },
+          "version": "v0.9.23"
+        }
+      ]
+    },
+    "langchaingo": {
+      "status": "ok",
+      "name": "langchaingo",
+      "version": "v0.1.15",
+      "runtime": "go1.26.1",
+      "tasks": {
+        "agent_loop": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 463.917,
+          "p95": 728.084,
+          "mean": 527.2968649999999,
+          "min": 431.167
+        },
+        "fanout_0ms": {
+          "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+        },
+        "fanout_10ms": {
+          "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+        },
+        "queue": {
+          "skipped": "langchaingo has no job queue."
+        },
+        "workflow": {
+          "skipped": "langchaingo has no workflow engine (chains are not a durable/step workflow runtime)."
+        }
+      },
+      "memory": {
+        "peak_rss_kb": 20608,
+        "rss_after_warmup_kb": 20608
+      },
+      "coldstart": {
+        "unit": "ms",
+        "n": 15,
+        "median": 5.7786249963101,
+        "min": 5.45162500202423,
+        "max": 6.246875003853347,
+        "samples": [
+          5.45,
+          5.52,
+          5.52,
+          5.6,
+          5.69,
+          5.72,
+          5.78,
+          5.78,
+          5.79,
+          5.94,
+          5.96,
+          6.0,
+          6.07,
+          6.19,
+          6.25
+        ]
+      },
+      "artifact": {
+        "kind": "go_binary",
+        "bytes": 13921058,
+        "stripped_bytes": 9561474
+      },
+      "raw_runs": [
+        {
+          "framework": "langchaingo",
+          "memory": {
+            "peak_rss_kb": 20608,
+            "rss_after_warmup_kb": 20608
+          },
+          "name": "langchaingo",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 463.917,
+              "p95": 728.084,
+              "mean": 528.7083700000001,
+              "min": 431.167,
+              "max": 1571.584
+            },
+            "fanout_0ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "fanout_10ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "queue": {
+              "skipped": "langchaingo has no job queue."
+            },
+            "workflow": {
+              "skipped": "langchaingo has no workflow engine (chains are not a durable/step workflow runtime)."
+            }
+          },
+          "version": "v0.1.15"
+        },
+        {
+          "framework": "langchaingo",
+          "memory": {
+            "peak_rss_kb": 20944,
+            "rss_after_warmup_kb": 20944
+          },
+          "name": "langchaingo",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 461.958,
+              "p95": 705.166,
+              "mean": 518.9789249999998,
+              "min": 424.625,
+              "max": 804
+            },
+            "fanout_0ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "fanout_10ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "queue": {
+              "skipped": "langchaingo has no job queue."
+            },
+            "workflow": {
+              "skipped": "langchaingo has no workflow engine (chains are not a durable/step workflow runtime)."
+            }
+          },
+          "version": "v0.1.15"
+        },
+        {
+          "framework": "langchaingo",
+          "memory": {
+            "peak_rss_kb": 20496,
+            "rss_after_warmup_kb": 20496
+          },
+          "name": "langchaingo",
+          "runtime": "go1.26.1",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 464.042,
+              "p95": 732,
+              "mean": 527.2968649999999,
+              "min": 435.917,
+              "max": 859.833
+            },
+            "fanout_0ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "fanout_10ms": {
+              "skipped": "agents.Executor runs one action per model turn; there is no parallel tool fan-out primitive."
+            },
+            "queue": {
+              "skipped": "langchaingo has no job queue."
+            },
+            "workflow": {
+              "skipped": "langchaingo has no workflow engine (chains are not a durable/step workflow runtime)."
+            }
+          },
+          "version": "v0.1.15"
+        }
+      ]
+    },
+    "vercel-ai": {
+      "status": "ok",
+      "name": "Vercel AI SDK",
+      "version": "7.0.179",
+      "runtime": "node 26.13.0",
+      "tasks": {
+        "agent_loop": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 431.08399999999847,
+          "p95": 729.457999999994,
+          "mean": 486.2172849999995,
+          "min": 369.50000000001637
+        },
+        "fanout_0ms": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 1045.3330000000278,
+          "p95": 1444.1669999998794,
+          "mean": 1102.8676649999998,
+          "min": 938.3330000000001
+        },
+        "fanout_10ms": {
+          "unit": "us",
+          "n_per_rep": 10,
+          "reps": 3,
+          "median": 13451.332999999977,
+          "p95": 13892.417000000023,
+          "mean": 12922.100000000024,
+          "min": 11717.624999999998
+        },
+        "workflow": {
+          "skipped": "The AI SDK (`ai` package) has no workflow/pipeline primitive; Vercel ships durable workflows as a separate product (Workflow DevKit), which is not benchmarked here."
+        },
+        "queue": {
+          "skipped": "No in-process job queue in the AI SDK."
+        }
+      },
+      "memory": {
+        "rss_after_warmup_kb": 121408,
+        "peak_rss_kb": 171168
+      },
+      "coldstart": {
+        "unit": "ms",
+        "n": 15,
+        "median": 121.58054100291338,
+        "min": 120.26570899615763,
+        "max": 122.70404199807672,
+        "samples": [
+          120.27,
+          120.53,
+          120.95,
+          121.03,
+          121.41,
+          121.42,
+          121.5,
+          121.58,
+          121.67,
+          121.95,
+          121.97,
+          122.1,
+          122.31,
+          122.5,
+          122.7
+        ]
+      },
+      "artifact": {
+        "kind": "install_footprint",
+        "bytes": 18641768
+      },
+      "raw_runs": [
+        {
+          "framework": "vercel-ai",
+          "name": "Vercel AI SDK",
+          "version": "7.0.179",
+          "runtime": "node 26.13.0",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 428.20800000004056,
+              "p95": 746.6249999999945,
+              "mean": 484.7341600000142,
+              "min": 369.50000000001637,
+              "max": 3634.207999999944
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 1045.3330000000278,
+              "p95": 1444.1669999998794,
+              "mean": 1102.9360550000013,
+              "min": 934.0829999998732,
+              "max": 1720.2500000000782
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 13451.332999999977,
+              "p95": 13892.417000000023,
+              "mean": 12922.100000000024,
+              "min": 11463.083000000097,
+              "max": 13892.417000000023
+            },
+            "workflow": {
+              "skipped": "The AI SDK (`ai` package) has no workflow/pipeline primitive; Vercel ships durable workflows as a separate product (Workflow DevKit), which is not benchmarked here."
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the AI SDK."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 121024,
+            "peak_rss_kb": 171168
+          }
+        },
+        {
+          "framework": "vercel-ai",
+          "name": "Vercel AI SDK",
+          "version": "7.0.179",
+          "runtime": "node 26.13.0",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 431.08399999999847,
+              "p95": 729.457999999994,
+              "mean": 486.2172849999995,
+              "min": 365.5420000000049,
+              "max": 3813.9170000000036
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 1058.8750000000005,
+              "p95": 1423.3340000000112,
+              "mean": 1102.8676649999998,
+              "min": 938.3330000000001,
+              "max": 1621.249999999975
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 13230.25000000007,
+              "p95": 13764.999999999985,
+              "mean": 12881.462700000026,
+              "min": 11768.500000000018,
+              "max": 13764.999999999985
+            },
+            "workflow": {
+              "skipped": "The AI SDK (`ai` package) has no workflow/pipeline primitive; Vercel ships durable workflows as a separate product (Workflow DevKit), which is not benchmarked here."
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the AI SDK."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 122448,
+            "peak_rss_kb": 171648
+          }
+        },
+        {
+          "framework": "vercel-ai",
+          "name": "Vercel AI SDK",
+          "version": "7.0.179",
+          "runtime": "node 26.13.0",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 431.4170000000104,
+              "p95": 723.7079999999878,
+              "mean": 486.76894999999985,
+              "min": 375.79200000001833,
+              "max": 3604.332999999997
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 1030.2500000000236,
+              "p95": 1456.7499999999995,
+              "mean": 1098.5099950000022,
+              "min": 943.1669999999599,
+              "max": 1659.6660000000156
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 13629.500000000007,
+              "p95": 14109.4589999999,
+              "mean": 13172.820799999981,
+              "min": 11717.624999999998,
+              "max": 14109.4589999999
+            },
+            "workflow": {
+              "skipped": "The AI SDK (`ai` package) has no workflow/pipeline primitive; Vercel ships durable workflows as a separate product (Workflow DevKit), which is not benchmarked here."
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the AI SDK."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 121408,
+            "peak_rss_kb": 170752
+          }
+        }
+      ]
+    },
+    "langgraph": {
+      "status": "ok",
+      "name": "LangChain v1 agent / LangGraph",
+      "version": "langgraph 1.2.24, langchain 1.5.2, langchain-core 1.8.4",
+      "runtime": "python 3.14.3",
+      "tasks": {
+        "agent_loop": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 8491.209,
+          "p95": 12936.083,
+          "mean": 8813.99311,
+          "min": 6747.375
+        },
+        "fanout_0ms": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 51308.167,
+          "p95": 66953.375,
+          "mean": 52680.599194999995,
+          "min": 44806.833
+        },
+        "fanout_10ms": {
+          "unit": "us",
+          "n_per_rep": 10,
+          "reps": 3,
+          "median": 122016.083,
+          "p95": 131133.625,
+          "mean": 122465.97919999999,
+          "min": 116454.333
+        },
+        "workflow": {
+          "unit": "us",
+          "n_per_rep": 200,
+          "reps": 3,
+          "median": 1163.625,
+          "p95": 1426.917,
+          "mean": 1205.22108,
+          "min": 1077.875
+        },
+        "queue": {
+          "skipped": "No in-process job queue in the open-source libraries (background runs are an Agent Server feature)."
+        }
+      },
+      "memory": {
+        "rss_after_warmup_kb": 92384,
+        "peak_rss_kb": 120512
+      },
+      "coldstart": {
+        "unit": "ms",
+        "n": 15,
+        "median": 509.39408400154207,
+        "min": 474.2519999999786,
+        "max": 3858.2172079986776,
+        "samples": [
+          474.25,
+          476.45,
+          477.82,
+          499.61,
+          505.31,
+          507.54,
+          507.67,
+          509.39,
+          509.53,
+          509.68,
+          509.69,
+          512.65,
+          514.02,
+          590.22,
+          3858.22
+        ]
+      },
+      "artifact": {
+        "kind": "install_footprint",
+        "bytes": 60615390
+      },
+      "raw_runs": [
+        {
+          "framework": "langgraph",
+          "name": "LangChain v1 agent / LangGraph",
+          "version": "langgraph 1.2.24, langchain 1.5.2, langchain-core 1.8.4",
+          "runtime": "python 3.14.3",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 8491.209,
+              "p95": 12936.083,
+              "mean": 8813.99311,
+              "min": 6747.375,
+              "max": 23755.75
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 56924.958,
+              "p95": 67615.083,
+              "mean": 57258.112485,
+              "min": 45539.25,
+              "max": 90704.833
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 122016.083,
+              "p95": 131133.625,
+              "mean": 122465.97919999999,
+              "min": 117176.459,
+              "max": 131133.625
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 1163.625,
+              "p95": 1426.917,
+              "mean": 1205.22108,
+              "min": 1102.875,
+              "max": 1779.208
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the open-source libraries (background runs are an Agent Server feature)."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 92384,
+            "peak_rss_kb": 120992
+          }
+        },
+        {
+          "framework": "langgraph",
+          "name": "LangChain v1 agent / LangGraph",
+          "version": "langgraph 1.2.24, langchain 1.5.2, langchain-core 1.8.4",
+          "runtime": "python 3.14.3",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 8571.208,
+              "p95": 9298.25,
+              "mean": 8303.234785,
+              "min": 6792.334,
+              "max": 9804.167
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 48580.792,
+              "p95": 66624.916,
+              "mean": 52273.31604500001,
+              "min": 44806.833,
+              "max": 86395.375
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 125998.291,
+              "p95": 165636.625,
+              "mean": 130165.9247,
+              "min": 116454.333,
+              "max": 165636.625
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 1189.167,
+              "p95": 1515.167,
+              "mean": 1239.69379,
+              "min": 1077.875,
+              "max": 2388.583
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the open-source libraries (background runs are an Agent Server feature)."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 92048,
+            "peak_rss_kb": 119200
+          }
+        },
+        {
+          "framework": "langgraph",
+          "name": "LangChain v1 agent / LangGraph",
+          "version": "langgraph 1.2.24, langchain 1.5.2, langchain-core 1.8.4",
+          "runtime": "python 3.14.3",
+          "tasks": {
+            "agent_loop": {
+              "unit": "us",
+              "n": 200,
+              "median": 8263.166,
+              "p95": 23703.916,
+              "mean": 9859.503325,
+              "min": 6650.042,
+              "max": 56466.5
+            },
+            "fanout_0ms": {
+              "unit": "us",
+              "n": 200,
+              "median": 51308.167,
+              "p95": 66953.375,
+              "mean": 52680.599194999995,
+              "min": 44536.209,
+              "max": 108095.542
+            },
+            "fanout_10ms": {
+              "unit": "us",
+              "n": 10,
+              "median": 121365.958,
+              "p95": 128126.5,
+              "mean": 121217.42069999999,
+              "min": 113927.5,
+              "max": 128126.5
+            },
+            "workflow": {
+              "unit": "us",
+              "n": 200,
+              "median": 1084.208,
+              "p95": 1141.792,
+              "mean": 1091.799575,
+              "min": 1064.166,
+              "max": 1248.083
+            },
+            "queue": {
+              "skipped": "No in-process job queue in the open-source libraries (background runs are an Agent Server feature)."
+            }
+          },
+          "memory": {
+            "rss_after_warmup_kb": 92512,
+            "peak_rss_kb": 120512
+          }
+        }
+      ]
+    },
+    "langflow": {
+      "status": "not run",
+      "reason": "A visual-builder server; flows run over HTTP, so an in-process mocked-model loop would not measure the same thing."
+    },
+    "temporal": {
+      "status": "not run",
+      "reason": "Needs a server and has no in-process agent loop; its overhead is dominated by server round-trips."
+    },
+    "inngest": {
+      "status": "not run",
+      "reason": "Functions run through the Inngest server over HTTP; there is no in-process equivalent of these tasks."
+    },
+    "genkit": {
+      "status": "not run",
+      "reason": "No runner written yet."
+    },
+    "mastra": {
+      "status": "not run",
+      "reason": "No runner written yet."
+    },
+    "langchain-js": {
+      "status": "not run",
+      "reason": "No runner written yet; LangChain/LangGraph is measured in Python."
+    }
+  }
+}

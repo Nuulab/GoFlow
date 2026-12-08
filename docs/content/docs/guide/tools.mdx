@@ -1,0 +1,254 @@
+---
+title: Tools
+description: Give agents capabilities with typed Go functions, ready-made toolkits and sandboxed filesystem and shell access.
+icon: Wrench
+---
+
+A tool is a name, a description, a JSON schema for its input and a Go function. Agents see the name and description in their prompt and send a JSON `action_input`; the registry routes it to `Execute`.
+
+```go
+type Tool struct {
+    Name        string
+    Description string
+    Parameters  tools.Schema // JSON schema: Type, Properties, Required
+    Execute     func(ctx context.Context, jsonInput string) (string, error)
+}
+```
+
+## Registry
+
+```go
+registry := tools.NewRegistry()
+
+if err := registry.Register(tools.CalculatorTool()); err != nil {
+    log.Fatal(err) // empty name or duplicate name
+}
+
+t, ok := registry.Get("calculator")
+all := registry.List()                                   // unordered
+out, err := registry.Execute(ctx, "calculator", `{"operation":"add","a":1,"b":2}`)
+```
+
+The registry is safe for concurrent use. There is no `Unregister`: to restrict an agent, build a registry that contains only the tools it should have.
+
+`ToOpenAIFormat()` and `ToAnthropicFormat()` export the registry as provider tool definitions if you call an LLM API yourself.
+
+## Writing tools
+
+<Tabs items={['Typed (NewTool)', 'Builder', 'MapTool', 'Struct literal']}>
+  <Tab value="Typed (NewTool)">
+    The input schema is inferred from the struct. Fields are required unless tagged `omitempty`; `description` and `enum` tags flow into the schema. The output is JSON-encoded.
+
+    ```go
+    type WeatherInput struct {
+        City  string `json:"city" description:"City name"`
+        Units string `json:"units,omitempty" description:"Units" enum:"celsius,fahrenheit"`
+    }
+
+    type WeatherOutput struct {
+        Temperature float64 `json:"temperature"`
+        Conditions  string  `json:"conditions"`
+    }
+
+    weather := tools.NewTool("get_weather", "Get the current weather for a city.",
+        func(ctx context.Context, in WeatherInput) (WeatherOutput, error) {
+            return fetchWeather(ctx, in.City, in.Units)
+        })
+    ```
+
+    `tools.FuncTool` is an alias for `NewTool`. Nested structs are typed as `object` without their inner properties.
+  </Tab>
+  <Tab value="Builder">
+    Fluent builder. With exactly one `string` parameter the handler receives that value:
+
+    ```go
+    shout := tools.Build("shout").
+        Description("Upper-case text.").
+        Param("text", "string", "Text to upper-case").
+        Example(`{"text": "hello"} -> "HELLO"`).
+        Handler(func(ctx context.Context, text string) (string, error) {
+            return strings.ToUpper(text), nil
+        }).
+        Create()
+    ```
+
+    With any other parameter list the handler receives the whole JSON object, or use `HandlerFunc` to get it already decoded:
+
+    ```go
+    greet := tools.Build("greet").
+        Description("Greet someone.").
+        Param("name", "string", "Who to greet").
+        OptionalParam("formal", "boolean", "Use a formal greeting").
+        HandlerFunc(func(ctx context.Context, p map[string]any) (string, error) {
+            name, _ := p["name"].(string)
+            if formal, _ := p["formal"].(bool); formal {
+                return "Good day, " + name, nil
+            }
+            return "Hi " + name, nil
+        }).
+        Create()
+    ```
+
+    Also available: `OptionalParam`, `EnumParam(name, desc, values...)`, `ParamWithDefault`, `Category`, `Tags`. `tools.QuickTool(name, desc, fn)` is a shortcut for a single `input` parameter.
+  </Tab>
+  <Tab value="MapTool">
+    Every parameter is a required string; the handler gets the decoded map.
+
+    ```go
+    slug := tools.MapTool("slugify", "Turn a title into a URL slug.",
+        map[string]string{"title": "The text to slugify"},
+        func(ctx context.Context, p map[string]any) (string, error) {
+            title, _ := p["title"].(string)
+            return strings.ReplaceAll(strings.ToLower(title), " ", "-"), nil
+        })
+    ```
+  </Tab>
+  <Tab value="Struct literal">
+    Full control over the schema and parsing:
+
+    ```go
+    sum := &tools.Tool{
+        Name:        "sum",
+        Description: "Add a list of numbers.",
+        Parameters: tools.Schema{
+            Type:       "object",
+            Properties: map[string]tools.Property{"numbers": {Type: "array"}},
+            Required:   []string{"numbers"},
+        },
+        Execute: func(ctx context.Context, input string) (string, error) {
+            var in struct{ Numbers []float64 `json:"numbers"` }
+            if err := json.Unmarshal([]byte(input), &in); err != nil {
+                return "", err
+            }
+            var total float64
+            for _, n := range in.Numbers {
+                total += n
+            }
+            return fmt.Sprint(total), nil
+        },
+    }
+    ```
+  </Tab>
+</Tabs>
+
+<Callout type="info" title="What a builder handler receives">
+  A `Build(...).Handler(...)` tool whose only parameter has type `string` receives that parameter's value (or the raw input when the model sends plain text). Every other builder tool receives the full JSON input object and decodes it itself. `HandlerFunc` also accepts `func(ctx, map[string]any) (string, error)`, which gets the object already decoded.
+</Callout>
+
+Tool errors are returned to the model as an observation (`Error executing tool 'name': ...`), so return descriptive errors and let the agent retry. Respect `ctx` for cancellation.
+
+Group related tools with `NewToolGroup(name, desc).Add(t1).Add(t2).RegisterTo(registry)` or a `*tools.Toolkit`.
+
+## Built-in tools
+
+`tools.BuiltinTools()` returns a registry containing only `final_answer` and `think`. Add the rest explicitly:
+
+| Constructor | Tool name | Notes |
+| --- | --- | --- |
+| `CalculatorTool()` | `calculator` | `operation` (add, subtract, multiply, divide), `a`, `b` |
+| `ThinkTool()` | `think` | Scratchpad; echoes the thought back |
+| `FinalAnswerTool()` | `final_answer` | The agent loop handles `final_answer` itself; registering it only lists it in the prompt |
+| `AskHumanTool(fn)` | `ask_human` | `fn(question) (answer, error)` |
+| `SearchTool(fn)` | `search` | Bring your own search backend |
+| `WebFetchTool(fn)` | `web_fetch` | Bring your own fetcher |
+| `CodeExecutorTool(fn)` | `execute_code` | Bring your own executor, for example [E2B](/docs/guide/integrations#e2b-code-sandboxes) |
+
+## Toolkits
+
+A `*tools.Toolkit` is a named slice of tools. It is not a registry: call `RegisterTo`.
+
+```go
+registry := tools.NewRegistry()
+if err := tools.WebToolkit().RegisterTo(registry); err != nil {
+    log.Fatal(err)
+}
+// or web + data + math at once:
+_ = tools.RegisterAllToolkits(registry)
+```
+
+| Toolkit | Tools |
+| --- | --- |
+| `WebToolkit()` | `http_get`, `http_post`, `json_api`, `url_encode` |
+| `DataToolkit()` | `json_parse`, `json_format`, `text_transform`, `template` |
+| `MathToolkit()` | `statistics`, `convert` |
+| `FileToolkit(allowedPaths...)` | `read_file`, `write_file`, `list_directory`, `file_info`, `search_files` |
+| `ShellToolkit(cfg)` | `run_command`, `which`, `get_env` |
+| `GitToolkit(repoPath)` | `git_status`, `git_log`, `git_diff`, `git_branch` |
+
+Every toolkit tool takes a JSON object matching its schema, for example `{"url": "https://api.example.com", "body": "{}", "content_type": "application/json"}` for `http_post` or `{"command": "go", "args": ["test", "./..."], "working_dir": "pkg"}` for `run_command`.
+
+## Sandboxing
+
+### Filesystem
+
+`FileToolkit(allowedPaths...)` restricts every operation to the given directories. Paths are made absolute, cleaned and symlink-resolved (including the nearest existing parent for files that do not exist yet) before the check, so `../` traversal, sibling-prefix tricks such as `/data-evil` versus `/data`, and symlinks pointing outside the sandbox are rejected.
+
+```go
+fs := tools.FileToolkit("/srv/agent-workspace")
+_ = fs.RegisterTo(registry)
+```
+
+<Callout type="error">
+  `FileToolkit()` with no arguments applies no restriction at all. Always pass at least one directory. `read_file` truncates output at 100 KB; `search_files` skips files over 1 MB.
+</Callout>
+
+### Shell
+
+`ShellToolkit(cfg)` runs commands with `exec.CommandContext`, never through a shell, so pipes and `;` are not interpreted.
+
+```go
+cfg := tools.DefaultShellConfig()
+cfg.AllowedCommands = []string{"go", "ls", "cat"}
+cfg.WorkingDir = "/srv/agent-workspace"
+_ = tools.ShellToolkit(cfg).RegisterTo(registry)
+```
+
+<TypeTable
+  type={{
+    AllowedCommands: { type: '[]string', description: 'If non-empty, only these executables may run.', default: 'nil (any)' },
+    BlockedCommands: { type: '[]string', description: 'Executables that are always refused.', default: 'rm, sudo, chmod, chown, mkfs, dd, shutdown, reboot' },
+    WorkingDir: { type: 'string', description: 'Default working directory and sandbox root for the working_dir argument.', default: 'process cwd' },
+    Timeout: { type: 'time.Duration', description: 'Per-command timeout.', default: '30s' },
+    MaxOutputSize: { type: 'int', description: 'Bytes kept from stdout and stderr each.', default: '1 MB' },
+    EnvAllow: { type: '[]string', description: 'Environment variables commands and get_env may see.', default: 'tools.DefaultEnvAllow (PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*, TERM, TMPDIR, TZ)' },
+    InheritEnv: { type: 'bool', description: 'Pass the full process environment. Only when no secrets live in it.', default: 'false' },
+  }}
+/>
+
+`run_command` takes `command` (split on whitespace, respecting quotes), optional `args` (an array appended as separate arguments, never re-split or interpreted by a shell) and optional `working_dir`. A plain string input is treated as the command.
+
+Checks applied before a command runs:
+
+- `working_dir` must be an existing directory. A relative value is resolved against `WorkingDir`; when `WorkingDir` is set, the resolved directory (after symlinks) must stay inside it, so `..` or a symlink cannot escape. Without `WorkingDir` any existing directory is accepted.
+- Commands are matched by base name, so `/bin/rm` and `./rm` are blocked like `rm`.
+- While `BlockedCommands` is non-empty, shell interpreters (`sh`, `bash`, `zsh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`) are refused unless explicitly listed in `AllowedCommands`; if allowed, their arguments are scanned for blocked commands.
+- Wrappers (`env`, `nohup`, `nice`, `time`, `xargs`) are checked against the block and allow lists for the command they launch, including when it is passed in `args`.
+- Commands run with only the allow-listed environment (`EnvAllow`), never the whole process environment, so provider API keys, `GITHUB_TOKEN`, `DATABASE_URL` and cloud credentials are invisible even to `env` or `printenv`.
+- `get_env` returns only allow-listed variables.
+
+<Callout type="warn" title="Changed in 0.2">
+  Earlier versions passed the full process environment to commands and only deny-listed `get_env` names that looked secret. Set `InheritEnv: true` (or list names in `EnvAllow`) if a command really needs more of the environment.
+</Callout>
+
+The result is JSON with `stdout`, `stderr` and `exit_code`; a non-zero exit is not a tool error.
+
+<Callout type="warn">
+  A block list is not a sandbox: interpreters such as `python` or `node` can still do anything the process user can. Prefer `AllowedCommands`, run agents as an unprivileged user or in a container, or execute untrusted code remotely with [E2B](/docs/guide/integrations#e2b-code-sandboxes).
+</Callout>
+
+### Network
+
+`WebToolkit` has no URL allow list and can reach internal addresses. Do not give it to agents that process untrusted input inside a private network; write a `NewTool` wrapper that validates hosts instead.
+
+## Third-party and MCP tools
+
+The E2B and Browserbase integrations return `*tools.Tool` values and toolkits directly (`e2b.NewGoFlowTool`, `e2b.SandboxToolkit`, `browserbase.NewGoFlowTool`, `browserbase.SessionToolkit`); see [Integrations](/docs/guide/integrations#use-integrations-as-agent-tools).
+
+## Next
+
+<Cards>
+  <Card title="Custom tools example" href="/docs/examples/custom-tools" description="Every way to define a tool, in one runnable program." />
+  <Card title="Agents" href="/docs/guide/agents" description="How the agent loop calls tools." />
+  <Card title="Integrations" href="/docs/guide/integrations" description="MCP servers, E2B sandboxes and Browserbase." />
+  <Card title="Tools API reference" href="/docs/api/tools" description="Signatures for pkg/tools." />
+</Cards>

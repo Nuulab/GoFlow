@@ -1,14 +1,21 @@
-version: "3.8"
-
 services:
   goflow:
     build: .
+    image: goflow:latest
     ports:
       - "8080:8080"
     environment:
       - GOFLOW_PORT=8080
       - GOFLOW_REDIS=dragonfly:6379
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # Required on every request except /health. Generate one with: openssl rand -hex 24
+      - GOFLOW_API_KEY=${GOFLOW_API_KEY:?set GOFLOW_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      # Env vars custom HTTP tools may read via {{env.NAME}} (comma-separated).
+      - GOFLOW_TOOLS_ALLOWED_ENV=${GOFLOW_TOOLS_ALLOWED_ENV:-}
+    volumes:
+      - goflow_data:/app/.goflow
     depends_on:
       - dragonfly
     restart: unless-stopped
@@ -21,11 +28,12 @@ services:
   dragonfly:
     image: docker.dragonflydb.io/dragonflydb/dragonfly
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - dragonfly_data:/data
     command: ["--logtostderr"]
     restart: unless-stopped
 
 volumes:
+  goflow_data:
   dragonfly_data:

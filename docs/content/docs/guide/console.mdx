@@ -1,0 +1,255 @@
+---
+title: Console
+description: The GoFlow Console is the web app built into the server for operating GoFlow. Follow any run end to end through its trace, fix failed jobs, and run the factory.
+icon: LayoutDashboard
+---
+
+The GoFlow Console is a web app embedded in the GoFlow server and served at `/console`. Use it to:
+
+- see whether the server is healthy and what it is running,
+- follow any run as a trace, from the queue job down to each tool call and model call,
+- retry failed jobs and dead letters,
+- signal, pause and resume workflow runs,
+- run agents and watch their events stream,
+- manage tools and MCP servers,
+- run the factory: projects, work orders, missions and approvals.
+
+The console is a React app compiled into the Go binary (package `pkg/console`, embedded with `//go:embed`). It needs no separate deployment, no CDN and no third-party fonts. It reads the same REST API as the SDKs and the CLI.
+
+<Callout type="warn" title="Protected by default">
+  The console requires a password unless you turn authentication off explicitly. If no password is set, it shows a locked screen and refuses to sign anyone in.
+</Callout>
+
+## Turn it on
+
+<Steps>
+<Step>
+
+### Set a password
+
+```bash
+export GOFLOW_CONSOLE_PASSWORD="$(openssl rand -base64 24)"
+# Optional: keep sessions valid across restarts and replicas
+export GOFLOW_CONSOLE_SECRET="$(openssl rand -hex 32)"
+```
+
+</Step>
+<Step>
+
+### Start the server
+
+```bash
+goflow server
+```
+
+</Step>
+<Step>
+
+### Open the console
+
+Go to `http://localhost:8080/console/` and sign in with the password. The session lasts 12 hours. While you are signed in, the browser can call `/api/*` without an API key.
+
+</Step>
+</Steps>
+
+### Mount it in your own server
+
+If you build your own `http.Server`, mount the console handler next to the API. `Authenticated` reports whether a request carries a valid console session, so your API auth can accept the console as well as API keys.
+
+```go title="main.go"
+c := console.New(console.ConfigFromEnv())
+
+mux := http.NewServeMux()
+mux.Handle("/console/", c.Handler())
+mux.Handle("/console", c.Handler()) // redirects to /console/
+mux.Handle("/", requireKeyOrConsole(c, apiServer.Handler()))
+
+func requireKeyOrConsole(c *console.Console, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c.Authenticated(r) || validAPIKey(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
+}
+```
+
+## Authentication
+
+<TypeTable
+  type={{
+    GOFLOW_CONSOLE_AUTH: {
+      type: 'password | off',
+      description: 'password requires GOFLOW_CONSOLE_PASSWORD. off lets anyone who can reach the server use the console; the console then shows a permanent warning banner. Any value other than off means password.',
+      default: 'password',
+    },
+    GOFLOW_CONSOLE_PASSWORD: {
+      type: 'string',
+      description: 'The console password. If it is empty in password mode, the console is locked: it shows "Set GOFLOW_CONSOLE_PASSWORD to enable the console" and the session API refuses every sign-in. Changing it signs everyone out.',
+    },
+    GOFLOW_CONSOLE_SECRET: {
+      type: 'string',
+      description: 'Key that signs session cookies with HMAC-SHA256. If it is not set, the server generates a random key at startup, so sessions end when the server restarts and are not shared between replicas.',
+      default: 'random per process',
+    },
+  }}
+/>
+
+How a session works:
+
+- **Sign-in** is `POST /console/api/session` with `{"password": "…"}`. The password check runs in constant time.
+- **The session cookie** `goflow_console` is HMAC-signed, `HttpOnly`, `SameSite=Strict` and `Path=/`. It is `Secure` when the request arrives over TLS, or when `X-Forwarded-Proto` is `https`. It expires after 12 hours.
+- **Rate limit:** an IP address gets 5 failed attempts in 15 minutes, then it receives `429` with `Retry-After` until the window ends. A correct password is also refused while the limit applies. A successful sign-in resets the count.
+- **Cross-site requests:** sign-in and sign-out requests whose `Origin` is a different host are refused with `403`.
+- **Read the session state** with `GET /console/api/session`. It returns `{"mode", "authenticated", "password_configured"}`.
+- **Sign out** with `DELETE /console/api/session`.
+
+The console sends a strict Content Security Policy: scripts, styles, fonts and requests come from the same origin only. Built assets under `/console/assets/` are cached forever because their names contain a content hash. `index.html` is never cached, so a new deployment takes effect on the next page load.
+
+## Screens
+
+<Cards>
+  <Card title="Overview" href="#operate">
+    Health, what is running, queue counts, failures, recent errors and the health of each gateway provider.
+  </Card>
+  <Card title="Traces" href="#follow-a-run-end-to-end">
+    Search traces, then open one as a waterfall of its spans, which updates live.
+  </Card>
+  <Card title="Factory" href="#factory">
+    Projects, the work order board, missions as a board or a timeline, receipts and approvals.
+  </Card>
+</Cards>
+
+### Operate
+
+| Screen | What you can do |
+|---|---|
+| **Overview** | See health (`/health`), what is running now (jobs, workflow runs and agents), queued and completed jobs, failures and dead letters, traces with errors in the last hour, provider health, recent errors and recent events. |
+| **Traces** | Filter by status (**Errors** shows every trace with a failed span), span kind, time window, free text (names, ids, attribute values) and one `key:value` attribute. A histogram shows how long the listed traces took (p50, p95, failed share per bar); select a bar to list only that duration range. **Load older traces** pages back through the server's cursor. Open a trace as a waterfall (see below). |
+| **Workflows** | List runs by status. A run's page shows its **steps** from the run's trace: one row per step in run order with a bar on the run's time axis, retries, waits for signals, approvals, hooks and sleeps, and the step's error, input, output and the agents, tools and model calls inside it. A resumed run shows each execution. Below: the state strip, live step output (while it runs), the events timeline, input and result. Actions: **Pause**, **Resume**, **Signal** (name plus JSON data) and **Run again** (same workflow and input). |
+| **Queues** | Job counts by status. **Jobs** lists jobs and filters them by status. A job's page shows its trace inline (every attempt, and the workflow it started), attempts and events, payload, result and error. **Dead letters** offers **Retry**, **Retry all** and **Purge**. **Scheduled** lists delayed jobs if the server exposes them. |
+| **Automations** | Cron schedules, webhook endpoints and Connect triggers. You can register a trigger here. Signing secrets are never shown: the console only says whether one is set. |
+| **Agents** | Create an agent, run a task and watch each thought, tool call and result arrive, then the answer. **Recent runs** lists the agent's traced runs (task, iterations, tool calls, duration); select one to see its iterations, model calls and tools. Stop the run, reset the agent's memory, or delete the agent. |
+| **Tools** | Search the tool hub. Open a tool to read its input schema and call it with JSON arguments. Create, edit, test and delete custom HTTP and script tools. Attach and detach upstream MCP servers. |
+| **Gateway** | Each provider's health, request count, success rate, average latency, tokens and estimated cost, shown as a table and as charts. A provider with no traffic yet shows "No traffic yet", not healthy. **Recent model calls** lists the provider attempts traced in the last 24 hours (model, tokens, cost, latency, failovers); open one to see it in its trace. |
+| **Settings** | Server runtime settings (max iterations, default timeout, CORS origins, verbose logging). Per-browser preferences: theme, density, reduced motion and single-key shortcuts. The name recorded when you decide an approval. Console access. |
+
+### Factory
+
+| Screen | What you can do |
+|---|---|
+| **Projects** | List projects with their repository, model and active missions. Create a project. |
+| **Project** | The project's work orders as a board grouped by status, or as a grouped list. **Work order** creates one, with a title, description, acceptance criteria, risk tier and labels. Open a work order to read it and **Start mission**. |
+| **Missions** | Every mission as a list, as a read-only board by status, or as a **Timeline** (a Gantt chart): rows are grouped by project, a mission's stages appear as child rows, a line marks now, and you can zoom to Hour, Day, Week or Month or **Show as table**. |
+| **Mission** | Status, branch, head commit, risk tier, merge decision and token use. A stage strip; one lane per stage with its result, attempts, duration, summary, error and a link to that stage's span. The **receipt panel** lists each check and its output, and **Verify signature** asks the server to verify the receipt's signature. Also on this page: the mission's approvals, **Open PR #n on GitHub**, **Open trace**, **Retry mission** and **Cancel mission**. |
+| **Approvals** | Pending decisions grouped by kind, and the decisions already made. **Approve** asks for an optional comment. **Reject** requires a reason. Every decision records your name. |
+
+If the server does not expose an endpoint a screen needs (for example the factory API is not mounted, or no trace recorder is installed), the screen says what to enable and which request failed. It never shows sample data.
+
+## Follow a run end to end
+
+Every run GoFlow records becomes a trace: a tree of spans with these kinds: `job`, `workflow`, `step`, `agent`, `tool`, `llm`, `http`, `mission`, `stage` and `internal`. See [Tracing](/docs/guide/tracing) to turn recording on.
+
+<Mermaid
+  chart={`flowchart LR
+  J[job order.process] --> W[workflow order-process]
+  W --> S1[step validate]
+  W --> S2[step reserve]
+  S2 --> A[agent inventory-agent]
+  A --> I[iteration 1]
+  I --> L1["llm openai/gpt-4o-mini (429, failover)"]
+  I --> L2[llm anthropic/claude-sonnet]
+  I --> T[tool inventory.reserve]`}
+/>
+
+<Steps>
+<Step>
+
+### Find the trace
+
+Start from wherever you noticed the problem:
+
+- **Overview → Recent errors** lists traces with errors.
+- **Traces**: choose the **Errors** filter, or filter by an attribute such as `job_id:9f2c…`.
+- A job, workflow run, agent or mission page shows its trace inline, a compact waterfall whose rows open that span in the full trace. Records are matched by the attribute GoFlow records on their spans: `job_id`, `run_id`, `agent_id` or `mission.id`.
+- `⌘K` (`Ctrl K`): paste a trace, job, run or mission id.
+
+</Step>
+<Step>
+
+### Read the waterfall
+
+Time runs from left to right, and each row is one span in the tree. Each bar's colour shows the span's state, and a glyph at the start of the bar shows the same state, so you don't have to rely on colour. A running span has a moving stripe, and its bar grows until the span ends. A parent row you collapse shows how many errors its hidden children contain. **Next error** (`E`, or `Shift E` for the previous one) expands the tree and jumps to the next failed span.
+
+- **Search spans** (`/`) highlights matching rows: text matches names, ids, errors, attribute keys and values, event names, input and output; `key:value` matches one attribute, for example `provider:anthropic` or `kind:llm`. `Enter` or `N` moves to the next match, `Shift N` to the previous one.
+- **Critical path** (`C`) outlines the spans that decided when the trace finished and dims the rest: from the root, the child that finished last, then whatever finished before that child started, and so on.
+- **Expand all** and **Collapse all**, and zoom (**Fit**, 2×, 4×, 8×, or `+` and `-`).
+
+</Step>
+<Step>
+
+### Inspect a span
+
+Select a row to open the inspector. It shows:
+
+- the span's error,
+- its timing, both as a clock time and as an offset from the start of the trace,
+- its attributes (with **find traces with this value** on each one),
+- its events, such as retries and signals,
+- previews of its input and output,
+- its span id, trace id and W3C `traceparent`, each with a copy button. Send the `traceparent` as a header to continue the trace from that span.
+
+A model call (`llm` span) also shows **Model call**: provider and model (and the model that served it), tokens in and out, estimated cost, latency, attempt, operation, finish reason and cooldown. When the gateway failed over, **Failover chain** lists every attempt of the call with its status, latency and error; select one to inspect it. **Prompt** shows the request as chat turns (system, user, assistant, tool, with tool calls) when the preview is a message list, and **Response** shows the reply and its tool calls. Secret attributes are shown as `[redacted]` (see [Redaction](/docs/guide/tracing#redaction)) and previews note when they were truncated.
+
+**Links** lists the records the span belongs to: project → work order → mission → job → workflow run → agent → tool → model. Each one links to its screen in the console. A link that a parent span records is marked "from a parent".
+
+</Step>
+<Step>
+
+### Share it
+
+The URL identifies the trace, the selected span, the search and the critical path: `/console/traces/<trace-id>?span=<span-id>&q=<search>&critical=1`. Anyone signed in to the console who opens it sees the same view. **Share and export** copies the trace id, the root span's `traceparent` or the link, and downloads the trace as GoFlow JSON or as OTLP JSON, which Jaeger, Tempo and other OTLP tools import.
+
+</Step>
+</Steps>
+
+The trace list refreshes every 5 seconds; **Pause** stops it. The console's own reads are not traced, so it never fills the list with its polling. The trace page streams new and finished spans over `/api/traces/stream`. If the stream is unavailable, the page polls every 3 seconds while any span is still running.
+
+## Keyboard shortcuts
+
+Press `?` on any screen to see its shortcuts. Single-key shortcuts do nothing while you type in a field. You can turn them off in that dialog or in **Settings**. Shortcuts that use a modifier key always work.
+
+| Keys | Action |
+|---|---|
+| `⌘K` / `Ctrl K` | Search screens and commands, or open a record by its id |
+| `?` | Show the keyboard shortcuts for this screen |
+| `⌘\` / `Ctrl \` | Collapse or expand the sidebar |
+| `/` | Focus the search field on this page |
+| `G` then `O` `T` `W` `Q` `U` `A` `L` `Y` | Go to Overview, Traces, Workflows, Queues, Automations, Agents, Tools, Gateway |
+| `G` then `P` `M` `V` `S` | Go to Projects, Missions, Approvals, Settings |
+| `J` / `K` | Move to the next or previous row in a list |
+| `↑` `↓` `←` `→` `Enter` | Waterfall: move between spans, collapse or expand a span, inspect a span |
+| `[` / `]` | Move to the previous or next span in the inspector |
+| `E` / `Shift E` | Jump to the next or previous span with an error |
+| `N` / `Shift N` | Next or previous match of the span search |
+| `C` | Show or hide the critical path |
+| `+` / `-` | Zoom the waterfall or the timeline in or out |
+| `0` | Scroll the timeline to now |
+| `V` | Focus the view switcher (board, list, timeline) |
+| `Esc` | Close the inspector, dialog or menu |
+
+## Develop the console
+
+The console's source is in `ui/` (React 19, Vite, TypeScript, Tailwind CSS v4, shadcn/ui). It follows the GoFlow console design system.
+
+```bash
+cd ui
+npm install
+npm run dev        # Vite dev server on :5173; proxies /api and /console/api to :8080
+npm run dev:mock   # no server needed: serves typed fixtures (VITE_MOCK_AUTH=off|password|locked)
+npm test           # Vitest unit tests and DOM tests
+npm run build      # type checks, then writes pkg/console/dist (embedded on the next go build)
+```
+
+`npm run build` deletes the macOS `._*` files that exFAT volumes create, both before and after it builds. The Go handler never serves a path whose name starts with a dot.

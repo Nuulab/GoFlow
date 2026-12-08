@@ -14,20 +14,20 @@ import (
 
 // DLQ is an enhanced dead letter queue with alerting.
 type DLQ struct {
-	client    *redis.Client
-	key       string
-	alerters  []Alerter
-	maxSize   int64
+	client   *redis.Client
+	key      string
+	alerters []Alerter
+	maxSize  int64
 }
 
 // DLQEntry is an entry in the dead letter queue.
 type DLQEntry struct {
-	Job       *Job      `json:"job"`
-	Error     string    `json:"error"`
-	FailedAt  time.Time `json:"failed_at"`
-	Attempts  int       `json:"attempts"`
-	WorkerID  string    `json:"worker_id,omitempty"`
-	StackTrace string   `json:"stack_trace,omitempty"`
+	Job        *Job      `json:"job"`
+	Error      string    `json:"error"`
+	FailedAt   time.Time `json:"failed_at"`
+	Attempts   int       `json:"attempts"`
+	WorkerID   string    `json:"worker_id,omitempty"`
+	StackTrace string    `json:"stack_trace,omitempty"`
 }
 
 // Alerter sends alerts when jobs fail permanently.
@@ -121,10 +121,12 @@ func (d *DLQ) Retry(ctx context.Context, queue Queue, index int64) error {
 	// Reset attempts
 	entry.Job.Attempts = 0
 
-	// Re-queue
+	// Re-queue. The job keeps the trace ids it was enqueued with, so the
+	// replayed attempt appears in the original trace.
 	if err := queue.Enqueue(ctx, entry.Job); err != nil {
 		return err
 	}
+	traceDLQReplay(ctx, entry.Job)
 
 	// Remove from DLQ (by value since index might change)
 	d.client.LRem(ctx, d.key, 1, data)
@@ -155,6 +157,7 @@ func (d *DLQ) RetryAll(ctx context.Context, queue Queue) (int, error) {
 			d.client.LPush(ctx, d.key, data)
 			return count, err
 		}
+		traceDLQReplay(ctx, entry.Job)
 		count++
 	}
 

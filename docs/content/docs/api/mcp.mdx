@@ -1,0 +1,233 @@
+---
+title: MCP packages
+description: Reference for pkg/mcp, toolhub, codemode, customtools, goflowtools, platform and scaffold.
+icon: Cable
+---
+
+| Package | Purpose |
+| --- | --- |
+| `pkg/mcp` | MCP servers and clients on the official Go SDK, the gateway server, registry bridges |
+| `pkg/mcp/toolhub` | Tool API: providers, search, describe, call, batch, HTTP handler and remote client |
+| `pkg/mcp/codemode` | Sandboxed JavaScript over a tool API |
+| `pkg/mcp/customtools` | User-defined HTTP and script tools: store, provider, management API and MCP tools |
+| `pkg/mcp/goflowtools` | The GoFlow REST API as hub tools (source `goflow`) |
+| `pkg/mcp/platform` | Assembles hub + code mode + custom tools + upstreams + MCP server |
+| `pkg/mcp/scaffold` | Generates new MCP server projects (`goflow mcp new`) |
+
+## pkg/mcp
+
+### Server
+
+```go
+func NewServer(name, version string, opts *ServerOptions) *Server
+type ServerOptions struct{ Instructions string }
+
+func AddTool[In, Out any](s *Server, name, description string,
+	fn func(ctx context.Context, in In) (Out, error), opts ...ToolOption)
+func ReadOnly() ToolOption
+func Destructive() ToolOption
+func Title(title string) ToolOption
+
+func (s *Server) AddRegistry(reg *tools.Registry) error
+func (s *Server) AddGoFlowTool(t *tools.Tool) error
+func (s *Server) AddHubTools(ctx context.Context, api toolhub.API) error // direct mode
+func (s *Server) ServeStdio(ctx context.Context) error
+func (s *Server) Handler(opts *HTTPOptions) http.Handler                 // Streamable HTTP
+func RequireBearer(token string, h http.Handler) http.Handler
+```
+
+`Server` embeds the SDK's `*mcp.Server`, so resources, prompts and raw `AddTool` are available. Typed tools infer input and output schemas from `json` and `jsonschema:"description"` tags, validate arguments, and return structured content. A returned error becomes an `isError` result the model can read.
+
+<TypeTable
+  type={{
+    BearerToken: { type: 'string', description: 'Require Authorization: Bearer <token>. Compared in constant time.' },
+    Stateless: { type: 'bool', description: 'Serve each request without a session (horizontal scaling, no server→client requests).', default: 'false' },
+    JSONResponse: { type: 'bool', description: 'Answer with application/json instead of an SSE stream.', default: 'false' },
+  }}
+/>
+
+### Gateway
+
+```go
+func NewGatewayServer(api toolhub.API, runner toolhub.Runner, opts *GatewayOptions) *Server
+type GatewayOptions struct{ Name, Version, ExtraInstructions string }
+```
+
+Registers `search_tools`, `describe_tools`, `call_tools`, and `run_code` (when `runner` is non-nil), with instructions that teach the model the search → describe → batch workflow. `call_tools` is marked as an error only when every call fails.
+
+### Client
+
+```go
+type ServerConfig struct {
+	Name    string            // namespace for the server's tools
+	Command string; Args []string; Env map[string]string; Dir string // stdio
+	URL     string; Headers map[string]string                        // Streamable HTTP
+	Timeout time.Duration                                            // default 60s
+}
+func (ServerConfig) Validate() error
+func (ServerConfig) Redacted() ServerConfig
+
+func Connect(ctx context.Context, cfg ServerConfig) (*Client, error) // runs the initialize handshake
+func (c *Client) ListTools(ctx context.Context, refresh bool) ([]*Tool, error)
+func (c *Client) CallTool(ctx context.Context, name string, args any) (*Result, error)
+func (c *Client) ServerInfo() *Implementation
+func (c *Client) Provider() toolhub.Provider
+func (c *Client) RegisterTools(ctx context.Context, reg *tools.Registry, prefix string) error
+func (c *Client) Close() error
+
+type Result struct {
+	Text       string // joined text content
+	Structured any
+	IsError    bool
+	Raw        *CallToolResult
+}
+func (r *Result) JSON() json.RawMessage
+```
+
+`RegisterTools` converts MCP input schemas to GoFlow's flat `tools.Schema`. The full schema is still enforced by the server.
+
+<Callout type="info" title="pkg/integrations/mcp">
+  The original client is now a deprecated compatibility wrapper over `pkg/mcp`. It does the initialize handshake, supports `http` and `stdio`, and has a new `RegisterTools(reg)`. The non-standard WebSocket transport was removed.
+</Callout>
+
+## pkg/mcp/toolhub
+
+```go
+type Provider interface {
+	Name() string
+	Tools(ctx context.Context) ([]ProviderTool, error)
+	Call(ctx context.Context, tool string, args json.RawMessage) (json.RawMessage, error)
+}
+type API interface { // *Hub and *Client
+	Search(ctx context.Context, query string, limit int) ([]ToolSummary, error)
+	Describe(ctx context.Context, names ...string) ([]ToolInfo, error)
+	Call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
+	Batch(ctx context.Context, req BatchRequest) (*BatchResult, error)
+}
+type Runner interface {
+	Run(ctx context.Context, code string, opts RunOptions) (*RunResult, error)
+}
+
+func New(opts ...Option) *Hub
+func WithLimits(Limits) Option // MaxCallsPerBatch 50, DefaultConcurrency 8, DefaultMaxOutputBytes 4096
+func (h *Hub) Add(p Provider) error
+func (h *Hub) Remove(name string) bool
+func (h *Hub) Providers() []string
+func (h *Hub) List(ctx context.Context) ([]ToolInfo, error)
+
+func RegistryProvider(name string, reg *tools.Registry) Provider
+func FuncProvider(name string, funcs ...Func) Provider
+func Handler(api API, runner Runner) http.Handler // GET /tools, GET /tools/{name}, POST /tools/{name}/call, /tools/batch, /tools/run
+type Client struct{ BaseURL string; Headers map[string]string; HTTPClient *http.Client }
+
+func RunBatch(ctx context.Context, call CallFunc, req BatchRequest, limits Limits) (*BatchResult, error)
+func Extract(v any, path string) any
+func Shrink(v any, maxBytes int) (json.RawMessage, bool)
+var ErrToolNotFound error
+```
+
+<TypeTable
+  type={{
+    calls: { type: '[]BatchCall', description: '{id?, tool, args?, select?}; args may contain {"$ref": "id.path"} or "${id.path}".', required: true },
+    concurrency: { type: 'int', description: 'Parallel calls.', default: '8' },
+    max_output_bytes: { type: 'int', description: 'Per-call cap after projection.', default: '4096' },
+    stop_on_error: { type: 'bool', description: 'Cancel remaining and in-flight calls after the first failure.', default: 'false' },
+    return: { type: '[]string', description: 'Call ids to include in the response.', default: 'all' },
+  }}
+/>
+
+## pkg/mcp/codemode
+
+```go
+func New(api toolhub.API, opts Options) *Runtime
+func (r *Runtime) Run(ctx context.Context, code string, o toolhub.RunOptions) (*toolhub.RunResult, error)
+func (r *Runtime) RunWithArgs(ctx context.Context, code string, args json.RawMessage, o toolhub.RunOptions) (*toolhub.RunResult, error)
+var ErrBudgetExceeded error
+```
+
+<TypeTable
+  type={{
+    DefaultTimeout: { type: 'time.Duration', default: '15s', description: 'Per-script timeout when the caller sets none.' },
+    MaxTimeout: { type: 'time.Duration', default: '60s', description: 'Upper bound for caller-supplied timeouts.' },
+    MaxCalls: { type: 'int', default: '50', description: 'Tool calls per script (parallel items count individually).' },
+    MaxOutputBytes: { type: 'int', default: '8192', description: 'Size of the returned result.' },
+    MaxConcurrency: { type: 'int', default: '8', description: 'Fan-out for parallel().' },
+    MaxCodeBytes: { type: 'int', default: '65536', description: 'Script size.' },
+    MaxLogLines: { type: 'int', default: '50', description: 'console.log lines kept.' },
+  }}
+/>
+
+## pkg/mcp/customtools
+
+```go
+type Definition struct {
+	Name, Description string
+	Kind              Kind // KindHTTP | KindScript
+	InputSchema       json.RawMessage
+	ReadOnly, Destructive bool
+	HTTP   *HTTPSpec   // Method, URL, Query, Headers, Body, Select, TimeoutMs
+	Script *ScriptSpec // Code, TimeoutMs
+	CreatedAt, UpdatedAt time.Time
+}
+func NewMemoryStore() *Store
+func OpenStore(path string) (*Store, error)
+func (s *Store) List() []Definition
+func (s *Store) Get(name string) (Definition, error)
+func (s *Store) Create(d Definition) (Definition, error)
+func (s *Store) Update(name string, d Definition) (Definition, error)
+func (s *Store) Delete(name string) error
+func (s *Store) OnChange(fn func())
+func Normalize(d *Definition) error
+
+func NewProvider(store *Store, opts Options) *Provider
+func (p *Provider) SetScriptRunner(r ScriptRunner)
+func Handler(p *Provider) http.Handler // /definitions CRUD + /definitions/{name}/test
+func AddManagementTools(s *mcp.Server, p *Provider, opts ManagementOptions)
+var ErrNotFound, ErrExists error
+```
+
+<TypeTable
+  type={{
+    Name: { type: 'string', default: '"custom"', description: 'Hub namespace.' },
+    AllowedEnv: { type: '[]string', description: 'Env vars templates may read via {{env.NAME}}.' },
+    AllowedHosts: { type: '[]string', description: 'Restrict HTTP tools to these hosts ("*.example.com" allowed).' },
+    AllowPrivateNetwork: { type: 'bool', default: 'false', description: 'Allow loopback/private/link-local destinations.' },
+    MaxResponseBytes: { type: 'int64', default: '1 MiB', description: 'HTTP response cap.' },
+    MaxDepth: { type: 'int', default: '4', description: 'Nesting limit for script tools calling custom tools.' },
+  }}
+/>
+
+## pkg/mcp/goflowtools
+
+```go
+func New(cfg Config) toolhub.Provider
+type Config struct {
+	BaseURL, APIKey, Name string // Name default "goflow"
+	HTTPClient *http.Client
+	ReadOnly   bool
+}
+func InProcess(h http.Handler) *http.Client // call a handler without a network hop
+func Names() []string
+```
+
+## pkg/mcp/platform
+
+```go
+func New(ctx context.Context, cfg Config) (*Platform, error)
+func (p *Platform) NewMCPServer(ctx context.Context) (*mcp.Server, error)
+func (p *Platform) Runner() toolhub.Runner
+func (p *Platform) Upstreams(ctx context.Context) []UpstreamStatus
+func (p *Platform) AddUpstream(ctx context.Context, cfg mcp.ServerConfig) error
+func (p *Platform) RemoveUpstream(name string) bool
+func (p *Platform) Close() error
+```
+
+`Config` selects `Mode` (`ModeGateway`, the default, or `ModeDirect`), the goflow provider, extra registries, `Upstreams` and `UpstreamsFile`, `CustomTools`, `DisableCode`, `ManageTools`/`AllowScriptMgmt`, and limits. A failed upstream is reported in the returned error but doesn't stop the platform.
+
+## pkg/mcp/scaffold
+
+```go
+func Files(o Options) (map[string]string, error)
+func Write(dir string, o Options) ([]string, error)
+type Options struct{ Name, Module, Description string }
+```

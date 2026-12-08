@@ -1,0 +1,54 @@
+# The QA gate's check catalogue (gate stages and toolchain profiles). The
+# gate picks every toolchain whose `detect` file exists at the
+# repository root and runs its checks in stage order at the exact head commit:
+# static → unit → bites → e2e. Any check that fails or errors makes the
+# receipt fail; a project with no checks never passes.
+#
+# Today: copy the checks you want into the project's settings.checks
+# ({name, command, timeout_seconds}); pkg/factory runs each with `sh -c` in
+# the mission workspace with a scrubbed environment. pkg/factory/gate (coming)
+# reads this file directly and runs the stages in the pinned gate image.
+schema_version: 1
+
+stages: [static, unit, bites, e2e]
+
+toolchains:
+  go:
+    detect: [go.mod]
+    image: golang:1.26
+    checks:
+      - { name: go-fmt,    stage: static, command: 'test -z "$(gofmt -l .)"', timeout_seconds: 120 }
+      - { name: go-mod,    stage: static, command: 'go mod tidy -diff',        timeout_seconds: 300 }
+      - { name: go-vet,    stage: static, command: 'go vet ./...',             timeout_seconds: 600 }
+      - { name: go-build,  stage: static, command: 'go build ./...',           timeout_seconds: 600 }
+      - { name: go-test,   stage: unit,   command: 'go test -race -count=1 ./...', timeout_seconds: 1200 }
+      # bites: changed lines must be covered and survive mutation (optional until the gate lands).
+      - { name: go-cover,  stage: bites,  command: 'go test -coverprofile=/tmp/cover.out ./... && go tool cover -func=/tmp/cover.out | tail -1', timeout_seconds: 1200, mode: report }
+
+  node:
+    detect: [package.json]
+    image: node:22
+    setup: 'npm ci --ignore-scripts'
+    checks:
+      - { name: node-lint,  stage: static, command: 'npm run lint --if-present',            timeout_seconds: 600 }
+      - { name: node-types, stage: static, command: 'test ! -f tsconfig.json || npx --no-install tsc --noEmit', timeout_seconds: 600 }
+      - { name: node-build, stage: static, command: 'npm run build --if-present',           timeout_seconds: 900 }
+      - { name: node-test,  stage: unit,   command: 'npm test --if-present',                timeout_seconds: 1200 }
+      - { name: node-e2e,   stage: e2e,    command: 'npm run test:e2e --if-present',        timeout_seconds: 1800, mode: report }
+
+  python:
+    detect: [pyproject.toml, requirements.txt]
+    image: python:3.13
+    setup: 'pip install -q -e ".[dev]" || pip install -q -r requirements.txt'
+    checks:
+      - { name: py-ruff,   stage: static, command: 'ruff check .',            timeout_seconds: 300 }
+      - { name: py-format, stage: static, command: 'ruff format --check .',   timeout_seconds: 300 }
+      - { name: py-types,  stage: static, command: 'mypy .',                  timeout_seconds: 900, mode: report }
+      - { name: py-test,   stage: unit,   command: 'pytest -q',               timeout_seconds: 1200 }
+
+# Always-on checks, whatever the toolchain.
+common:
+  - { name: no-conflict-markers, stage: static, command: '! git grep -nE "^(<<<<<<<|>>>>>>>) " -- .', timeout_seconds: 60 }
+  - { name: no-large-files,      stage: static, command: '! git ls-files -z | xargs -0 -r du -k | awk "\$1 > 5120" | grep .', timeout_seconds: 60 }
+
+# mode: enforce (default) fails the receipt; report records the result only.

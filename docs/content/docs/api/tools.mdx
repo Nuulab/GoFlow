@@ -1,0 +1,152 @@
+---
+title: tools
+description: Reference for pkg/tools, covering the Tool type, registry, builders, built-in tools, toolkits and shell configuration.
+icon: Wrench
+---
+
+```go
+import "github.com/nuulab/goflow/pkg/tools"
+```
+
+## Tool and schema
+
+```go
+type Tool struct {
+    Name        string
+    Description string
+    Parameters  Schema
+    Execute     func(ctx context.Context, jsonInput string) (string, error)
+}
+
+type Schema struct {
+    Type       string              // usually "object"
+    Properties map[string]Property
+    Required   []string
+}
+
+type Property struct {
+    Type        string   // string, number, integer, boolean, array, object
+    Description string
+    Enum        []string
+}
+```
+
+## Constructors
+
+```go
+func NewTool[I, O any](name, description string, fn func(ctx context.Context, input I) (O, error)) *Tool
+func FuncTool[I, O any](name, description string, fn func(ctx context.Context, input I) (O, error)) *Tool // alias
+func MapTool(name, description string, params map[string]string,
+    fn func(ctx context.Context, params map[string]any) (string, error)) *Tool
+func QuickTool(name, description string, fn func(ctx context.Context, input string) (string, error)) *Tool
+```
+
+`NewTool` infers the schema from `I` by reflection: exported fields named by their `json` tag, required unless `omitempty`, with `description` and comma-separated `enum` struct tags. Input JSON is unmarshalled into `I`; the output is JSON-marshalled. `MapTool` declares every parameter as a required string. `QuickTool` declares one `input` string parameter.
+
+## ToolBuilder
+
+```go
+func Build(name string) *ToolBuilder
+
+func (b *ToolBuilder) Description(desc string) *ToolBuilder
+func (b *ToolBuilder) Param(name, paramType, description string) *ToolBuilder          // required
+func (b *ToolBuilder) OptionalParam(name, paramType, description string) *ToolBuilder
+func (b *ToolBuilder) ParamWithDefault(name, paramType, description string, def any) *ToolBuilder
+func (b *ToolBuilder) EnumParam(name, description string, values ...string) *ToolBuilder // required string
+func (b *ToolBuilder) Example(example string) *ToolBuilder                               // appended to the description
+func (b *ToolBuilder) Category(cat string) *ToolBuilder                                  // stored, not exported
+func (b *ToolBuilder) Tags(tags ...string) *ToolBuilder                                  // stored, not exported
+func (b *ToolBuilder) Handler(fn func(ctx context.Context, input string) (string, error)) *ToolBuilder
+func (b *ToolBuilder) HandlerFunc(fn any) *ToolBuilder
+func (b *ToolBuilder) Create() *Tool
+```
+
+At execution time a `Handler` receives:
+
+- the value of the parameter, when the tool declares exactly one parameter, its type is `"string"` and the input is a JSON object holding a string for it;
+- otherwise the raw input unchanged (the whole JSON object for multi-parameter tools).
+
+`HandlerFunc` accepts `func(ctx context.Context, params map[string]any) (string, error)` (input decoded into a map; invalid JSON is an error) or the same `func(ctx, string) (string, error)` signature as `Handler`; any other function type makes the tool return `unsupported handler type`. Defaults from `ParamWithDefault` are not applied.
+
+## Registry
+
+```go
+func NewRegistry() *Registry
+func BuiltinTools() *Registry // final_answer + think
+
+func (r *Registry) Register(tool *Tool) error // error on empty or duplicate name
+func (r *Registry) Get(name string) (*Tool, bool)
+func (r *Registry) List() []*Tool             // unordered
+func (r *Registry) Execute(ctx context.Context, name, jsonInput string) (string, error)
+func (r *Registry) ExecuteCalls(ctx context.Context, calls []ToolCall) []ToolResult // sequential
+func (r *Registry) ToOpenAIFormat() []map[string]any
+func (r *Registry) ToAnthropicFormat() []map[string]any
+
+type ToolCall struct{ ID, Name, Arguments string }
+type ToolResult struct{ ToolCallID, Content, Error string }
+```
+
+All registry methods are safe for concurrent use.
+
+## Built-in tools
+
+```go
+func FinalAnswerTool() *Tool  // "final_answer"
+func ThinkTool() *Tool        // "think"
+func CalculatorTool() *Tool   // "calculator": operation (add|subtract|multiply|divide), a, b
+func AskHumanTool(inputFn func(question string) (string, error)) *Tool                          // "ask_human"
+func SearchTool(searchFn func(ctx context.Context, query string) (string, error)) *Tool         // "search"
+func WebFetchTool(fetchFn func(ctx context.Context, url string) (string, error)) *Tool          // "web_fetch"
+func CodeExecutorTool(execFn func(ctx context.Context, language, code string) (string, error)) *Tool // "execute_code"
+```
+
+## Toolkits and groups
+
+```go
+type Toolkit struct {
+    Name        string
+    Description string
+    Tools       []*Tool
+}
+func (tk *Toolkit) RegisterTo(registry *Registry) error
+
+func WebToolkit() *Toolkit                    // http_get, http_post, json_api, url_encode
+func DataToolkit() *Toolkit                   // json_parse, json_format, text_transform, template
+func MathToolkit() *Toolkit                   // statistics, convert
+func FileToolkit(allowedPaths ...string) *Toolkit // read_file, write_file, list_directory, file_info, search_files
+func ShellToolkit(config ShellConfig) *Toolkit    // run_command, which, get_env
+func GitToolkit(repoPath string) *Toolkit         // git_status, git_log, git_diff, git_branch
+func AllToolkits() []*Toolkit                     // web, data, math
+func RegisterAllToolkits(registry *Registry) error
+
+func NewToolGroup(name, description string) *ToolGroup
+func (g *ToolGroup) Add(tool *Tool) *ToolGroup
+func (g *ToolGroup) Tools() []*Tool
+func (g *ToolGroup) RegisterTo(registry *Registry) error
+```
+
+Toolkit tools take a JSON object matching their schema. `run_command` accepts `command`, `args` (array, appended as separate argv entries) and `working_dir` (resolved against and confined to `ShellConfig.WorkingDir` when that is set); see [Shell sandboxing](/docs/guide/tools#shell).
+
+## ShellConfig
+
+<TypeTable
+  type={{
+    AllowedCommands: { type: '[]string', description: 'If non-empty, only these executables (matched by base name) may run.' },
+    BlockedCommands: { type: '[]string', description: 'Executables that are always refused.' },
+    WorkingDir: { type: 'string', description: 'Default working directory. When set, a run_command working_dir must resolve inside it.' },
+    Timeout: { type: 'time.Duration', description: 'Per-command timeout; 30s when zero.' },
+    MaxOutputSize: { type: 'int', description: 'Bytes kept from stdout and stderr; unlimited when zero.' },
+  }}
+/>
+
+```go
+func DefaultShellConfig() ShellConfig
+// BlockedCommands: rm, sudo, chmod, chown, mkfs, dd, shutdown, reboot; Timeout 30s; MaxOutputSize 1 MB
+```
+
+See [Tools: sandboxing](/docs/guide/tools#sandboxing) for how commands are validated.
+
+<Cards>
+  <Card title="Tools guide" href="/docs/guide/tools" description="Writing, registering and sandboxing tools." />
+  <Card title="Custom tools example" href="/docs/examples/custom-tools" description="Runnable program using every constructor." />
+</Cards>

@@ -38,7 +38,7 @@ func NewChannel(name string) *Channel {
 func (c *Channel) Subscribe(topic string) <-chan Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	
+
 	ch := make(chan Message, 10)
 	c.subscribers[topic] = append(c.subscribers[topic], ch)
 	return ch
@@ -48,7 +48,7 @@ func (c *Channel) Subscribe(topic string) <-chan Message {
 func (c *Channel) Unsubscribe(topic string, ch <-chan Message) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	
+
 	subs := c.subscribers[topic]
 	for i, sub := range subs {
 		if sub == ch {
@@ -61,22 +61,22 @@ func (c *Channel) Unsubscribe(topic string, ch <-chan Message) {
 
 // Publish sends a message to all subscribers of a topic.
 func (c *Channel) Publish(topic string, from string, payload any) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	msg := Message{
 		Topic:     topic,
 		From:      from,
 		Payload:   payload,
 		Timestamp: time.Now(),
 	}
-	
+
 	// Store in buffer
 	c.buffer = append(c.buffer, msg)
 	if len(c.buffer) > c.bufferSize {
 		c.buffer = c.buffer[1:]
 	}
-	
+
 	// Send to subscribers
 	for _, ch := range c.subscribers[topic] {
 		select {
@@ -85,7 +85,7 @@ func (c *Channel) Publish(topic string, from string, payload any) {
 			// Channel full, skip
 		}
 	}
-	
+
 	// Also send to wildcard subscribers
 	for _, ch := range c.subscribers["*"] {
 		select {
@@ -100,9 +100,9 @@ func (c *Channel) Request(ctx context.Context, topic string, from string, payloa
 	responseTopic := topic + ".response." + from
 	respCh := c.Subscribe(responseTopic)
 	defer c.Unsubscribe(responseTopic, respCh)
-	
+
 	c.Publish(topic, from, payload)
-	
+
 	select {
 	case msg := <-respCh:
 		return msg, nil
@@ -115,7 +115,7 @@ func (c *Channel) Request(ctx context.Context, topic string, from string, payloa
 func (c *Channel) History(topic string, limit int) []Message {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	
+
 	var result []Message
 	for i := len(c.buffer) - 1; i >= 0 && len(result) < limit; i-- {
 		if c.buffer[i].Topic == topic || topic == "*" {
@@ -142,11 +142,11 @@ func NewChannelHub() *ChannelHub {
 func (h *ChannelHub) GetChannel(name string) *Channel {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	
+
 	if ch, ok := h.channels[name]; ok {
 		return ch
 	}
-	
+
 	ch := NewChannel(name)
 	h.channels[name] = ch
 	return ch
@@ -156,7 +156,7 @@ func (h *ChannelHub) GetChannel(name string) *Channel {
 func (h *ChannelHub) Broadcast(topic string, from string, payload any) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	
+
 	for _, ch := range h.channels {
 		ch.Publish(topic, from, payload)
 	}
