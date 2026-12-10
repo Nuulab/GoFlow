@@ -3,5 +3,5 @@
   "description": "Releases, versioning and upgrades",
   "icon": "ScrollText",
   "root": true,
-  "pages": ["index", "versioning", "upgrade-0-2"]
+  "pages": ["index", "versioning", "upgrade-0-3", "upgrade-0-2"]
 }

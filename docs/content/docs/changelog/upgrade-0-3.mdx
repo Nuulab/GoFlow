@@ -1,0 +1,35 @@
+---
+title: Upgrade to 0.3
+description: Move a GoFlow 0.2 application to 0.3 — zero breaking changes, with 10 Factory execution and delivery modes, multi-database persistence, and updated SDK & Console UI.
+icon: ArrowUpRight
+---
+
+GoFlow **0.3.0** is a backwards-compatible drop-in upgrade from `0.2.0`. Existing `factory.Store` implementations, project configs, `DecideMerge` callers, REST clients, and JS SDK code continue working without changes.
+
+## 1. Upgrade the Go module and CLI
+
+```bash
+go get github.com/nuulab/goflow@v0.3.0
+go mod tidy
+go install github.com/nuulab/goflow/cmd/goflow@v0.3.0
+goflow --version   # v0.3.0
+```
+
+## 2. Upgrade the JavaScript packages (optional)
+
+```bash
+npm install @nuulab/goflow@0.3.0 @nuulab/workflow-kit@0.3.0
+```
+
+`@nuulab/goflow@0.3.0` adds typed controllers for `client.factory.triggers`, `client.factory.releases`, `client.factory.optimizations`, `client.factory.telemetry()`, and `client.factory.comprehensionDebt()`.
+
+## 3. Database migrations (`pgstore`, `sqlstore`, `redisstore`)
+
+- **PostgreSQL (`pkg/factory/pgstore`):** Startup automatically runs migration #3 inside an advisory-locked transaction to add the `triggers`, `releases`, `optimizations`, and `comprehension_debt` tables. No manual SQL is required.
+- **SQLite / MySQL / MariaDB / CockroachDB / Turso (`pkg/factory/sqlstore`):** New universal `database/sql` backend. Call `sqlstore.Open(ctx, driver, dsn, sqlstore.Options{})` to use any SQL database instead of PostgreSQL.
+- **Redis / DragonflyDB / Valkey (`pkg/factory/redisstore`):** New Redis-compatible store via `redisstore.Open(ctx, url, redisstore.Options{})`.
+- **FileStore & MemoryStore:** Automatically support all new `ExtendedStore` records with no migration needed.
+
+## 4. Opt into new Factory modes
+
+Existing projects default to `execution_mode: "pipeline"` and `delivery_mode: "tiered"` (identical to `0.2.0`). To enable Agentic Loops, Agent Harnesses, Agent Swarms, Foreman DAGs, Self-Healing CI, Release/Fleet/Dark Factory, or Self-Improving Telemetry, update `settings` on your project or scaffold a new config with the [Factory Playbook configurator](/docs/guide/factory-playbook). See [Factory execution & delivery modes](/docs/guide/factory-modes) for full details.

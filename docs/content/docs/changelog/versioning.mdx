@@ -12,9 +12,9 @@ A release versions all of these together, so their numbers always match:
 
 | Part | Where it comes from | How to see its version |
 | --- | --- | --- |
-| Go module `github.com/nuulab/goflow` | `go get github.com/nuulab/goflow@v0.2.0` | `go list -m github.com/nuulab/goflow` |
+| Go module `github.com/nuulab/goflow` | `go get github.com/nuulab/goflow@v0.3.0` | `go list -m github.com/nuulab/goflow` |
 | Server and embedded console | `cmd/server`, Docker image | `GET /health` → `"version"` |
-| `goflow` CLI | `go install github.com/nuulab/goflow/cmd/goflow@v0.2.0` | `goflow --version` |
+| `goflow` CLI | `go install github.com/nuulab/goflow/cmd/goflow@v0.3.0` | `goflow --version` |
 | Factory binaries (`goflow-sandboxd`, `goflow-runner`, …) | `cmd/goflow-*` | built with the same version stamp |
 | JS SDK `@nuulab/goflow` | npm (GitHub Packages) | `package.json` |
 | `@nuulab/workflow-kit` | npm (GitHub Packages) | `package.json` |
@@ -27,8 +27,8 @@ GoFlow is in its `0.x` series. Until `1.0.0`:
 
 | Release | Example | May contain |
 | --- | --- | --- |
-| Patch | `0.2.0` → `0.2.1` | Bug fixes and security fixes only. Never breaks code, config, APIs or stored data. |
-| Minor | `0.2.x` → `0.3.0` | New features, and breaking changes when needed. Every breaking change is listed under **Breaking changes** in the [changelog](/docs/changelog) with upgrade steps, and gets an upgrade guide when it needs more than a line. |
+| Patch | `0.3.0` → `0.3.1` | Bug fixes and security fixes only. Never breaks code, config, APIs or stored data. |
+| Minor | `0.3.x` → `0.4.0` | New features, and breaking changes when needed. Every breaking change is listed under **Breaking changes** in the [changelog](/docs/changelog) with upgrade steps, and gets an upgrade guide when it needs more than a line. |
 
 From `1.0.0`, breaking changes only happen in major releases.
 
@@ -62,11 +62,11 @@ A build from a source checkout without a version stamp reports `vX.Y.Z-dev`, whe
 ```go title="version.go"
 import "github.com/nuulab/goflow/pkg/version"
 
-fmt.Println(version.String()) // "v0.2.0", or "v0.2.0-dev" for an unstamped build
+fmt.Println(version.String()) // "v0.3.0", or "v0.3.0-dev" for an unstamped build
 info := version.Get()         // Version, Release, GoVersion, Commit, Modified
 ```
 
 ```ts title="health.ts"
 const res = await fetch(`${GOFLOW_URL}/health`);
-const { version } = await res.json(); // "v0.2.0"
+const { version } = await res.json(); // "v0.3.0"
 ```
