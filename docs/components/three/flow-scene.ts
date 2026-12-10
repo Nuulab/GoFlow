@@ -35,7 +35,7 @@ import {
   type Object3D,
 } from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { MODE_BY_ID, type ModeId } from './flow-data';
+import { getFactoryNodes, MODE_BY_ID, type FactoryDeliveryId, type FactoryExecId, type ModeId } from './flow-data';
 import { cappedDpr, damp, isDarkTheme, observeSize, onThemeChange, runWhileVisible } from './stage';
 
 export type Tone = 'info' | 'ok' | 'warn' | 'err' | 'muted';
@@ -67,6 +67,7 @@ export interface FlowSceneOptions {
 
 export interface FlowScene {
   setMode(mode: ModeId): void;
+  setFactoryConfig(exec: FactoryExecId, delivery: FactoryDeliveryId): void;
   action(id: string): void;
   highlight(nodeId: string | null): void;
   dispose(): void;
@@ -1032,11 +1033,371 @@ export function createFlowScene(opts: FlowSceneOptions): FlowScene {
     };
   }
 
+  /* ── FACTORY ── */
+
+  let factoryExec: FactoryExecId = 'pipeline';
+  let factoryDelivery: FactoryDeliveryId = 'tiered';
+  let onFactoryConfigChange: (() => void) | null = null;
+
+  function buildFactory(): ModeRuntime {
+    const group = new Group();
+    const nodes = new Map<string, FlowNode>();
+    const node = (id: string, pos: [number, number, number], size: [number, number, number]) => {
+      const n = makeNode(group, id, pos, size);
+      nodes.set(id, n);
+      return n;
+    };
+
+    const N = {
+      intake: node('intake', [-5.1, 0, 0], [1.28, 0.44, 0.98]),
+      lead: node('lead', [-2.95, 0, 0], [1.34, 0.56, 1.04]),
+      workerA: node('workerA', [-0.65, 0, -1.55], [1.28, 0.44, 0.9]),
+      workerB: node('workerB', [-0.65, 0, 0], [1.28, 0.44, 0.9]),
+      workerC: node('workerC', [-0.65, 0, 1.55], [1.28, 0.44, 0.9]),
+      qa: node('qa', [1.55, 0, 0], [1.34, 0.58, 1.04]),
+      gate: node('gate', [3.4, 0, -1.15], [1.3, 0.48, 0.94]),
+      meta: node('meta', [3.4, 0, 1.25], [1.3, 0.42, 0.92]),
+      ship: node('ship', [5.15, 0, 0], [1.28, 0.52, 0.98]),
+    };
+    type K = keyof typeof N;
+
+    const port = (k: K, side: 1 | -1) => {
+      const n = N[k];
+      return new Vector3(n.mesh.position.x + side * 0.66, 0.2, n.mesh.position.z);
+    };
+    const centerTop = (k: K) => {
+      const n = N[k];
+      return new Vector3(n.mesh.position.x, n.top + 0.05, n.mesh.position.z);
+    };
+
+    const edges = new Map<string, ReturnType<typeof makeEdge>>();
+    const link = (a: K, b: K, lift = 0.35) => edges.set(`${a}>${b}`, makeEdge(group, port(a, 1), port(b, -1), lift));
+    link('intake', 'lead');
+    link('lead', 'workerA', 0.4);
+    link('lead', 'workerB', 0.3);
+    link('lead', 'workerC', 0.4);
+    edges.set('workerA>workerB', makeEdge(group, centerTop('workerA'), centerTop('workerB'), 0.45));
+    edges.set('workerB>workerC', makeEdge(group, centerTop('workerB'), centerTop('workerC'), 0.45));
+    link('workerA', 'qa', 0.4);
+    link('workerB', 'qa', 0.3);
+    link('workerC', 'qa', 0.4);
+    link('qa', 'gate', 0.35);
+    link('gate', 'ship', 0.35);
+    edges.set('ship>meta', makeEdge(group, centerTop('ship'), centerTop('meta'), 0.55));
+    edges.set('meta>lead', makeEdge(group, centerTop('meta'), centerTop('lead'), 1.65));
+
+    let gen = 0;
+    let awaiting: ((ok: boolean) => void) | null = null;
+    let busy = false;
+    let missions = 0;
+    let receipts = 0;
+    let merged = 0;
+    let debtLines = 0;
+    const pulses: Mesh[] = [];
+
+    const syncLabels = () => {
+      const defs = getFactoryNodes(factoryExec, factoryDelivery);
+      for (const d of defs) {
+        const fn = nodes.get(d.id);
+        if (fn) fn.labelText.textContent = d.label;
+      }
+    };
+
+    const status = () => {
+      const stats =
+        factoryDelivery === 'dark'
+          ? [
+              { label: 'missions', value: missions },
+              { label: 'receipts', value: receipts },
+              { label: 'debt lines', value: debtLines },
+            ]
+          : [
+              { label: 'missions', value: missions },
+              { label: 'receipts', value: receipts },
+              { label: 'merged', value: merged },
+            ];
+      opts.onStatus?.({ mode: 'factory', awaiting: !!awaiting, busy, stats });
+    };
+
+    async function pulse(a: K, b: K, accent: Accent = 'cyan', reverse = false, dur = 0.42) {
+      const key = `${a}>${b}`;
+      const e = edges.get(key);
+      if (!e) return;
+      const m = makeJob(group, accent);
+      m.scale.setScalar(0.58);
+      pulses.push(m);
+      e.mat.emissive.set(color(accent));
+      e.mat.emissiveIntensity = dark ? 0.8 : 0.42;
+      await tl.move(m, reverse ? reverseCurve(e.curve) : e.curve, dur);
+      dropJob(m);
+      e.mat.emissiveIntensity = 0.2;
+    }
+
+    async function step(k: K, dur: number, g: number, accent: Accent = 'cyan', endAccent: Accent = 'ok') {
+      setState(N[k], accent, 1, true);
+      await tl.sleep(dur);
+      if (g !== gen) throw new Error('stale');
+      setState(N[k], endAccent, 0.55);
+    }
+
+    function reset() {
+      for (const n of Object.values(N)) setState(n, null);
+      for (const e of edges.values()) e.mat.emissive.set(0);
+      for (const p of pulses.splice(0)) dropJob(p);
+    }
+
+    async function runExecution(g: number) {
+      if (factoryExec === 'pipeline') {
+        emit('work order GF-42 started · mode=pipeline (isolated worktree)', 'info');
+        await step('intake', 0.35, g);
+        await pulse('intake', 'lead');
+        emit('SA planner: 3 steps across 2 files', 'muted');
+        await step('lead', 0.55, g);
+        await pulse('lead', 'workerA');
+        emit('dev agent implementing changes in worktree', 'info');
+        await step('workerA', 0.65, g);
+        await pulse('workerA', 'workerB');
+        emit('acceptance validator checking every criterion', 'muted');
+        await step('workerB', 0.55, g);
+        await pulse('workerB', 'workerC');
+        emit('critic reviewing code standards & policy', 'muted');
+        await step('workerC', 0.5, g);
+        await pulse('workerC', 'qa');
+      } else if (factoryExec === 'loop') {
+        emit('work order GF-42 started · mode=loop (Agent Harness active)', 'info');
+        await step('intake', 0.3, g);
+        await pulse('intake', 'lead');
+        emit('harness initialized: budgets, scratchpad & stall guard', 'muted');
+        await step('lead', 0.45, g, 'violet', 'ok');
+        await pulse('lead', 'workerA');
+        emit('loop iter 1: edit → running back-pressure checks', 'info');
+        await step('workerA', 0.45, g);
+        await pulse('workerA', 'workerB');
+        setState(N.workerB, 'warn', 1, true);
+        await tl.sleep(0.45);
+        if (g !== gen) throw new Error('stale');
+        emit('back-pressure: 1 test failed → feeding output back to loop', 'warn');
+        await pulse('workerA', 'workerB', 'warn', true, 0.35);
+        emit('loop iter 2: patched failure → back-pressure checks green', 'ok');
+        await step('workerA', 0.45, g);
+        await pulse('workerA', 'workerB', 'ok');
+        await step('workerB', 0.4, g, 'ok', 'ok');
+        await pulse('workerB', 'workerC', 'ok');
+        await step('workerC', 0.35, g, 'cyan', 'ok');
+        await pulse('workerC', 'qa', 'ok');
+      } else if (factoryExec === 'swarm') {
+        emit('work order GF-42 started · mode=swarm (SwarmBoard)', 'info');
+        await step('intake', 0.3, g);
+        await pulse('intake', 'lead', 'violet');
+        await step('lead', 0.4, g, 'violet', 'ok');
+        emit('SwarmBoard fanning out explorer + architect peers in parallel', 'info');
+        await Promise.all([pulse('lead', 'workerA', 'cyan'), pulse('lead', 'workerB', 'violet')]);
+        await Promise.all([step('workerA', 0.65, g, 'cyan'), step('workerB', 0.75, g, 'violet')]);
+        emit('peers debating proposals & voting on SwarmBoard (consensus 2/2)', 'muted');
+        await Promise.all([pulse('lead', 'workerA', 'ok', true, 0.38), pulse('lead', 'workerB', 'ok', true, 0.38)]);
+        setState(N.lead, 'ok', 0.9, false);
+        await pulse('lead', 'workerC', 'ok');
+        emit('implementer peer claimed winning proposal (serialized write)', 'info');
+        await step('workerC', 0.6, g);
+        await pulse('workerC', 'qa');
+      } else if (factoryExec === 'foreman') {
+        emit('work order GF-42 started · mode=foreman (specialist DAG)', 'info');
+        await step('intake', 0.3, g);
+        await pulse('intake', 'lead', 'warn');
+        emit('Foreman decomposed spec into 3-step specialist DAG', 'info');
+        await step('lead', 0.5, g, 'warn', 'ok');
+        await pulse('lead', 'workerA', 'cyan');
+        emit('triage specialist scoped packages → handoff to dev+qa', 'muted');
+        await step('workerA', 0.5, g);
+        await pulse('workerA', 'workerB', 'cyan');
+        emit('dev + qa specialists built fix & tests', 'info');
+        await step('workerB', 0.6, g);
+        await pulse('workerB', 'workerC', 'violet');
+        emit('security specialist audited diff → handoff passed', 'ok');
+        await step('workerC', 0.5, g, 'violet', 'ok');
+        await pulse('workerC', 'qa', 'ok');
+      } else {
+        emit('CI failure alert received (main · TestPayments) → ingesting', 'err');
+        setState(N.intake, 'err', 1, true);
+        await tl.sleep(0.45);
+        if (g !== gen) throw new Error('stale');
+        setState(N.intake, 'warn', 0.6);
+        await pulse('intake', 'lead', 'warn');
+        emit('trigger rule matched · fingerprint deduplicated → auto-starting loop', 'info');
+        await step('lead', 0.45, g, 'warn', 'ok');
+        await pulse('lead', 'workerA', 'cyan');
+        emit('self-healing loop reading stack trace & patching bug', 'info');
+        await step('workerA', 0.55, g);
+        await pulse('workerA', 'workerB', 'cyan');
+        emit('harness back-pressure: TestPayments green', 'ok');
+        await step('workerB', 0.45, g, 'ok', 'ok');
+        await pulse('workerB', 'workerC', 'ok');
+        await step('workerC', 0.35, g, 'cyan', 'ok');
+        await pulse('workerC', 'qa', 'ok');
+      }
+    }
+
+    async function run(failOnce = false) {
+      const g = ++gen;
+      busy = true;
+      awaiting = null;
+      syncLabels();
+      reset();
+      missions++;
+      status();
+      try {
+        await runExecution(g);
+        if (g !== gen) return;
+
+        if (failOnce) {
+          setState(N.qa, 'err', 1, true);
+          emit('QA gate: go test failed on attempt 1/3 (receipt=fail)', 'err');
+          await tl.sleep(0.65);
+          if (g !== gen) return;
+          await pulse('workerA', 'qa', 'warn', true, 0.45);
+          emit('Fixer retrying with QA failure output (attempt 2/3)', 'warn');
+          await step('workerA', 0.6, g, 'warn', 'ok');
+          await pulse('workerA', 'qa', 'cyan');
+        }
+
+        setState(N.qa, 'cyan', 1, true);
+        await tl.sleep(0.55);
+        if (g !== gen) return;
+        setState(N.qa, 'ok', 0.8);
+        receipts++;
+        status();
+        emit('QA gate passed · Ed25519 receipt signed for head 9f3c1a8', 'ok');
+        await pulse('qa', 'gate', 'ok');
+        if (g !== gen) return;
+
+        if (factoryDelivery === 'pr' || factoryDelivery === 'release') {
+          setState(N.gate, 'violet', 1, true);
+          emit(
+            factoryDelivery === 'pr'
+              ? 'PR Factory: PR #42 open with receipt · awaiting human approval'
+              : 'Release Factory: assembled on release/GF-R1 · awaiting batch approval',
+            'info',
+          );
+          const ok = await new Promise<boolean>((resolve) => {
+            awaiting = resolve;
+            status();
+          });
+          awaiting = null;
+          status();
+          if (g !== gen) return;
+          if (ok) {
+            setState(N.gate, 'ok', 0.6);
+            emit(factoryDelivery === 'pr' ? 'approved by alice · merging PR #42 at exact head' : 'release/GF-R1 approved by alice · promoting to main', 'ok');
+            await pulse('gate', 'ship', 'ok');
+            await step('ship', 0.45, g, 'ok', 'ok');
+            merged++;
+            status();
+            emit(factoryDelivery === 'pr' ? 'PR #42 merged to main' : 'release/GF-R1 promoted to main', 'ok');
+          } else {
+            setState(N.gate, 'err', 1);
+            emit('changes requested by reviewer · returning mission to Fixer', 'warn');
+            await pulse('workerA', 'qa', 'warn', true, 0.45);
+            setState(N.workerA, 'warn', 0.7);
+          }
+        } else if (factoryDelivery === 'fleet') {
+          emit('FleetPolicy verified: 4 files, +82/-19 lines, label=refactor ≤ limits', 'info');
+          await step('gate', 0.45, g, 'cyan', 'ok');
+          await pulse('gate', 'ship', 'ok');
+          await step('ship', 0.45, g, 'ok', 'ok');
+          merged++;
+          status();
+          emit('Fleet Factory: zero-human auto_merge to main', 'ok');
+        } else if (factoryDelivery === 'dark') {
+          emit('Dark Factory: acknowledge_risk=true · verified receipt auto-shipping', 'warn');
+          await step('gate', 0.35, g, 'warn', 'ok');
+          await pulse('gate', 'ship', 'ok');
+          await step('ship', 0.4, g, 'ok', 'ok');
+          merged++;
+          debtLines += 142;
+          status();
+          await pulse('ship', 'meta', 'warn');
+          setState(N.meta, 'warn', 0.85, false);
+          emit(`Dark Factory merged · comprehension debt now ${debtLines} unreviewed lines`, 'warn');
+        } else {
+          emit('tiered merge decision: t1 + verified receipt → auto_merge', 'info');
+          await step('gate', 0.4, g, 'ok', 'ok');
+          await pulse('gate', 'ship', 'ok');
+          await step('ship', 0.45, g, 'ok', 'ok');
+          merged++;
+          status();
+          emit('merged to main at exact receipt head 9f3c1a8', 'ok');
+        }
+      } catch {
+        return;
+      }
+      busy = false;
+      status();
+    }
+
+    async function improve() {
+      const g = ++gen;
+      busy = true;
+      awaiting = null;
+      status();
+      try {
+        emit('Self-Improving meta-agent analyzing mission telemetry…', 'info');
+        await pulse('ship', 'meta', 'violet');
+        await step('meta', 0.65, g, 'violet', 'ok');
+        emit('meta-agent proposed harness tuning (rollback snapshot saved)', 'ok');
+        await pulse('meta', 'lead', 'violet', false, 0.65);
+        setState(N.lead, 'violet', 0.85);
+        await tl.sleep(0.5);
+        if (g !== gen) return;
+        setState(N.lead, 'ok', 0.5);
+        emit('optimization applied to project settings', 'ok');
+      } catch {
+        return;
+      }
+      busy = false;
+      status();
+    }
+
+    onFactoryConfigChange = () => {
+      syncLabels();
+      if (mode === 'factory') {
+        gen++;
+        awaiting = null;
+        busy = false;
+        tl.clear();
+        void run(false);
+      }
+    };
+
+    return {
+      group,
+      nodes,
+      enter() {
+        syncLabels();
+        reset();
+        void run(false);
+      },
+      exit() {
+        gen++;
+        awaiting = null;
+        busy = false;
+        reset();
+      },
+      action(id) {
+        if (id === 'run') void run(false);
+        if (id === 'qa_fail') void run(true);
+        if (id === 'improve') void improve();
+        if ((id === 'approve' || id === 'reject') && awaiting) awaiting(id === 'approve');
+      },
+      update() {},
+    };
+  }
+
   const modes: Record<ModeId, ModeRuntime> = {
     queue: buildQueue(),
     workflow: buildWorkflow(),
     mcp: buildMcp(),
     trace: buildTrace(),
+    factory: buildFactory(),
   };
   for (const m of Object.values(modes)) {
     m.group.visible = false;
@@ -1165,6 +1526,8 @@ export function createFlowScene(opts: FlowSceneOptions): FlowScene {
         if (mode === 'workflow' && id === 'trigger') api.action('run');
         if (mode === 'mcp' && id === 'hub') api.action('batch');
         if (mode === 'trace' && id === 'http') api.action('trace');
+        if (mode === 'factory' && id === 'intake') api.action('run');
+        if (mode === 'factory' && id === 'meta') api.action('improve');
       }
     }
     if (drag?.moved && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
@@ -1258,6 +1621,13 @@ export function createFlowScene(opts: FlowSceneOptions): FlowScene {
       modes[next].group.visible = true;
       layout();
       modes[next].enter();
+      loop.kick();
+    },
+    setFactoryConfig(exec, delivery) {
+      if (exec === factoryExec && delivery === factoryDelivery) return;
+      factoryExec = exec;
+      factoryDelivery = delivery;
+      onFactoryConfigChange?.();
       loop.kick();
     },
     action(id) {

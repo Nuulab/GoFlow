@@ -4,7 +4,18 @@ import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowRight, ChevronRight, Move3d } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { MODES, MODE_BY_ID, type ModeId, type NodeInfo } from '@/components/three/flow-data';
+import {
+  FACTORY_DELIVERIES,
+  FACTORY_EXECS,
+  getFactoryBlurb,
+  getFactoryNodes,
+  MODES,
+  MODE_BY_ID,
+  type FactoryDeliveryId,
+  type FactoryExecId,
+  type ModeId,
+  type NodeInfo,
+} from '@/components/three/flow-data';
 import { hasWebGL, prefersReducedMotion } from '@/components/three/stage';
 import type { FlowEvent, FlowScene, FlowStatus } from '@/components/three/flow-scene';
 
@@ -39,6 +50,8 @@ export function SystemExplorer() {
 
   const [engine, setEngine] = useState<Engine>('pending');
   const [mode, setMode] = useState<ModeId>('queue');
+  const [factoryExec, setFactoryExec] = useState<FactoryExecId>('pipeline');
+  const [factoryDelivery, setFactoryDelivery] = useState<FactoryDeliveryId>('tiered');
   const [hover, setHover] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [log, setLog] = useState<LogLine[]>([]);
@@ -46,7 +59,9 @@ export function SystemExplorer() {
   const [status, setStatus] = useState<FlowStatus | null>(null);
 
   const info = MODE_BY_ID[mode];
-  const nodeById = (id: string | null) => (id ? info.nodes.find((n) => n.id === id) : undefined);
+  const activeNodes = mode === 'factory' ? getFactoryNodes(factoryExec, factoryDelivery) : info.nodes;
+  const activeBlurb = mode === 'factory' ? getFactoryBlurb(factoryExec, factoryDelivery) : info.blurb;
+  const nodeById = (id: string | null) => (id ? activeNodes.find((n) => n.id === id) : undefined);
 
   const pushLog = useCallback((e: FlowEvent) => {
     setLog((l) => [{ ...e, key: ++logKey.current }, ...l].slice(0, 7));
@@ -105,8 +120,16 @@ export function SystemExplorer() {
     setHover(null);
     setStatus(null);
     setLog([]);
+    sceneRef.current?.setFactoryConfig(factoryExec, factoryDelivery);
     sceneRef.current?.setMode(mode);
   }, [mode, engine]);
+
+  useEffect(() => {
+    if (mode !== 'factory') return;
+    setSelected(null);
+    setLog([]);
+    sceneRef.current?.setFactoryConfig(factoryExec, factoryDelivery);
+  }, [factoryExec, factoryDelivery, mode]);
 
   useEffect(() => {
     sceneRef.current?.highlight(hover ?? selected);
@@ -115,6 +138,17 @@ export function SystemExplorer() {
   const runAction = (id: string) => {
     if (sceneRef.current) {
       sceneRef.current.action(id);
+      return;
+    }
+    if (mode === 'factory' && id === 'run') {
+      const e = FACTORY_EXECS.find((x) => x.id === factoryExec)!;
+      const d = FACTORY_DELIVERIES.find((x) => x.id === factoryDelivery)!;
+      [
+        `mission started · ${e.label} × ${d.label}`,
+        e.short,
+        'QA gate passed · Ed25519 receipt signed at head_sha',
+        d.short,
+      ].forEach((text, i) => pushLog({ text, tone: i === 3 ? 'ok' : 'info', ambient: false }));
       return;
     }
     const a = info.actions.find((x) => x.id === id);
@@ -130,8 +164,14 @@ export function SystemExplorer() {
     tabRefs.current[next]?.focus();
   };
 
-  const awaiting = mode === 'workflow' && status?.mode === 'workflow' && status.awaiting;
-  const actions = info.actions.filter((a) => (mode === 'workflow' && (a.id === 'approve' || a.id === 'reject') ? awaiting || engine === '2d' : true));
+  const awaiting =
+    (mode === 'workflow' && status?.mode === 'workflow' && status.awaiting) ||
+    (mode === 'factory' && status?.mode === 'factory' && status.awaiting);
+  const actions = info.actions.filter((a) =>
+    (mode === 'workflow' || mode === 'factory') && (a.id === 'approve' || a.id === 'reject')
+      ? awaiting || engine === '2d'
+      : true,
+  );
   const detail = nodeById(selected) ?? nodeById(hover);
   const hoverInfo = nodeById(hover);
 
@@ -144,7 +184,8 @@ export function SystemExplorer() {
         </h2>
         <p className="mx-auto mt-4 max-w-2xl leading-relaxed text-pretty text-fd-muted-foreground">
           A small, honest model of GoFlow&apos;s moving parts. Send jobs, run a workflow, call tools through the MCP
-          gateway or replay a trace. Every block links to the docs that explain it.
+          gateway, replay a trace or test GoFlow Factory across its execution and delivery modes. Every block links to
+          the docs that explain it.
         </p>
       </div>
 
@@ -175,6 +216,57 @@ export function SystemExplorer() {
         </div>
       </div>
 
+      {mode === 'factory' && (
+        <div className="mx-auto mt-4 flex max-w-4xl flex-col items-center gap-2 sm:gap-2.5">
+          <div className="flex flex-wrap items-center justify-center gap-1.5" role="group" aria-label="Factory execution model">
+            <span className="mr-1 font-mono text-[11px] font-medium tracking-wider text-fd-muted-foreground uppercase">
+              Execution
+            </span>
+            {FACTORY_EXECS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={factoryExec === opt.id}
+                title={opt.short}
+                onClick={() => setFactoryExec(opt.id)}
+                className={cn(
+                  'rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                  factoryExec === opt.id
+                    ? 'border-fd-primary/60 bg-fd-primary/12 text-fd-foreground'
+                    : 'bg-fd-card/60 text-fd-muted-foreground hover:border-fd-primary/40 hover:text-fd-foreground',
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-1.5" role="group" aria-label="Factory delivery policy">
+            <span className="mr-1 font-mono text-[11px] font-medium tracking-wider text-fd-muted-foreground uppercase">
+              Delivery
+            </span>
+            {FACTORY_DELIVERIES.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={factoryDelivery === opt.id}
+                title={opt.short}
+                onClick={() => setFactoryDelivery(opt.id)}
+                className={cn(
+                  'rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                  factoryDelivery === opt.id
+                    ? opt.id === 'dark'
+                      ? 'border-amber-500/60 bg-amber-500/12 text-fd-foreground'
+                      : 'border-fd-primary/60 bg-fd-primary/12 text-fd-foreground'
+                    : 'bg-fd-card/60 text-fd-muted-foreground hover:border-fd-primary/40 hover:text-fd-foreground',
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div
         id="flow-panel"
         role="tabpanel"
@@ -192,7 +284,7 @@ export function SystemExplorer() {
             />
             <div ref={labelsRef} aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden" />
 
-            {engine === '2d' && <FlowDiagram modeId={mode} selected={selected} onSelect={setSelected} />}
+            {engine === '2d' && <FlowDiagram modeId={mode} nodes={activeNodes} selected={selected} onSelect={setSelected} />}
             {engine === 'pending' && (
               <div aria-hidden className="absolute inset-0 grid place-items-center">
                 <span className="pixel-gopher size-14 opacity-80" />
@@ -264,16 +356,23 @@ export function SystemExplorer() {
         <aside className="flex flex-col gap-4 rounded-3xl border bg-fd-card p-5" aria-label={`${info.tab} details`}>
           <div>
             <h3 className="font-semibold tracking-tight">{info.title}</h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-fd-muted-foreground">{info.blurb}</p>
-            <Link href={info.href} className="mt-2 inline-flex items-center gap-1 text-sm font-medium text-fd-primary hover:underline">
-              {info.hrefLabel} <ArrowRight className="size-3.5" />
-            </Link>
+            <p className="mt-1.5 text-sm leading-relaxed text-fd-muted-foreground">{activeBlurb}</p>
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <Link href={info.href} className="inline-flex items-center gap-1 text-sm font-medium text-fd-primary hover:underline">
+                {info.hrefLabel} <ArrowRight className="size-3.5" />
+              </Link>
+              {mode === 'factory' && (
+                <Link href="/docs/guide/factory-playbook" className="inline-flex items-center gap-1 text-sm font-medium text-fd-muted-foreground hover:text-fd-foreground hover:underline">
+                  Configure playbook <ArrowRight className="size-3.5" />
+                </Link>
+              )}
+            </div>
           </div>
 
           <div>
             <p className="mb-2 font-mono text-[11px] tracking-wider text-fd-muted-foreground uppercase">Parts</p>
             <ul className="flex flex-wrap gap-1.5">
-              {info.nodes.map((n) => (
+              {activeNodes.map((n) => (
                 <li key={n.id}>
                   <button
                     type="button"
@@ -335,7 +434,17 @@ function NodeDetail({ node }: { node?: NodeInfo }) {
 }
 
 /** 2D version of the scene for reduced motion and browsers without WebGL. */
-function FlowDiagram({ modeId, selected, onSelect }: { modeId: ModeId; selected: string | null; onSelect: (id: string) => void }) {
+function FlowDiagram({
+  modeId,
+  nodes,
+  selected,
+  onSelect,
+}: {
+  modeId: ModeId;
+  nodes: NodeInfo[];
+  selected: string | null;
+  onSelect: (id: string) => void;
+}) {
   const m = MODE_BY_ID[modeId];
   return (
     <div className="absolute inset-0 flex items-center overflow-x-auto px-4 pt-14 pb-6">
@@ -345,7 +454,7 @@ function FlowDiagram({ modeId, selected, onSelect }: { modeId: ModeId; selected:
             {ci > 0 && <ArrowRight aria-hidden className="size-4 shrink-0 text-fd-muted-foreground" />}
             <div className="flex flex-col gap-1.5">
               {col.map((id) => {
-                const n = m.nodes.find((x) => x.id === id)!;
+                const n = nodes.find((x) => x.id === id)!;
                 return (
                   <button
                     key={id}
