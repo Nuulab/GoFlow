@@ -18,8 +18,22 @@ const config = {
   },
   async rewrites() {
     return [
+      { source: '/.well-known/llms.txt', destination: '/llms.txt' },
       { source: '/docs/:path*.md', destination: '/llms.mdx/docs/:path*.md' },
       { source: '/docs/:path*.txt', destination: '/llms.mdx/docs/:path*.txt' },
+    ];
+  },
+  async headers() {
+    return [
+      {
+        source: '/(|docs.*)',
+        headers: [
+          {
+            key: 'Link',
+            value: '<https://www.goflowai.dev/llms.txt>; rel="llms-txt", <https://www.goflowai.dev/sitemap.xml>; rel="sitemap"',
+          },
+        ],
+      },
     ];
   },
 };
