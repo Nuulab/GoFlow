@@ -14,8 +14,8 @@ import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHea
 import { Segmented } from '@/components/ui/toggle-group';
 import { useMissions, useWorkOrder, useWorkOrderActions } from '@/data/factory';
 import { errorMessage } from '@/lib/api';
-import type { WorkOrder } from '@/types/api';
-import { factoryUnavailable, RiskPill } from './common';
+import type { ExecutionMode, WorkOrder } from '@/types/api';
+import { ExecutionModePill, factoryUnavailable, RiskPill } from './common';
 
 const startable = new Set(['new', 'draft', 'open', 'todo', 'backlog', 'approved', 'ready', 'failed', 'blocked']);
 
@@ -46,6 +46,11 @@ export function WorkOrderSheet({ workOrder, onClose }: { workOrder: WorkOrder | 
                   <StatusPill machine="work_order" value={wo.status} />
                 </Property>
                 <Property label="Risk">{wo.risk_tier ? <RiskPill tier={wo.risk_tier} /> : null}</Property>
+                {wo.execution_mode ? (
+                  <Property label="Execution mode">
+                    <ExecutionModePill mode={wo.execution_mode} showDefault />
+                  </Property>
+                ) : null}
                 <Property label="Priority">{wo.priority !== undefined && wo.priority !== '' ? String(wo.priority) : null}</Property>
                 <Property label="Assignee">{wo.assignee ? `${wo.assignee.type}${wo.assignee.id ? ` · ${wo.assignee.id}` : ''}` : <span className="text-warn-text">Not yet assigned</span>}</Property>
                 <Property label="Labels">{wo.labels?.length ? wo.labels.map((l) => <span key={l} className="rounded-sm border border-border px-1.5 text-xs text-muted-foreground">{l}</span>) : null}</Property>
@@ -126,6 +131,7 @@ export function NewWorkOrderSheet({ open, onOpenChange, projectId }: { open: boo
   const [description, setDescription] = React.useState('');
   const [criteria, setCriteria] = React.useState('');
   const [risk, setRisk] = React.useState('t1');
+  const [execMode, setExecMode] = React.useState('default');
   const [labels, setLabels] = React.useState('');
   const submit = () =>
     create.mutate(
@@ -136,6 +142,7 @@ export function NewWorkOrderSheet({ open, onOpenChange, projectId }: { open: boo
           description: description.trim() || undefined,
           acceptance_criteria: criteria.split('\n').map((c) => c.trim()).filter(Boolean),
           risk_tier: risk,
+          execution_mode: execMode === 'default' ? undefined : (execMode as ExecutionMode),
           labels: labels.split(',').map((l) => l.trim()).filter(Boolean),
         },
       },
@@ -146,6 +153,7 @@ export function NewWorkOrderSheet({ open, onOpenChange, projectId }: { open: boo
           setTitle('');
           setDescription('');
           setCriteria('');
+          setExecMode('default');
           setLabels('');
         },
       },
@@ -191,6 +199,22 @@ export function NewWorkOrderSheet({ open, onOpenChange, projectId }: { open: boo
                 ]}
               />
               <p className="text-xs text-muted-foreground">Higher tiers need a person to approve the merge.</p>
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-sm font-medium">Execution mode</span>
+              <Segmented
+                label="Execution mode"
+                value={execMode}
+                onValueChange={setExecMode}
+                items={[
+                  { value: 'default', label: 'Default' },
+                  { value: 'pipeline', label: 'Pipeline' },
+                  { value: 'loop', label: 'Loop' },
+                  { value: 'swarm', label: 'Swarm' },
+                  { value: 'foreman', label: 'Foreman' },
+                ]}
+              />
+              <p className="text-xs text-muted-foreground">Optional per-work-order override of the project execution mode.</p>
             </div>
             <Field label="Labels" htmlFor="wo-labels" optional help="Comma separated.">
               <Input id="wo-labels" value={labels} onChange={(e) => setLabels(e.target.value)} />

@@ -13,20 +13,35 @@ import { Field, Label } from '@/components/ui/label';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Segmented } from '@/components/ui/toggle-group';
 import { useMissions, useProjectActions, useProjects } from '@/data/factory';
 import { errorMessage } from '@/lib/api';
-import type { Project } from '@/types/api';
-import { factoryUnavailable, isTerminal, ProjectTile } from './common';
+import type { DeliveryMode, ExecutionMode, Project } from '@/types/api';
+import { DeliveryModePill, ExecutionModePill, factoryUnavailable, isTerminal, ProjectTile } from './common';
 
 function NewProjectSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const { create } = useProjectActions();
   const navigate = useNavigate();
-  const [f, setF] = React.useState({ key: '', name: '', description: '', provider: 'github', owner: '', repo: '', branch: 'main', simulated: false });
+  const [f, setF] = React.useState({
+    key: '',
+    name: '',
+    description: '',
+    provider: 'github',
+    owner: '',
+    repo: '',
+    branch: 'main',
+    simulated: false,
+    executionMode: 'pipeline' as ExecutionMode,
+    deliveryMode: '' as DeliveryMode,
+    darkAck: false,
+    selfImproving: false,
+  });
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setF((p) => ({ ...p, [k]: e.target.value }));
   const keyErr = f.key && !/^[A-Z][A-Z0-9]{1,9}$/.test(f.key) ? 'Two to ten capital letters or digits, starting with a letter.' : null;
+  const darkBlocked = f.deliveryMode === 'dark' && !f.darkAck;
   return (
     <Sheet open={open} onOpenChange={(o) => !create.isPending && onOpenChange(o)}>
-      <SheetContent width={480}>
+      <SheetContent width={640}>
         <SheetHeader>
           <SheetTitle>New project</SheetTitle>
           <SheetDescription>A repository the factory plans and builds work for.</SheetDescription>
@@ -35,14 +50,20 @@ function NewProjectSheet({ open, onOpenChange }: { open: boolean; onOpenChange: 
           className="contents"
           onSubmit={(e) => {
             e.preventDefault();
-            if (keyErr) return;
+            if (keyErr || darkBlocked) return;
             create.mutate(
               {
                 key: f.key,
                 name: f.name.trim(),
                 description: f.description.trim() || undefined,
                 repo: f.owner || f.repo ? { provider: f.provider, owner: f.owner.trim(), name: f.repo.trim(), default_branch: f.branch.trim() || 'main' } : undefined,
-                settings: { simulated: f.simulated },
+                settings: {
+                  simulated: f.simulated,
+                  execution_mode: f.executionMode,
+                  delivery_mode: f.deliveryMode || undefined,
+                  dark: f.deliveryMode === 'dark' ? { acknowledge_risk: f.darkAck, max_debt_lines: 2000 } : undefined,
+                  self_improvement: f.selfImproving ? { enabled: true } : undefined,
+                },
               },
               {
                 onSuccess: (p) => {
@@ -83,6 +104,49 @@ function NewProjectSheet({ open, onOpenChange }: { open: boolean; onOpenChange: 
                 </Field>
               </div>
             </fieldset>
+            <div className="flex flex-col gap-1">
+              <span className="text-sm font-medium">Execution mode</span>
+              <Segmented
+                label="Execution mode"
+                value={f.executionMode}
+                onValueChange={(v) => setF((p) => ({ ...p, executionMode: v as ExecutionMode }))}
+                items={[
+                  { value: 'pipeline', label: 'Pipeline', title: 'Plan → implement → validate → critic → QA' },
+                  { value: 'loop', label: 'Loop', title: 'Single-thread agentic Ralph/dark loop in a harness' },
+                  { value: 'swarm', label: 'Swarm', title: 'Dynamic peer-to-peer SwarmBoard' },
+                  { value: 'foreman', label: 'Foreman', title: 'Hierarchical DAG orchestrator with specialists' },
+                ]}
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-sm font-medium">Delivery mode</span>
+              <Segmented
+                label="Delivery mode"
+                value={f.deliveryMode || 'tiered'}
+                onValueChange={(v) => setF((p) => ({ ...p, deliveryMode: (v === 'tiered' ? '' : v) as DeliveryMode }))}
+                items={[
+                  { value: 'tiered', label: 'Tiered', title: 'Auto-merge t0–t2, review t3' },
+                  { value: 'pr', label: 'PR', title: 'Always open a PR and require review' },
+                  { value: 'release', label: 'Release', title: 'Batch onto release/<key> staging branch' },
+                  { value: 'fleet', label: 'Fleet', title: 'Bounded blast-radius zero-human auto-merge' },
+                  { value: 'dark', label: 'Dark', title: 'Autonomous spec-to-main + comprehension debt' },
+                ]}
+              />
+            </div>
+            {f.deliveryMode === 'dark' ? (
+              <div className="flex items-center gap-3 rounded-md border border-danger-border bg-danger-subtle px-3 py-2">
+                <Switch id="np-dark-ack" checked={f.darkAck} onCheckedChange={(v) => setF((p) => ({ ...p, darkAck: v }))} />
+                <Label htmlFor="np-dark-ack" className="text-xs font-normal">
+                  Acknowledge Dark Factory risk: verified passing receipts merge without human review (tracked in comprehension debt)
+                </Label>
+              </div>
+            ) : null}
+            <div className="flex items-center gap-3">
+              <Switch id="np-self-imp" checked={f.selfImproving} onCheckedChange={(v) => setF((p) => ({ ...p, selfImproving: v }))} />
+              <Label htmlFor="np-self-imp" className="font-normal">
+                Self-improving: enable telemetry analysis &amp; meta-agent proposals
+              </Label>
+            </div>
             <div className="flex items-center gap-3">
               <Switch id="np-sim" checked={f.simulated} onCheckedChange={(v) => setF((p) => ({ ...p, simulated: v }))} />
               <Label htmlFor="np-sim" className="font-normal">
@@ -95,7 +159,7 @@ function NewProjectSheet({ open, onOpenChange }: { open: boolean; onOpenChange: 
             <Button type="button" variant="secondary" onClick={() => onOpenChange(false)} disabled={create.isPending}>
               Cancel
             </Button>
-            <Button type="submit" loading={create.isPending} disabled={!f.key || !f.name.trim() || !!keyErr}>
+            <Button type="submit" loading={create.isPending} disabled={!f.key || !f.name.trim() || !!keyErr || darkBlocked}>
               Create project
             </Button>
           </SheetFooter>
@@ -163,6 +227,8 @@ export function ProjectsPage() {
                           <ProjectTile project={p} />
                           <span className="font-mono text-xs text-muted-foreground">{p.key}</span>
                           <span className="font-medium">{p.name}</span>
+                          <ExecutionModePill mode={p.settings?.execution_mode} />
+                          <DeliveryModePill mode={p.settings?.delivery_mode} />
                           {p.settings?.simulated ? <TonePill tone="neutral">Simulated</TonePill> : null}
                         </div>
                       </TableCell>

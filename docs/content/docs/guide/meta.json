@@ -28,6 +28,7 @@
     "webhooks",
     "---Factory---",
     "factory",
+    "factory-modes",
     "factory-playbook",
     "factory-components",
     "sandbox",

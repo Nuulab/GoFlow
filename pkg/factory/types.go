@@ -74,6 +74,28 @@ type ProjectSettings struct {
 	Model string `json:"model,omitempty"`
 	// Simulated runs every agent on the scripted model (no API key needed).
 	Simulated bool `json:"simulated"`
+
+	// ExecutionMode chooses how missions run: pipeline (default), loop, swarm, or foreman.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// DeliveryMode chooses how verified code ships: "" (tiered default), pr, release, fleet, or dark.
+	DeliveryMode DeliveryMode `json:"delivery_mode,omitempty"`
+	// Harness configures the deterministic wrapper (back-pressure gates, budgets, stall detection, denied paths).
+	Harness *HarnessConfig `json:"harness,omitempty"`
+	// Loop configures single-thread Agentic Loop / "Ralph loop" runs.
+	Loop *LoopConfig `json:"loop,omitempty"`
+	// Swarm configures dynamic peer-to-peer Agent Swarm runs.
+	Swarm *SwarmConfig `json:"swarm,omitempty"`
+	// Foreman configures hierarchical Foreman / Orchestrator runs.
+	Foreman *ForemanConfig `json:"foreman,omitempty"`
+	// Fleet bounds zero-human auto-merge scope in Fleet Factory delivery mode.
+	Fleet *FleetPolicy `json:"fleet,omitempty"`
+	// Dark configures Dark Factory delivery mode and comprehension-debt limits.
+	Dark *DarkPolicy `json:"dark,omitempty"`
+	// SelfImprovement configures telemetry-driven meta-agent optimization.
+	SelfImprovement *SelfImprovementConfig `json:"self_improvement,omitempty"`
+	// RolePromptOverrides replaces or augments default system prompts per role
+	// (updated manually or by Self-Improving Factory proposals).
+	RolePromptOverrides map[Role]string `json:"role_prompt_overrides,omitempty"`
 }
 
 // Project is a repository the factory works on.
@@ -150,9 +172,15 @@ type WorkOrder struct {
 	BlockedFromStatus  WorkOrderStatus `json:"blocked_from_status,omitempty"`
 	Assignee           Assignee        `json:"assignee"`
 	MissionIDs         []string        `json:"mission_ids"`
-	CreatedBy          string          `json:"created_by,omitempty"`
-	CreatedAt          time.Time       `json:"created_at"`
-	UpdatedAt          time.Time       `json:"updated_at"`
+	// ExecutionMode optionally overrides ProjectSettings.ExecutionMode for this work order.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// ReleaseID links this work order to a Release Factory batch when set.
+	ReleaseID string `json:"release_id,omitempty"`
+	// TriggerID links this work order to the event trigger that created it (self-healing CI loops).
+	TriggerID string    `json:"trigger_id,omitempty"`
+	CreatedBy string    `json:"created_by,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // MissionStatus is a mission's status (MVP subset).
@@ -265,32 +293,41 @@ type Usage struct {
 
 // Mission is one run of a work order through the loop.
 type Mission struct {
-	ID                string         `json:"id"`
-	Key               string         `json:"key"`
-	ProjectID         string         `json:"project_id"`
-	WorkOrderID       string         `json:"work_order_id"`
-	Status            MissionStatus  `json:"status"`
-	BlockedReason     string         `json:"blocked_reason,omitempty"`
-	BlockedFromStatus MissionStatus  `json:"blocked_from_status,omitempty"`
-	RiskTier          RiskTier       `json:"risk_tier"`
-	Attempt           int            `json:"attempt"`
-	QAFailures        int            `json:"qa_failures"`
-	Branch            string         `json:"branch"`
-	BaseSHA           string         `json:"base_sha,omitempty"`
-	HeadSHA           string         `json:"head_sha,omitempty"`
-	PR                *PullRequest   `json:"pr,omitempty"`
-	Stages            []Stage        `json:"stages"`
-	ReceiptID         string         `json:"receipt_id,omitempty"`
-	MergeDecision     *MergeDecision `json:"merge_decision,omitempty"`
-	MergeSHA          string         `json:"merge_sha,omitempty"`
-	RunID             string         `json:"run_id,omitempty"`
-	TraceID           string         `json:"trace_id,omitempty"`
-	Usage             Usage          `json:"usage"`
-	Workspace         string         `json:"workspace,omitempty"`
-	Plan              *Plan          `json:"plan,omitempty"`
-	CreatedAt         time.Time      `json:"created_at"`
-	UpdatedAt         time.Time      `json:"updated_at"`
-	FinishedAt        *time.Time     `json:"finished_at,omitempty"`
+	ID                string          `json:"id"`
+	Key               string          `json:"key"`
+	ProjectID         string          `json:"project_id"`
+	WorkOrderID       string          `json:"work_order_id"`
+	Status            MissionStatus   `json:"status"`
+	BlockedReason     string          `json:"blocked_reason,omitempty"`
+	BlockedFromStatus MissionStatus   `json:"blocked_from_status,omitempty"`
+	RiskTier          RiskTier        `json:"risk_tier"`
+	Attempt           int             `json:"attempt"`
+	QAFailures        int             `json:"qa_failures"`
+	Branch            string          `json:"branch"`
+	BaseSHA           string          `json:"base_sha,omitempty"`
+	HeadSHA           string          `json:"head_sha,omitempty"`
+	PR                *PullRequest    `json:"pr,omitempty"`
+	Stages            []Stage         `json:"stages"`
+	ReceiptID         string          `json:"receipt_id,omitempty"`
+	MergeDecision     *MergeDecision  `json:"merge_decision,omitempty"`
+	MergeSHA          string          `json:"merge_sha,omitempty"`
+	RunID             string          `json:"run_id,omitempty"`
+	TraceID           string          `json:"trace_id,omitempty"`
+	Usage             Usage           `json:"usage"`
+	Workspace         string          `json:"workspace,omitempty"`
+	Plan              *Plan           `json:"plan,omitempty"`
+	ExecutionMode     ExecutionMode   `json:"execution_mode,omitempty"`
+	DeliveryMode      DeliveryMode    `json:"delivery_mode,omitempty"`
+	ReleaseID         string          `json:"release_id,omitempty"`
+	TriggerID         string          `json:"trigger_id,omitempty"`
+	TargetBranch      string          `json:"target_branch,omitempty"`
+	DiffStats         *DiffStats      `json:"diff_stats,omitempty"`
+	HarnessReport     *HarnessReport  `json:"harness_report,omitempty"`
+	SwarmSummary      *SwarmSummary   `json:"swarm_summary,omitempty"`
+	ForemanSummary    *ForemanSummary `json:"foreman_summary,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
 }
 
 // Stage returns the named stage, or nil.

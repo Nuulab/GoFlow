@@ -2157,6 +2157,353 @@ export interface Schedule {
 /** Factory risk tier: t0 (docs and tests) to t3 (needs one person's review). */
 export type FactoryRiskTier = 't0' | 't1' | 't2' | 't3';
 
+/** How agents execute a mission inside its workspace. */
+export type FactoryExecutionMode = 'pipeline' | 'loop' | 'swarm' | 'foreman';
+
+/** How verified, receipt-backed code reaches the default branch. */
+export type FactoryDeliveryMode = '' | 'tiered' | 'pr' | 'release' | 'fleet' | 'dark';
+
+/** Deterministic wrapper around any execution mode (back-pressure, budgets, stall detection). */
+export interface FactoryHarnessConfig {
+  backpressure_checks?: FactoryCheck[];
+  max_iterations?: number;
+  max_duration_seconds?: number;
+  max_tokens?: number;
+  stall_limit?: number;
+  denied_paths?: string[];
+  require_checks?: boolean;
+}
+
+/** Single-thread Agentic Loop ("Ralph loop" / "dark loop") settings. */
+export interface FactoryLoopConfig {
+  max_iterations?: number;
+  max_duration_seconds?: number;
+  max_tokens?: number;
+  stall_window?: number;
+  auto_commit_each_step?: boolean;
+  skip_review_stages?: boolean;
+}
+
+/** Dynamic peer-to-peer Agent Swarm settings. */
+export interface FactorySwarmConfig {
+  initial_roles?: string[];
+  max_peers?: number;
+  max_rounds?: number;
+  consensus_threshold?: number;
+  allow_dynamic_spawn?: boolean;
+}
+
+/** Hierarchical Foreman / Orchestrator pipeline settings. */
+export interface FactoryForemanConfig {
+  specialists?: string[];
+  max_subtasks?: number;
+  max_reassignments?: number;
+  parallel_read_only?: boolean;
+}
+
+/** Blast-radius guardrails for zero-human Fleet Factory auto-merges. */
+export interface FactoryFleetPolicy {
+  allowed_labels?: string[];
+  allowed_paths?: string[];
+  denied_paths?: string[];
+  max_files_changed?: number;
+  max_lines_changed?: number;
+  max_tier?: FactoryRiskTier;
+}
+
+/** Dark Factory (zero-human spec-to-production) settings and comprehension-debt guardrails. */
+export interface FactoryDarkPolicy {
+  acknowledge_risk: boolean;
+  allow_t3_auto_merge?: boolean;
+  max_debt_lines?: number;
+  pause_on_debt_threshold?: boolean;
+}
+
+/** Telemetry-driven meta-agent optimization settings. */
+export interface FactorySelfImprovementConfig {
+  enabled: boolean;
+  auto_apply?: boolean;
+  min_missions?: number;
+  failure_rate_threshold?: number;
+}
+
+/** Deterministic git diff metrics captured for Harness, Fleet, and Dark Factory checks. */
+export interface FactoryDiffStats {
+  files_changed: number;
+  lines_added: number;
+  lines_deleted: number;
+  changed_paths?: string[];
+}
+
+/** One cycle inside an Agent Harness. */
+export interface FactoryHarnessIteration {
+  number: number;
+  summary?: string;
+  passed: boolean;
+  checks?: { name: string; status: 'pass' | 'fail' | 'error' | 'skipped'; duration_ms: number; output_tail: string }[];
+  fingerprint?: string;
+  tokens_used?: number;
+  duration_ms?: number;
+}
+
+/** Summary of a harness-wrapped execution run. */
+export interface FactoryHarnessReport {
+  mode: FactoryExecutionMode;
+  iterations: number;
+  passed: boolean;
+  stop_reason: string;
+  stall_count?: number;
+  tokens_used: number;
+  duration_ms: number;
+  diff_stats: FactoryDiffStats;
+  policy_errors?: string[];
+  history?: FactoryHarnessIteration[];
+  completed_at: string;
+}
+
+/** Unreviewed code shipped under Dark Factory mode. */
+export interface FactoryComprehensionDebt {
+  unreviewed_merges: number;
+  unreviewed_lines: number;
+  unreviewed_files: number;
+  unreviewed_t3: number;
+  last_audited_at?: string;
+  last_shipped_at?: string;
+  warning_active?: boolean;
+}
+
+export interface FactorySwarmPeer {
+  id: string;
+  role: string;
+  write: boolean;
+  spawned_by?: string;
+  objective?: string;
+  status: string;
+  created_at: string;
+}
+
+export interface FactorySwarmMessage {
+  seq: number;
+  round: number;
+  from: string;
+  role: string;
+  kind: string;
+  content: string;
+  created_at: string;
+}
+
+export interface FactorySwarmProposal {
+  id: string;
+  author: string;
+  summary: string;
+  votes: Record<string, string>;
+  created_at: string;
+}
+
+export interface FactorySwarmSubtask {
+  id: string;
+  title: string;
+  created_by: string;
+  claimed_by?: string;
+  status: string;
+}
+
+export interface FactorySwarmSummary {
+  rounds: number;
+  peers: FactorySwarmPeer[];
+  messages: FactorySwarmMessage[];
+  proposals?: FactorySwarmProposal[];
+  subtasks?: FactorySwarmSubtask[];
+  winning_proposal?: string;
+  converged: boolean;
+}
+
+export interface FactoryForemanSubtask {
+  id: string;
+  title: string;
+  role: string;
+  instructions: string;
+  depends_on?: string[];
+  write: boolean;
+}
+
+export interface FactoryForemanPlan {
+  summary: string;
+  subtasks: FactoryForemanSubtask[];
+}
+
+export interface FactoryForemanHandoff {
+  subtask_id: string;
+  title: string;
+  role: string;
+  passed: boolean;
+  summary: string;
+  artifacts?: string[];
+  blocking_issues?: string[];
+  completed_at: string;
+}
+
+export interface FactoryForemanSummary {
+  plan: FactoryForemanPlan;
+  handoffs: FactoryForemanHandoff[];
+  reassignments: number;
+  passed: boolean;
+}
+
+export type FactoryTriggerKind = 'ci_failure' | 'error_log' | 'security_alert' | 'sentinel_alert' | 'custom';
+
+export interface FactoryTriggerRule {
+  id: string;
+  project_id: string;
+  name: string;
+  kind: FactoryTriggerKind;
+  enabled: boolean;
+  branch_filter?: string;
+  severity_filter?: string[];
+  execution_mode?: FactoryExecutionMode;
+  risk_tier?: FactoryRiskTier;
+  priority?: FactoryPriority;
+  labels?: string[];
+  cooldown_seconds?: number;
+  max_concurrent?: number;
+  auto_start: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FactoryTriggerRuleInput {
+  name: string;
+  kind: FactoryTriggerKind;
+  enabled?: boolean;
+  branch_filter?: string;
+  severity_filter?: string[];
+  execution_mode?: FactoryExecutionMode;
+  risk_tier?: FactoryRiskTier;
+  priority?: FactoryPriority;
+  labels?: string[];
+  cooldown_seconds?: number;
+  max_concurrent?: number;
+  auto_start?: boolean;
+}
+
+export interface FactorySystemEvent {
+  kind: FactoryTriggerKind;
+  source?: string;
+  fingerprint?: string;
+  title: string;
+  summary?: string;
+  severity?: string;
+  branch?: string;
+  commit_sha?: string;
+  logs?: string;
+  url?: string;
+  labels?: string[];
+  metadata?: Record<string, unknown>;
+  occurred_at?: string;
+}
+
+export interface FactoryTriggerResult {
+  matched: boolean;
+  deduplicated?: boolean;
+  throttled?: boolean;
+  reason?: string;
+  rule_id?: string;
+  fingerprint?: string;
+  work_order?: FactoryWorkOrder;
+  mission?: FactoryMission;
+}
+
+export type FactoryReleaseStatus =
+  | 'planning' | 'building' | 'staging' | 'awaiting_approval' | 'promoted' | 'rejected' | 'failed';
+
+export interface FactoryRelease {
+  id: string;
+  key: string;
+  project_id: string;
+  name: string;
+  description?: string;
+  branch: string;
+  base_sha?: string;
+  head_sha?: string;
+  merge_sha?: string;
+  staging_url?: string;
+  work_order_ids: string[];
+  mission_ids?: string[];
+  status: FactoryReleaseStatus;
+  receipt_id?: string;
+  approval_id?: string;
+  approved_by?: string;
+  comment?: string;
+  error?: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+  promoted_at?: string;
+}
+
+export interface FactoryReleaseInput {
+  name: string;
+  description?: string;
+  staging_url?: string;
+  work_order_ids: string[];
+  created_by?: string;
+}
+
+export interface FactoryStageTelemetry {
+  stage: string;
+  runs: number;
+  passed: number;
+  failed: number;
+  errors: number;
+  failure_rate: number;
+  avg_duration_ms: number;
+}
+
+export interface FactoryTelemetryReport {
+  project_id: string;
+  total_missions: number;
+  merged_missions: number;
+  blocked_missions: number;
+  active_missions: number;
+  merge_rate: number;
+  failure_rate: number;
+  avg_qa_failures: number;
+  avg_tokens_per_run: number;
+  bottleneck_stage?: string;
+  top_block_reasons?: string[];
+  stages: FactoryStageTelemetry[];
+  comprehension_debt?: FactoryComprehensionDebt;
+  generated_at: string;
+}
+
+export type FactoryOptimizationKind = 'prompt_update' | 'execution_mode' | 'harness_tuning' | 'guardrail_update';
+export type FactoryOptimizationStatus = 'pending' | 'applied' | 'rolled_back' | 'rejected';
+
+export interface FactoryOptimizationProposal {
+  id: string;
+  project_id: string;
+  kind: FactoryOptimizationKind;
+  title: string;
+  rationale: string;
+  status: FactoryOptimizationStatus;
+  target_role?: string;
+  prompt_append?: string;
+  execution_mode?: FactoryExecutionMode;
+  max_iterations?: number;
+  stall_limit?: number;
+  denied_paths?: string[];
+  previous_state?: FactoryProjectSettings;
+  baseline_failure_rate?: number;
+  created_at: string;
+  applied_at?: string;
+  rolled_back_at?: string;
+}
+
+export interface FactoryProposeOptimizationsResponse {
+  optimizations: FactoryOptimizationProposal[];
+  telemetry: FactoryTelemetryReport;
+}
+
 /** A project's repository. */
 export interface FactoryRepo {
   provider: 'github' | 'local';
@@ -2180,6 +2527,16 @@ export interface FactoryProjectSettings {
   shell_allow: string[];
   model?: string;
   simulated: boolean;
+  execution_mode?: FactoryExecutionMode;
+  delivery_mode?: FactoryDeliveryMode;
+  harness?: FactoryHarnessConfig;
+  loop?: FactoryLoopConfig;
+  swarm?: FactorySwarmConfig;
+  foreman?: FactoryForemanConfig;
+  fleet?: FactoryFleetPolicy;
+  dark?: FactoryDarkPolicy;
+  self_improvement?: FactorySelfImprovementConfig;
+  role_prompt_overrides?: Record<string, string>;
 }
 
 /** A repository the factory works on. */
@@ -2241,6 +2598,9 @@ export interface FactoryWorkOrder {
   blocked_from_status?: FactoryWorkOrderStatus;
   assignee: FactoryAssignee;
   mission_ids: string[];
+  execution_mode?: FactoryExecutionMode;
+  release_id?: string;
+  trigger_id?: string;
   created_by?: string;
   created_at: string;
   updated_at: string;
@@ -2256,6 +2616,8 @@ export interface FactoryWorkOrderInput {
   labels?: string[];
   status?: FactoryWorkOrderStatus;
   assignee?: FactoryAssignee;
+  execution_mode?: FactoryExecutionMode;
+  release_id?: string;
   created_by?: string;
 }
 
@@ -2268,6 +2630,7 @@ export interface FactoryWorkOrderPatch {
   priority?: FactoryPriority;
   labels?: string[];
   assignee?: FactoryAssignee;
+  execution_mode?: FactoryExecutionMode;
   status?: FactoryWorkOrderStatus;
   blocked_reason?: string;
 }
@@ -2324,6 +2687,15 @@ export interface FactoryMission {
   usage: { tokens_in: number; tokens_out: number };
   workspace?: string;
   plan?: { summary: string; steps?: string[]; files?: string[] };
+  execution_mode?: FactoryExecutionMode;
+  delivery_mode?: FactoryDeliveryMode;
+  release_id?: string;
+  trigger_id?: string;
+  target_branch?: string;
+  diff_stats?: FactoryDiffStats;
+  harness_report?: FactoryHarnessReport;
+  swarm_summary?: FactorySwarmSummary;
+  foreman_summary?: FactoryForemanSummary;
   created_at: string;
   updated_at: string;
   finished_at?: string;
@@ -2805,9 +3177,115 @@ export class FactoryApprovalsController {
   }
 }
 
+/** Event-driven / Self-Healing CI triggers (`/api/factory/v1/projects/{id}/triggers`). */
+export class FactoryTriggersController {
+  constructor(private client: GoFlowClient) {}
+
+  async list(projectId: string): Promise<FactoryTriggerRule[]> {
+    const res = await this.client._fetch<{ triggers: FactoryTriggerRule[] }>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/triggers`
+    );
+    return res.triggers;
+  }
+
+  async create(projectId: string, input: FactoryTriggerRuleInput): Promise<FactoryTriggerRule> {
+    return this.client._fetch<FactoryTriggerRule>(`${FACTORY_V1}/projects/${enc(projectId)}/triggers`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async delete(id: string): Promise<void> {
+    await this.client._fetch<void>(`${FACTORY_V1}/triggers/${enc(id)}`, { method: 'DELETE' });
+  }
+
+  async ingest(projectId: string, event: FactorySystemEvent): Promise<FactoryTriggerResult> {
+    return this.client._fetch<FactoryTriggerResult>(`${FACTORY_V1}/projects/${enc(projectId)}/events/ingest`, {
+      method: 'POST',
+      body: JSON.stringify(event),
+    });
+  }
+}
+
+/** Release Factory batches (`/api/factory/v1/projects/{id}/releases`, `/api/factory/v1/releases/{id}`). */
+export class FactoryReleasesController {
+  constructor(private client: GoFlowClient) {}
+
+  async list(projectId: string): Promise<FactoryRelease[]> {
+    const res = await this.client._fetch<{ releases: FactoryRelease[] }>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/releases`
+    );
+    return res.releases;
+  }
+
+  async create(projectId: string, input: FactoryReleaseInput): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/projects/${enc(projectId)}/releases`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async get(id: string): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/releases/${enc(id)}`);
+  }
+
+  async start(id: string): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/releases/${enc(id)}/start`, { method: 'POST' });
+  }
+
+  async assemble(id: string): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/releases/${enc(id)}/assemble`, { method: 'POST' });
+  }
+
+  async approve(id: string, decision: FactoryApprovalDecision): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/releases/${enc(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(decision),
+    });
+  }
+
+  async reject(id: string, decision: FactoryApprovalDecision): Promise<FactoryRelease> {
+    return this.client._fetch<FactoryRelease>(`${FACTORY_V1}/releases/${enc(id)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(decision),
+    });
+  }
+}
+
+/** Self-Improving Factory optimization proposals (`/api/factory/v1/projects/{id}/optimizations`). */
+export class FactoryOptimizationsController {
+  constructor(private client: GoFlowClient) {}
+
+  async list(projectId: string): Promise<FactoryOptimizationProposal[]> {
+    const res = await this.client._fetch<{ optimizations: FactoryOptimizationProposal[] }>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/optimizations`
+    );
+    return res.optimizations;
+  }
+
+  async propose(projectId: string): Promise<FactoryProposeOptimizationsResponse> {
+    return this.client._fetch<FactoryProposeOptimizationsResponse>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/optimizations`,
+      { method: 'POST' }
+    );
+  }
+
+  async apply(id: string): Promise<FactoryOptimizationProposal> {
+    return this.client._fetch<FactoryOptimizationProposal>(`${FACTORY_V1}/optimizations/${enc(id)}/apply`, {
+      method: 'POST',
+    });
+  }
+
+  async rollback(id: string): Promise<FactoryOptimizationProposal> {
+    return this.client._fetch<FactoryOptimizationProposal>(`${FACTORY_V1}/optimizations/${enc(id)}/rollback`, {
+      method: 'POST',
+    });
+  }
+}
+
 /**
- * Factory Controller - Software factory projects, work orders, missions, receipts and
- * approvals (`/api/factory/v1`).
+ * Factory Controller - Software factory projects, work orders, missions, receipts,
+ * approvals, triggers, releases, telemetry, optimizations, and comprehension debt (`/api/factory/v1`).
  */
 export class FactoryController {
   readonly projects: FactoryProjectsController;
@@ -2815,6 +3293,9 @@ export class FactoryController {
   readonly missions: FactoryMissionsController;
   readonly receipts: FactoryReceiptsController;
   readonly approvals: FactoryApprovalsController;
+  readonly triggers: FactoryTriggersController;
+  readonly releases: FactoryReleasesController;
+  readonly optimizations: FactoryOptimizationsController;
 
   constructor(private client: GoFlowClient) {
     this.projects = new FactoryProjectsController(client);
@@ -2822,6 +3303,9 @@ export class FactoryController {
     this.missions = new FactoryMissionsController(client);
     this.receipts = new FactoryReceiptsController(client);
     this.approvals = new FactoryApprovalsController(client);
+    this.triggers = new FactoryTriggersController(client);
+    this.releases = new FactoryReleasesController(client);
+    this.optimizations = new FactoryOptimizationsController(client);
   }
 
   /** The receipt signing key's public half. */
@@ -2832,6 +3316,26 @@ export class FactoryController {
   /** Work order and mission counts, pending approvals and merge throughput. */
   async stats(): Promise<FactoryStats> {
     return this.client._fetch<FactoryStats>(`${FACTORY_V1}/stats`);
+  }
+
+  /** Project telemetry report for Self-Improving Factory analysis. */
+  async telemetry(projectId: string): Promise<FactoryTelemetryReport> {
+    return this.client._fetch<FactoryTelemetryReport>(`${FACTORY_V1}/projects/${enc(projectId)}/telemetry`);
+  }
+
+  /** Unreviewed code metrics tracked under Dark Factory mode. */
+  async comprehensionDebt(projectId: string): Promise<FactoryComprehensionDebt> {
+    return this.client._fetch<FactoryComprehensionDebt>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/comprehension-debt`
+    );
+  }
+
+  /** Acknowledge and reset Dark Factory comprehension debt after a human audit. */
+  async acknowledgeComprehensionDebt(projectId: string): Promise<FactoryComprehensionDebt> {
+    return this.client._fetch<FactoryComprehensionDebt>(
+      `${FACTORY_V1}/projects/${enc(projectId)}/comprehension-debt/acknowledge`,
+      { method: 'POST' }
+    );
   }
 
   /** Stream factory events (SSE), optionally for one project, work order or mission. Break to close. */

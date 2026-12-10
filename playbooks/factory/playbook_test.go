@@ -246,3 +246,122 @@ func TestWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteModesAndDatabases(t *testing.T) {
+	cases := []struct {
+		name      string
+		opts      Options
+		wantComp  string
+		wantTrig  bool
+		wantCheck func(t *testing.T, proj gf.ProjectInput, mainSrc string)
+	}{
+		{
+			name: "swarm-release-sqlite-features",
+			opts: Options{
+				ExecutionMode: gf.ModeSwarm,
+				DeliveryMode:  gf.DeliveryRelease,
+				Features:      []string{"harness", "self-healing", "self-improving"},
+				Database:      "sqlite",
+				Simulated:     true,
+				Replace:       "../goflow",
+			},
+			wantComp: "sqlstore",
+			wantTrig: true,
+			wantCheck: func(t *testing.T, proj gf.ProjectInput, mainSrc string) {
+				if proj.Settings.ExecutionMode != gf.ModeSwarm {
+					t.Errorf("execution_mode = %q", proj.Settings.ExecutionMode)
+				}
+				if proj.Settings.DeliveryMode != gf.DeliveryRelease {
+					t.Errorf("delivery_mode = %q", proj.Settings.DeliveryMode)
+				}
+				if proj.Settings.Harness == nil || proj.Settings.Harness.StallLimit == 0 {
+					t.Error("expected harness configured")
+				}
+				if proj.Settings.SelfImprovement == nil || !proj.Settings.SelfImprovement.Enabled {
+					t.Error("expected self_improvement enabled")
+				}
+				if !strings.Contains(mainSrc, `"github.com/nuulab/goflow/pkg/factory/sqlstore"`) {
+					t.Error("main.go missing sqlstore import")
+				}
+			},
+		},
+		{
+			name: "loop-dark-redis",
+			opts: Options{
+				ExecutionMode: gf.ModeLoop,
+				DeliveryMode:  gf.DeliveryDark,
+				Features:      []string{"dark-ack"},
+				Database:      "redis",
+				Replace:       "../goflow",
+			},
+			wantComp: "redisstore",
+			wantCheck: func(t *testing.T, proj gf.ProjectInput, mainSrc string) {
+				if proj.Settings.ExecutionMode != gf.ModeLoop {
+					t.Errorf("execution_mode = %q", proj.Settings.ExecutionMode)
+				}
+				if proj.Settings.DeliveryMode != gf.DeliveryDark {
+					t.Errorf("delivery_mode = %q", proj.Settings.DeliveryMode)
+				}
+				if proj.Settings.Dark == nil || !proj.Settings.Dark.AcknowledgeRisk {
+					t.Error("expected dark.acknowledge_risk")
+				}
+				if !strings.Contains(mainSrc, `"github.com/nuulab/goflow/pkg/factory/redisstore"`) {
+					t.Error("main.go missing redisstore import")
+				}
+			},
+		},
+		{
+			name: "foreman-fleet-postgres",
+			opts: Options{
+				ExecutionMode: gf.ModeForeman,
+				DeliveryMode:  gf.DeliveryFleet,
+				Database:      "postgres",
+				Replace:       "../goflow",
+			},
+			wantComp: "pgstore",
+			wantCheck: func(t *testing.T, proj gf.ProjectInput, mainSrc string) {
+				if proj.Settings.ExecutionMode != gf.ModeForeman || proj.Settings.DeliveryMode != gf.DeliveryFleet {
+					t.Errorf("got %q / %q", proj.Settings.ExecutionMode, proj.Settings.DeliveryMode)
+				}
+				if proj.Settings.Fleet == nil || proj.Settings.Fleet.MaxFilesChanged == 0 {
+					t.Error("expected fleet defaults")
+				}
+				if !strings.Contains(mainSrc, `"github.com/nuulab/goflow/pkg/factory/pgstore"`) {
+					t.Error("main.go missing pgstore import")
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), tc.name)
+			res, err := Write(dir, tc.opts)
+			if err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if !slices.Contains(ids(res.Components), tc.wantComp) {
+				t.Errorf("components = %v, want %s", ids(res.Components), tc.wantComp)
+			}
+			if tc.wantTrig != slices.Contains(res.Files, "factory/trigger.json") {
+				t.Errorf("factory/trigger.json presence = %v, want %v", slices.Contains(res.Files, "factory/trigger.json"), tc.wantTrig)
+			}
+			src, err := os.ReadFile(filepath.Join(dir, "main.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parser.ParseFile(token.NewFileSet(), "main.go", src, parser.AllErrors); err != nil {
+				t.Fatalf("parse main.go: %v", err)
+			}
+			var proj gf.ProjectInput
+			pj, err := os.ReadFile(filepath.Join(dir, "factory", "project.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(pj, &proj); err != nil {
+				t.Fatalf("unmarshal project.json: %v", err)
+			}
+			tc.wantCheck(t, proj, string(src))
+		})
+	}
+}

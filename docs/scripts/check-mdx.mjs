@@ -26,7 +26,7 @@ const allowed = new Set([
   'Files', 'Folder', 'File', 'TypeTable', 'ImageZoom', 'Mermaid', 'Badge', 'FeatureGrid', 'Feature',
   'ApiPlayground', 'ApiExplorer', 'ChatPlayground', 'AgentBuilder', 'WorkflowBuilder',
   'GatewaySimulator', 'SdkPlayground', 'CronPlayground', 'PlaygroundGrid', 'WorkflowKitPlayground',
-  'PlaybookProgress', 'PlaybookStage', 'StageField', 'StagePackages',
+  'FactoryConfigurator', 'PlaybookProgress', 'PlaybookStage', 'StageField', 'StagePackages',
 ]);
 
 function walk(dir) {

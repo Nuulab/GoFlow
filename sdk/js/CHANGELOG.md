@@ -2,6 +2,16 @@
 
 All notable changes to `@nuulab/goflow` are documented here.
 
+## 0.3.0
+
+### Added
+
+- Full TypeScript types for all 10 GoFlow Factory execution and delivery models (`FactoryExecutionMode`, `FactoryDeliveryMode`, `FactoryHarnessConfig`, `FactoryLoopConfig`, `FactorySwarmConfig`, `FactoryForemanConfig`, `FactoryFleetPolicy`, `FactoryDarkPolicy`, `FactorySelfImprovementConfig`) and mission reports (`harness_report`, `swarm_summary`, `foreman_summary`, `diff_stats`).
+- `client.factory.triggers`: list, create, delete, and `ingest()` system events for self-healing CI loops.
+- `client.factory.releases`: list, create, get, start, assemble, approve, and reject Release Factory batches.
+- `client.factory.optimizations`: list, propose, apply, and rollback Self-Improving Factory optimizations.
+- `client.factory.telemetry(projectId)`, `client.factory.comprehensionDebt(projectId)`, and `client.factory.acknowledgeComprehensionDebt(projectId)`.
+
 ## 0.2.0
 
 ### Added

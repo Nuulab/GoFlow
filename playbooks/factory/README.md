@@ -55,7 +55,9 @@ in the docs describes each one.
 | `receipt` | [`pkg/factory/receipt`](https://github.com/nuulab/goflow/tree/main/pkg/factory/receipt) | – | Canonical JSON, domain tag, Ed25519 sign and verify in a fixed order. Today the same functions live in pkg/factory (Signer, VerifyReceipt). | 2 | built |
 | `policy` | [`pkg/factory/policy`](https://github.com/nuulab/goflow/tree/main/pkg/factory/policy) | – | Pure permit rules and the merge permit, tighten-only overlays, a rules hash. Today pkg/factory has DecideMerge. | 2 | built |
 | `audit` | [`pkg/factory/audit`](https://github.com/nuulab/goflow/tree/main/pkg/factory/audit) | – | Append-only, hash-chained audit records for every decision and permit. | 2 | built |
-| `pgstore` | [`pkg/factory/pgstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/pgstore) | – | The factory Store on PostgreSQL through pgx, with migrations. | 3 | built |
+| `pgstore` | [`pkg/factory/pgstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/pgstore) | – | The factory Store and ExtendedStore on PostgreSQL through pgx, with migrations. | 3 | built |
+| `sqlstore` | [`pkg/factory/sqlstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/sqlstore) | – | Driver-agnostic database/sql Store & ExtendedStore for SQLite, MySQL/MariaDB, PostgreSQL, CockroachDB, and Turso/libSQL. | 3 | built |
+| `redisstore` | [`pkg/factory/redisstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/redisstore) | – | The factory Store & ExtendedStore on Redis, DragonflyDB, or Valkey via go-redis/v9. | 3 | built |
 | `pgqueue` | [`pkg/queue/pgqueue`](https://github.com/nuulab/goflow/tree/main/pkg/queue/pgqueue) | – | A pkg/queue backend on PostgreSQL with SKIP LOCKED leases. | 3 | built |
 | `identity` | [`pkg/factory/identity`](https://github.com/nuulab/goflow/tree/main/pkg/factory/identity) | – | Sessions, personal access tokens and short-lived run tokens. | 3 | built |
 | `secrets` | [`pkg/factory/secrets`](https://github.com/nuulab/goflow/tree/main/pkg/factory/secrets) | – | env, encrypted file, Vault KV v2 and exec-helper backends behind one interface. | 3 | built |

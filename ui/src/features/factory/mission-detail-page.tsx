@@ -9,7 +9,7 @@ import { useCrumbs } from '@/app/breadcrumbs';
 import { Page, PageBody, PageHeader, Section } from '@/components/console/page';
 import { CopyButton, ExternalAnchor, KeyChip, MonoBlock, RelTime } from '@/components/console/primitives';
 import { EmptyState, QueryState } from '@/components/console/states';
-import { StatusIcon, StatusPill } from '@/components/console/status';
+import { StatusIcon, StatusPill, TonePill } from '@/components/console/status';
 import { Alert } from '@/components/ui/alert';
 import { ConfirmDialog } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
@@ -27,7 +27,7 @@ import { pushRecent } from '@/lib/recents';
 import { statusOf } from '@/status/status-map';
 import type { Approval, Mission, Receipt, Stage, VerifyResult } from '@/types/api';
 import { ApprovalCard, approvalSubject, DecisionDialog } from './approvals';
-import { currentStage, factoryUnavailable, isTerminal, missionSpan, ProjectChip, RiskPill, sortedStages, useProjectMap } from './common';
+import { currentStage, DeliveryModePill, ExecutionModePill, factoryUnavailable, isTerminal, missionSpan, ProjectChip, RiskPill, sortedStages, useProjectMap } from './common';
 
 /** Stage strip: done, current (alarmed in danger), future. */
 function StageStrip({ m }: { m: Mission }) {
@@ -342,6 +342,13 @@ function MissionView({ m }: { m: Mission }) {
               </Tooltip>
             ) : null}
             {wo.data?.risk_tier ? <RiskPill tier={wo.data.risk_tier} /> : null}
+            <ExecutionModePill mode={m.execution_mode} />
+            <DeliveryModePill mode={m.delivery_mode} />
+            {m.diff_stats ? (
+              <Chip className="font-mono">
+                {m.diff_stats.files_changed}f +{m.diff_stats.lines_added}/-{m.diff_stats.lines_deleted}
+              </Chip>
+            ) : null}
             {m.merge_decision ? <StatusPill machine="merge_decision" value={m.merge_decision.decision} variant="pill" /> : null}
             {m.usage ? (
               <Tooltip content={`${m.usage.tokens_in ?? 0} in, ${m.usage.tokens_out ?? 0} out`}>
@@ -409,6 +416,92 @@ function MissionView({ m }: { m: Mission }) {
         <Section title="Trace">
           <RecordTrace kind="mission" id={m.id} traceId={m.trace_id || undefined} live={!isTerminal(m.status)} />
         </Section>
+        {m.harness_report ? (
+          <Section title="Agent harness report">
+            <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <TonePill tone={m.harness_report.passed ? 'success' : 'danger'}>{m.harness_report.passed ? 'Passed' : 'Halted'}</TonePill>
+                <ExecutionModePill mode={m.harness_report.mode} showDefault />
+                <Chip className="font-mono">stop: {m.harness_report.stop_reason}</Chip>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {m.harness_report.iterations} iterations · {tokens(m.harness_report.tokens_used) ?? 0} tokens · {duration(m.harness_report.duration_ms) ?? '—'}
+                </span>
+              </div>
+              {m.harness_report.policy_errors?.length ? (
+                <Alert tone="danger" title="Harness policy violations">
+                  {m.harness_report.policy_errors.join('; ')}
+                </Alert>
+              ) : null}
+              {m.harness_report.history?.length ? (
+                <ol className="flex flex-col gap-1.5">
+                  {m.harness_report.history.map((it) => (
+                    <li key={it.number} className="flex flex-wrap items-center gap-2 rounded border border-border px-3 py-1.5 text-xs">
+                      <span className="font-mono font-medium">#{it.number}</span>
+                      <TonePill tone={it.passed ? 'success' : 'warn'}>{it.passed ? 'pass' : 'retry'}</TonePill>
+                      {it.summary ? <span className="min-w-0 flex-1 truncate">{it.summary}</span> : null}
+                      {it.duration_ms ? <span className="text-muted-foreground tabular-nums">{duration(it.duration_ms)}</span> : null}
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+            </div>
+          </Section>
+        ) : null}
+        {m.swarm_summary ? (
+          <Section title="Agent swarm collaboration">
+            <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <TonePill tone={m.swarm_summary.converged ? 'success' : 'warn'}>{m.swarm_summary.converged ? 'Converged' : 'Did not converge'}</TonePill>
+                <Chip className="font-mono">{m.swarm_summary.rounds} rounds</Chip>
+                <Chip className="font-mono">{m.swarm_summary.peers.length} peers</Chip>
+                {m.swarm_summary.winning_proposal ? <Chip className="font-mono">winner: {m.swarm_summary.winning_proposal}</Chip> : null}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {m.swarm_summary.peers.map((peer) => (
+                  <span key={peer.id} className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 font-mono text-xs">
+                    {peer.id} ({peer.role}){peer.write ? ' ✎' : ''}
+                  </span>
+                ))}
+              </div>
+              {m.swarm_summary.messages?.length ? (
+                <ul className="flex max-h-64 flex-col gap-1.5 overflow-y-auto">
+                  {m.swarm_summary.messages.map((msg) => (
+                    <li key={msg.seq} className="rounded border border-border px-3 py-1.5 text-xs">
+                      <span className="font-mono font-medium">R{msg.round} {msg.from}</span>{' '}
+                      <span className="text-muted-foreground">[{msg.kind}]</span>: {msg.content}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          </Section>
+        ) : null}
+        {m.foreman_summary ? (
+          <Section title="Foreman orchestration">
+            <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <TonePill tone={m.foreman_summary.passed ? 'success' : 'danger'}>{m.foreman_summary.passed ? 'Passed' : 'Failed'}</TonePill>
+                <Chip className="font-mono">{m.foreman_summary.handoffs.length} handoffs</Chip>
+                <Chip className="font-mono">{m.foreman_summary.reassignments} reassignments</Chip>
+              </div>
+              {m.foreman_summary.plan?.summary ? <p className="text-sm text-muted-foreground">{m.foreman_summary.plan.summary}</p> : null}
+              <ol className="flex flex-col gap-1.5">
+                {m.foreman_summary.handoffs.map((h) => (
+                  <li key={`${h.subtask_id}-${h.completed_at}`} className="flex flex-col gap-1 rounded border border-border px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-medium">{h.subtask_id}</span>
+                      <Chip className="font-mono">{h.role}</Chip>
+                      <TonePill tone={h.passed ? 'success' : 'danger'}>{h.passed ? 'pass' : 'blocked'}</TonePill>
+                      <span className="font-medium">{h.title}</span>
+                    </div>
+                    {h.summary ? <p className="text-muted-foreground">{h.summary}</p> : null}
+                    {h.blocking_issues?.length ? <p className="text-danger-text">Blocking: {h.blocking_issues.join('; ')}</p> : null}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </Section>
+        ) : null}
         <Section title="Approvals">
           {approvals.isError && isUnavailable(approvals.error) ? (
             <p className="text-sm text-muted-foreground">The approvals API isn't available on this server.</p>

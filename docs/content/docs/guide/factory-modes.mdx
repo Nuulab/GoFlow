@@ -1,0 +1,248 @@
+---
+title: Factory execution & delivery modes
+description: Configure GoFlow Factory across all 10 execution and delivery models — Agentic Loops, Agent Harnesses, Agent Swarms, Foreman DAGs, Self-Healing CI, PR Factory, Release Factory, Fleet Factory, Dark Factory, and Self-Improving Factory.
+icon: Cpu
+---
+
+GoFlow Factory separates **how agents work inside a mission** (`execution_mode`) from **how verified code reaches your default branch** (`delivery_mode`), and layers three cross-cutting capabilities on top: **Agent Harnesses**, **Event-Driven Self-Healing CI**, and **Self-Improving Telemetry**.
+
+Every mode still goes through the same non-negotiable safety core: isolated workspaces, deterministic QA checks at the exact head commit, Ed25519-signed receipts, and auditable merge decisions.
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph Triggers["1. Entry & Triggers"]
+    WO["Manual Work Order"]
+    SH["Self-Healing CI / Alerts"]
+  end
+  subgraph Exec["2. Execution Mode + Agent Harness"]
+    PIPE["pipeline (default)"]
+    LOOP["loop (Ralph / dark loop)"]
+    SWARM["swarm (peer SwarmBoard)"]
+    FORE["foreman (DAG + specialists)"]
+  end
+  QA["Ed25519 QA Receipt<br/>at exact head_sha"]
+  subgraph Delivery["3. Delivery Mode"]
+    TIER["tiered (t0–t2 auto, t3 human)"]
+    PR["pr (human per PR)"]
+    REL["release (batched staging branch)"]
+    FLEET["fleet (bounded blast radius)"]
+    DARK["dark (zero-human + debt ledger)"]
+  end
+  IMP["Self-Improving Meta-Agent<br/>telemetry → proposals → rollback"]
+
+  Triggers --> Exec
+  Exec --> QA
+  QA --> Delivery
+  Delivery --> IMP
+  IMP -.-> Exec`}
+/>
+
+## Quick comparison
+
+### Execution models
+
+| Mode | `execution_mode` | How it works | Best for |
+| --- | --- | --- | --- |
+| **Structured Pipeline** | `pipeline` | Fixed stages: `plan → implement → validate → critic → qa → merge`. | Predictable feature delivery with separate reviewer & critic roles. |
+| **Agentic Loop** | `loop` | Single agent iterates continuously (`plan → act → observe`) inside an Agent Harness until back-pressure checks pass or stall/budget limits trip. | Bug fixes, CI repairs, test migrations, long-horizon "Ralph/dark loops". |
+| **Agent Swarm** | `swarm` | Peer agents collaborate on a shared `SwarmBoard`, post findings, debate and vote on proposals, claim subtasks, and dynamically spawn specialist peers. | Ambiguous architecture work, cross-cutting refactors, multi-angle debugging. |
+| **Foreman / Orchestrator** | `foreman` | A central Tech Lead decomposes the work order into a subtask DAG and dispatches to specialist workers (`triage`, `dev`, `qa_engineer`, `security`, `critic`) with structured handoffs and reassignments. | Complex multi-step changes needing security/QA sign-off between steps. |
+
+### Delivery & autonomy models
+
+| Mode | `delivery_mode` | Human gate | Merge rule |
+| --- | --- | --- | --- |
+| **Tiered (default)** | `""` or `tiered` | Only `t3` | Auto-merge `t0`–`t2` on a verified passing receipt; one person approves `t3`. |
+| **PR Factory** | `pr` | Every PR | Parallel execution with signed receipts, but **never** auto-merges any tier. |
+| **Release Factory** | `release` | Once per batch | Stages multiple missions onto `release/<key>`, signs one batch receipt, promotes to `main` on one approval. |
+| **Fleet Factory** | `fleet` | Only out-of-scope work | Auto-merges only when labels, touched paths, file/line diff limits, and `max_tier` all satisfy `FleetPolicy`. |
+| **Dark Factory** | `dark` | Audit ledger | Ships verified passing receipts straight to `main` with explicit `acknowledge_risk: true` and tracks unreviewed **comprehension debt**. |
+
+---
+
+## Agent Harness (cross-cutting wrapper)
+
+Configure `settings.harness` to wrap **any** execution mode (`pipeline`, `loop`, `swarm`, or `foreman`) in deterministic guardrails:
+
+- **Back-pressure checks:** run project checks (or custom `backpressure_checks`) after agent turns and feed failing output directly back to the agent.
+- **Scratchpad tools:** agents get `harness_note_write` and `harness_note_read` to carry notes across iterations without cluttering the git tree.
+- **Stall detection:** hashes failing check fingerprints and workspace progress; halts early after `stall_limit` repeated stalls instead of burning tokens.
+- **Hard budgets & denied paths:** enforces `max_iterations`, `max_duration_seconds`, `max_tokens`, and `denied_paths` (post-turn diff inspection).
+
+```json title="factory/project.json (harness excerpt)"
+{
+  "settings": {
+    "harness": {
+      "max_iterations": 12,
+      "max_duration_seconds": 900,
+      "max_tokens": 120000,
+      "stall_limit": 3,
+      "denied_paths": [".github/workflows/", "infra/prod/"],
+      "require_checks": true
+    }
+  }
+}
+```
+
+Every harness-wrapped mission records a structured `harness_report` on the `Mission` object (`iterations`, `stop_reason`, `stall_count`, `tokens_used`, `diff_stats`, `policy_errors`, and per-iteration `history`).
+
+---
+
+## Execution modes in detail
+
+<Tabs items={['Agentic Loop', 'Agent Swarm', 'Foreman DAG']}>
+  <Tab value="Agentic Loop">
+    Set `"execution_mode": "loop"` on a project or override it on an individual work order. One `loop` agent runs continuously against the harness back-pressure checks until all checks pass and the agent declares done.
+
+    ```json
+    {
+      "settings": {
+        "execution_mode": "loop",
+        "loop": {
+          "max_iterations": 20,
+          "stall_window": 3,
+          "auto_commit_each_step": true,
+          "skip_review_stages": false
+        }
+      }
+    }
+    ```
+
+    Set `"skip_review_stages": true` for "dark loop" runs where you rely directly on deterministic harness checks plus the signed QA receipt without running separate `validate` and `critic` stages.
+  </Tab>
+  <Tab value="Agent Swarm">
+    Set `"execution_mode": "swarm"` to run decentralized peers on a thread-safe `SwarmBoard`. Read-only peers (`explorer`, `architect`, `reviewer`) execute concurrently while write-capable peers (`implementer`) are serialized on the git workspace to prevent conflicting edits.
+
+    Peers collaborate using board tools: `board_read`, `board_post`, `propose_approach`, `vote_proposal`, `create_subtask`, `claim_subtask`, and `spawn_peer`.
+
+    ```json
+    {
+      "settings": {
+        "execution_mode": "swarm",
+        "swarm": {
+          "initial_roles": ["explorer", "architect", "implementer"],
+          "max_peers": 6,
+          "max_rounds": 4,
+          "consensus_threshold": 0.5,
+          "allow_dynamic_spawn": true
+        }
+      }
+    }
+    ```
+
+    The mission saves the full `swarm_summary` (peers, rounds, proposals, votes, messages, and convergence state), visible in the Console UI and REST API.
+  </Tab>
+  <Tab value="Foreman DAG">
+    Set `"execution_mode": "foreman"` for hierarchical orchestration. A `foreman` agent decomposes the work order into a dependency DAG of subtasks and routes each to a specialist (`triage`, `dev`, `qa_engineer`, `security`, `critic`). Independent read-only subtasks run concurrently when `parallel_read_only` is enabled, and blocking specialist findings trigger automatic fixer reassignments up to `max_reassignments`.
+
+    ```json
+    {
+      "settings": {
+        "execution_mode": "foreman",
+        "foreman": {
+          "specialists": ["triage", "dev", "qa_engineer", "security", "critic"],
+          "max_subtasks": 8,
+          "max_reassignments": 2,
+          "parallel_read_only": true
+        }
+      }
+    }
+    ```
+
+    The mission records `foreman_summary` with the generated plan, every specialist `ForemanHandoff`, and reassignment count.
+  </Tab>
+</Tabs>
+
+---
+
+## Event-Driven & Self-Healing CI Loops
+
+Turn CI build failures, production error logs, security alerts, or `goflow-sentinel` incidents into autonomous repair missions with deduplication, cooldowns, and concurrency caps.
+
+```bash
+# 1. Add a self-healing trigger rule
+goflow factory trigger add -p GF \
+  --name "Heal main CI" \
+  --kind ci_failure \
+  --branch main \
+  --mode loop
+
+# 2. Ingest an event (from GitHub Actions, Sentry, or CLI)
+goflow factory trigger ingest -p GF \
+  --kind ci_failure \
+  --title "TestPayments failed on main" \
+  --branch main \
+  --logs "FAIL TestPayments: expected 200 got 500"
+```
+
+In Go, connect `goflow-sentinel` directly to a factory using `factory.NewSentinelHealer(f, projectID)` (which implements `sentinel.Notifier`), or convert GitHub webhook deliveries with `factory.ParseGitHubDeliveryToSystemEvent(delivery)`.
+
+---
+
+## Delivery modes in detail
+
+<Tabs items={['PR Factory', 'Release Factory', 'Fleet Factory', 'Dark Factory']}>
+  <Tab value="PR Factory">
+    Set `"delivery_mode": "pr"`. Every mission executes and signs its QA receipt normally, opens/updates its PR, and always stops at `needs_approval` regardless of risk tier (mismatch code `pr_factory_requires_review`). Use this when your team wants maximum agent throughput while keeping a human in the loop on every merge.
+  </Tab>
+  <Tab value="Release Factory">
+    Set `"delivery_mode": "release"`. Group multiple work orders into one release batch on branch `release/<key>`, build them in parallel, run a unified batch QA check and signed receipt on the assembled branch, and promote the entire batch to `main` with a single human approval:
+
+    ```bash
+    goflow factory release create -p GF --name "v0.3.0" --work-orders GF-1,GF-2,GF-3
+    goflow factory release start GF-R1
+    goflow factory release assemble GF-R1
+    goflow factory release approve GF-R1 --by alice -m "staging verified"
+    ```
+  </Tab>
+  <Tab value="Fleet Factory">
+    Set `"delivery_mode": "fleet"` and configure `settings.fleet` to enable zero-human merging **strictly** for narrow, easily verifiable changes (dependency bumps, codemods, migrations, routine refactors):
+
+    ```json
+    {
+      "settings": {
+        "delivery_mode": "fleet",
+        "fleet": {
+          "allowed_labels": ["dependency-upgrade", "migration", "refactor", "chore"],
+          "allowed_paths": ["pkg/", "internal/"],
+          "denied_paths": ["pkg/auth/", "migrations/prod/"],
+          "max_files_changed": 20,
+          "max_lines_changed": 500,
+          "max_tier": "t2"
+        }
+      }
+    }
+    ```
+
+    Any mission whose diff exceeds `max_files_changed`, `max_lines_changed`, touches a denied path, lacks an allowed label, or exceeds `max_tier` automatically defers to human review instead of failing silently (mismatch codes: `fleet_label_not_allowed`, `fleet_path_denied`, `fleet_path_outside_scope`, `fleet_diff_files_exceeded`, `fleet_diff_lines_exceeded`, `fleet_tier_exceeded`).
+  </Tab>
+  <Tab value="Dark Factory">
+    Set `"delivery_mode": "dark"` with `"dark": {"acknowledge_risk": true}` to ship verified receipts straight to `main` with zero human review.
+
+    <Callout type="warn" title="Comprehension debt tracking">
+      Every autonomous Dark Factory merge increments the project's **Comprehension Debt** ledger (`unreviewed_merges`, `unreviewed_lines`, `unreviewed_files`, `unreviewed_t3`). When `unreviewed_lines` crosses `max_debt_lines` (default `2000`), GoFlow emits `dark.comprehension_debt_warning` and — when `pause_on_debt_threshold` is enabled — automatically pauses autonomous merges (`dark_debt_threshold_exceeded`) until a human audits and resets the ledger via `POST /v1/projects/{id}/comprehension-debt/acknowledge` or `goflow factory debt ack -p GF`.
+    </Callout>
+  </Tab>
+</Tabs>
+
+---
+
+## Self-Improving Factory
+
+Enable `"self_improvement": {"enabled": true}` to turn mission history into continuous tuning:
+
+1. **Analyze telemetry:** `GET /v1/projects/{id}/telemetry` (or `goflow factory telemetry -p GF`) computes merge rate, failure rate, average QA retries, token usage, bottleneck stages, and top block reasons.
+2. **Propose optimizations:** `POST /v1/projects/{id}/optimizations` (or `goflow factory optimize propose -p GF`) runs the read-only `meta` agent (zero filesystem access) to propose concrete changes:
+   - `prompt_update`: appends targeted instructions to a role's system prompt (`role_prompt_overrides`).
+   - `execution_mode`: recommends switching between `pipeline`, `loop`, `swarm`, or `foreman`.
+   - `harness_tuning`: adjusts `max_iterations` or `stall_limit`.
+   - `guardrail_update`: adds `denied_paths`.
+3. **Apply & Rollback safely:** applying a proposal snapshots the prior `ProjectSettings` on the proposal record so any regression can be reverted atomically with `POST /v1/optimizations/{id}/rollback` (or `goflow factory optimize rollback <id>`).
+
+---
+
+## Next steps
+
+- Use the interactive configurator in the [Factory Playbook](/docs/guide/factory-playbook) to generate a tailored `goflow factory init` command and `factory/project.json`.
+- Choose your persistence backend (File, SQLite, PostgreSQL, MySQL, or Redis/DragonflyDB) in [Factory integrations & storage](/docs/guide/factory-integrations#multi-database-storage).
+- See every endpoint, schema, and SSE event in the [Factory API reference](/docs/api/factory).

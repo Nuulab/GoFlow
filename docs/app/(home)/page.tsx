@@ -62,8 +62,8 @@ function Hero() {
             href="/docs/changelog"
             className="group mb-7 inline-flex max-w-full items-center gap-2 rounded-full border bg-fd-card/70 py-1 pr-3 pl-1 text-xs backdrop-blur transition hover:border-fd-primary/40"
           >
-            <span className="bg-flow shrink-0 rounded-full px-2 py-0.5 font-medium text-white">New in 0.2</span>
-            <span className="truncate text-fd-muted-foreground">MCP platform, Workflow Kit &amp; GoFlow Factory</span>
+            <span className="bg-flow shrink-0 rounded-full px-2 py-0.5 font-medium text-white">New in 0.3</span>
+            <span className="truncate text-fd-muted-foreground">10 Factory modes, multi-DB stores &amp; Playbook configurator</span>
             <ArrowRight className="size-3 shrink-0 text-fd-muted-foreground transition group-hover:translate-x-0.5" />
           </Link>
           <h1 className="text-[2.7rem] leading-[1.02] font-semibold tracking-[-0.045em] text-balance sm:text-6xl lg:text-[4.4rem]">

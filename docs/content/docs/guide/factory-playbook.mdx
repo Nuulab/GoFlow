@@ -22,6 +22,12 @@ The archive is `playbooks/factory` from the GoFlow repository, rebuilt with the 
 
 Each component is an independently importable Go package with a stable seam, so you can also replace one with your own: keep the stage's exit criteria and the rest of the factory does not notice.
 
+## Choose your factory shape
+
+Select your **execution mode** (`pipeline`, `loop`, `swarm`, `foreman`), **delivery mode** (`tiered`, `pr`, `release`, `fleet`, `dark`), optional **features** (`harness`, `self-healing`, `self-improving`), and **state database** (`file`, `sqlite`, `postgres`, `mysql`, `redis`, `memory`). The configurator builds the exact `goflow factory init` command and `factory/project.json` for you.
+
+<FactoryConfigurator />
+
 ## Scaffold a factory: `goflow factory init`
 
 `goflow factory init <dir>` writes a factory project:
@@ -64,7 +70,7 @@ Each component is an independently importable Go package with a stable seam, so 
   </Tab>
 </Tabs>
 
-Other flags: `--replace <path>` adds a `replace` directive to a local GoFlow checkout, `--goflow-version` pins the require line, `--key`, `--name` and `--repo` fill `factory/project.json`, and `--force` overwrites existing files (without it, `init` refuses to touch any file that exists).
+Other flags: `--execution-mode` (`pipeline|loop|swarm|foreman`), `--delivery-mode` (`tiered|pr|release|fleet|dark`), `--features` (`harness,self-healing,self-improving,dark-ack,dark-t3,skip-review-stages`), `--db` (`file|memory|postgres|sqlite|mysql|redis`), `--replace <path>` (adds a `replace` directive to a local GoFlow checkout), `--goflow-version` (pins the require line), `--key`, `--name` and `--repo` (fill `factory/project.json`), and `--force` (overwrites existing files).
 
 Then drive the factory from the same CLI (`--url` and `--api-key`, or `GOFLOW_API_URL` and `GOFLOW_API_KEY`):
 
@@ -77,6 +83,13 @@ goflow factory mission show GF-M1
 goflow factory approvals                          # t3 reviews waiting for a person
 goflow factory approve <approval-id> --by alice -m "receipt and diff reviewed"
 goflow factory verify-receipt receipt.json --key key.json --head $(git rev-parse HEAD)
+
+# Self-healing CI triggers, Release Factory batches, Telemetry & Self-Improving optimizations
+goflow factory trigger add -p GF --name "Heal CI" --kind ci_failure --mode loop
+goflow factory release create -p GF --name "v0.3.0" --work-orders GF-1,GF-2
+goflow factory telemetry -p GF
+goflow factory optimize propose -p GF
+goflow factory debt -p GF
 ```
 
 `mission watch` follows the event stream (SSE) and stops when the mission merges, is blocked, or waits for a person. `verify-receipt` checks offline with the public key (the JSON of `GET /api/factory/v1/keys`, a PEM key, or the raw base64 key), or with a server when no key is given.
@@ -270,9 +283,9 @@ Run more than one process: durable shared state, a job queue with leases, people
 
 </StageField>
 
-<StagePackages ids="pgstore,pgqueue,identity,secrets,ca,blob">
+<StagePackages ids="pgstore,sqlstore,redisstore,pgqueue,identity,secrets,ca,blob">
 
-Without them: `factory.NewFileStore` for state, `pkg/queue` on Redis or Dragonfly, `GOFLOW_API_KEY` plus console sessions for people, environment variables for secrets, the state directory for blobs.
+Choose any persistence backend: `pgstore` (PostgreSQL on pgx/v5), `sqlstore` (SQLite, MySQL, MariaDB, PostgreSQL, CockroachDB, Turso via `database/sql`), or `redisstore` (Redis, DragonflyDB, Valkey). Without them: `factory.NewFileStore` for state, `pkg/queue` on Redis or Dragonfly, `GOFLOW_API_KEY` plus console sessions for people, environment variables for secrets, the state directory for blobs.
 
 </StagePackages>
 

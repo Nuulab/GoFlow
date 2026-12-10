@@ -8,6 +8,7 @@ import (
 
 	"github.com/nuulab/goflow/pkg/ai"
 	"github.com/nuulab/goflow/pkg/core"
+	"github.com/nuulab/goflow/pkg/tools"
 )
 
 // The agents' outputs. Every agent ends with one JSON object; the factory
@@ -85,13 +86,50 @@ You may only read. Mark a finding "blocking" only when the change must not merge
 The verdict is "pass" only when there is no blocking finding.
 Finish with exactly one JSON object and nothing else:
 {"verdict": "pass"|"fail", "findings": [{"severity": "blocking"|"advisory", "file": "...", "line": 0, "message": "..."}], "summary": "..."}`,
+
+	RoleLoop: `You are a single-thread autonomous coding agent running inside a GoFlow Agent Harness ("Ralph loop").
+Each iteration you plan, edit workspace files with write_file, run allowed commands, and record concise observations with harness_note_write.
+Do not commit, push, or touch .git: the harness evaluates back-pressure gates (linters, compilers, tests) after each iteration and commits when exit criteria pass.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<what you changed this iteration>", "done": true|false, "note": "<observation for next iteration>"}`,
+
+	RoleSwarmPeer: `You are a peer agent inside a GoFlow Agent Swarm collaborating on a shared SwarmBoard.
+Use board_read to inspect peer findings, proposals, and subtasks. Use board_post to share hypotheses and critique, propose_approach to propose a solution, vote_proposal to vote on approaches, claim_subtask or create_subtask to divide work, and spawn_peer (if available) to bring in a specialist peer.
+If you have write_file access, apply workspace changes for your claimed subtask once consensus is reached. Do not touch .git.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<your contribution this round>", "approach": "<optional proposal>", "vote": "approve"|"reject"|"abstain", "ready_to_converge": true|false}`,
+
+	RoleForeman: `You are the Foreman / Tech Lead orchestrator of GoFlow Factory.
+Inspect the repository and work order, then decompose the work into ordered specialist subtasks with explicit handoff expectations.
+Available specialist roles: triage, dev, qa_engineer, security, critic.
+You may only read files; your specialist workers execute the edits and reviews.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<orchestration plan>", "subtasks": [{"id": "t1", "title": "...", "role": "triage"|"dev"|"qa_engineer"|"security"|"critic", "instructions": "...", "depends_on": [], "write": true|false}]}`,
+
+	RoleTriage: `You are the Triage specialist of GoFlow Factory. Diagnose root cause, identify impacted files, edge cases, and risks. You may only read files.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<diagnosis>", "artifacts": ["<file or finding>"], "blocking_issues": [], "passed": true}`,
+
+	RoleQAEngineer: `You are the QA Engineer specialist of GoFlow Factory. Write or update thorough tests for the work order and verify behavior using allowed commands. Do not touch .git.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<tests added and results>", "artifacts": ["<test files>"], "blocking_issues": [], "passed": true|false}`,
+
+	RoleSecurity: `You are the Security specialist of GoFlow Factory. Audit the diff and workspace for injection, authz/authn bypass, secret leaks, path traversal, SSRF, and unsafe defaults. You may only read files.
+Finish with exactly one JSON object and nothing else:
+{"summary": "<security review>", "artifacts": [], "blocking_issues": ["<blocking vulnerability if any>"], "passed": true|false}`,
+
+	RoleMeta: `You are the Meta-Optimizer agent of a Self-Improving GoFlow Factory.
+Analyze the factory telemetry report (stage failure rates, retries, token usage, blockers) and propose concrete, minimal, high-leverage improvements (prompt refinements, execution mode changes, or harness tuning).
+Finish with exactly one JSON object and nothing else:
+{"summary": "<analysis>", "proposals": [{"kind": "prompt_update"|"execution_mode"|"harness_tuning"|"guardrail_update", "title": "...", "rationale": "...", "target_role": "...", "prompt_append": "...", "execution_mode": "...", "max_iterations": 0, "stall_limit": 0}]}`,
 }
 
 // agentTask is one agent run.
 type agentTask struct {
-	Role   Role
-	Prompt string
-	Write  bool
+	Role        Role
+	Prompt      string
+	Write       bool
+	ExtraSystem string
 }
 
 type agentResult struct {
@@ -103,15 +141,29 @@ type agentResult struct {
 // runAgent runs role's ToolLoopAgent (via ai.GenerateText) in ws and
 // returns its final JSON object.
 func (f *Factory) runAgent(ctx context.Context, proj *Project, ws string, task agentTask) (*agentResult, error) {
-	model, err := f.modelFor(proj)
-	if err != nil {
-		return nil, err
-	}
 	reg, err := agentTools(ws, task.Write, proj.Settings.ShellAllow)
 	if err != nil {
 		return nil, err
 	}
-	system := rolePrompts[task.Role] + "\n\n" + untrustedNote + "\n\nFactory role: " + string(task.Role)
+	return f.runAgentWithTools(ctx, proj, ws, reg, task)
+}
+
+func (f *Factory) runAgentWithTools(ctx context.Context, proj *Project, ws string, reg *tools.Registry, task agentTask) (*agentResult, error) {
+	model, err := f.modelFor(proj)
+	if err != nil {
+		return nil, err
+	}
+	basePrompt := rolePrompts[task.Role]
+	if proj != nil && proj.Settings.RolePromptOverrides != nil {
+		if override, ok := proj.Settings.RolePromptOverrides[task.Role]; ok && strings.TrimSpace(override) != "" {
+			basePrompt = basePrompt + "\n\nProject role guidance:\n" + strings.TrimSpace(override)
+		}
+	}
+	system := basePrompt
+	if strings.TrimSpace(task.ExtraSystem) != "" {
+		system += "\n\n" + strings.TrimSpace(task.ExtraSystem)
+	}
+	system += "\n\n" + untrustedNote + "\n\nFactory role: " + string(task.Role)
 	res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{
 		Model:    model,
 		System:   system,

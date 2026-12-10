@@ -2,7 +2,7 @@
 import { useQueries } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { Link } from 'react-router';
-import { StatusPill } from '@/components/console/status';
+import { StatusPill, TonePill } from '@/components/console/status';
 import { Tooltip } from '@/components/ui/tooltip';
 import { FACTORY, useProjects } from '@/data/factory';
 import { qk } from '@/data/keys';
@@ -57,6 +57,36 @@ export function useProjectMap() {
 export function RiskPill({ tier }: { tier?: string }) {
   if (!tier) return null;
   return <StatusPill machine="risk" value={tier} variant="pill" />;
+}
+
+const execLabels: Record<string, string> = {
+  pipeline: 'Pipeline',
+  loop: 'Loop',
+  swarm: 'Swarm',
+  foreman: 'Foreman',
+};
+
+const deliveryLabels: Record<string, string> = {
+  '': 'Tiered',
+  tiered: 'Tiered',
+  pr: 'PR Factory',
+  release: 'Release Factory',
+  fleet: 'Fleet Factory',
+  dark: 'Dark Factory',
+};
+
+export function ExecutionModePill({ mode, showDefault = false }: { mode?: string; showDefault?: boolean }) {
+  const m = (mode || 'pipeline').toLowerCase();
+  if (!showDefault && m === 'pipeline') return null;
+  const tone = m === 'swarm' ? 'info' : m === 'foreman' ? 'warn' : m === 'loop' ? 'success' : 'neutral';
+  return <TonePill tone={tone}>{execLabels[m] ?? m}</TonePill>;
+}
+
+export function DeliveryModePill({ mode, showDefault = false }: { mode?: string; showDefault?: boolean }) {
+  const d = (mode || '').toLowerCase();
+  if (!showDefault && (!d || d === 'tiered')) return null;
+  const tone = d === 'dark' ? 'danger' : d === 'fleet' ? 'warn' : d === 'release' ? 'info' : 'neutral';
+  return <TonePill tone={tone}>{deliveryLabels[d] ?? d}</TonePill>;
 }
 
 const terminal = new Set(['merged', 'succeeded', 'completed', 'done', 'released', 'failed', 'cancelled', 'blocked']);

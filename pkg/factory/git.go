@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -321,6 +322,75 @@ func worktreeFor(ctx context.Context, repo, ref string) string {
 		}
 	}
 	return ""
+}
+
+// diffStatsFrom returns files changed, lines added/deleted, and changed paths
+// between base and HEAD (or working tree when includeWorkingTree is true).
+func diffStatsFrom(ctx context.Context, ws, base string, includeWorkingTree bool) DiffStats {
+	var stats DiffStats
+	args := []string{"diff", "--numstat"}
+	if base != "" {
+		if includeWorkingTree {
+			args = append(args, base)
+		} else {
+			args = append(args, base+"..HEAD")
+		}
+	}
+	out, err := git(ctx, ws, args...)
+	if err == nil && out != "" {
+		for _, line := range strings.Split(out, "\n") {
+			parts := strings.Split(line, "\t")
+			if len(parts) < 3 {
+				continue
+			}
+			add, _ := strconv.Atoi(parts[0])
+			del, _ := strconv.Atoi(parts[1])
+			path := strings.TrimSpace(parts[2])
+			if path == "" {
+				continue
+			}
+			stats.FilesChanged++
+			stats.LinesAdded += add
+			stats.LinesDeleted += del
+			stats.ChangedPaths = append(stats.ChangedPaths, path)
+		}
+	}
+	if includeWorkingTree {
+		if untracked, uerr := git(ctx, ws, "ls-files", "--others", "--exclude-standard"); uerr == nil && untracked != "" {
+			seen := map[string]bool{}
+			for _, p := range stats.ChangedPaths {
+				seen[p] = true
+			}
+			for _, line := range strings.Split(untracked, "\n") {
+				p := strings.TrimSpace(line)
+				if p == "" || seen[p] {
+					continue
+				}
+				seen[p] = true
+				stats.FilesChanged++
+				stats.ChangedPaths = append(stats.ChangedPaths, p)
+				if raw, rerr := os.ReadFile(filepath.Join(ws, p)); rerr == nil {
+					stats.LinesAdded += bytes.Count(raw, []byte{'\n'}) + 1
+				}
+			}
+		}
+	}
+	return stats
+}
+
+// ensureBranch ensures refs/heads/<branch> exists in repo, creating it at fromRef if missing.
+func ensureBranch(ctx context.Context, repo, branch, fromRef string) (string, error) {
+	if sha, err := revParse(ctx, repo, "refs/heads/"+branch); err == nil {
+		return sha, nil
+	}
+	baseSHA, err := revParse(ctx, repo, fromRef)
+	if err != nil {
+		return "", fmt.Errorf("base ref %q not found: %w", fromRef, err)
+	}
+	if _, err := git(ctx, repo, "branch", branch, baseSHA); err != nil {
+		return "", err
+	}
+	return baseSHA, nil
 }
 
 func lastLines(s string, n int) string {

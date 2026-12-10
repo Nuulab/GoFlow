@@ -2,6 +2,33 @@
 
 All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
 
+## [0.3.0] - 2026-12-10
+
+Expands GoFlow Factory across all 10 execution and delivery models, adds multi-database persistence beyond PostgreSQL, updates the Console UI and JS SDK to match, and introduces an interactive Factory Playbook configurator in the docs.
+
+### Added
+
+#### Factory execution & delivery modes
+
+- **Execution modes** (`pkg/factory`): choose `pipeline` (default), `loop` (single-thread Agentic / Ralph / Dark Loops), `swarm` (dynamic peer-to-peer `SwarmBoard` with proposal voting, subtask claiming, and peer spawning), or `foreman` (hierarchical DAG orchestrator dispatching to `triage`, `dev`, `qa_engineer`, `security`, and `critic` specialists with structured handoffs and reassignments).
+- **Agent Harness** (`pkg/factory/harness.go`): wraps any execution mode with deterministic back-pressure checks, scratchpad tools, stall-fingerprint detection, token/duration budgets, and post-turn denied-path checks.
+- **Event-driven & Self-Healing CI loops** (`pkg/factory/triggers.go`): trigger rules for `ci_failure`, `error_log`, `security_alert`, `sentinel_alert`, and `custom` events with deduplication, cooldowns, concurrency limits, GitHub webhook conversion, and `SentinelHealer` integration.
+- **Delivery & autonomy modes** (`pkg/factory/delivery.go`, `pkg/factory/release.go`): `pr` (PR Factory), `release` (Release Factory staging batches onto `release/<key>` with single batch receipt and approval), `fleet` (Fleet Factory bounded blast-radius zero-human auto-merge), and `dark` (Dark Factory autonomous merge with Comprehension Debt ledger and audit reset).
+- **Self-Improving Factory** (`pkg/factory/self_improve.go`): project telemetry reports and read-only `meta` agent optimization proposals (`prompt_update`, `execution_mode`, `harness_tuning`, `guardrail_update`) with pre-apply snapshots and atomic rollback.
+
+#### Multi-database persistence
+
+- **Universal SQL store** (`pkg/factory/sqlstore`): stdlib `database/sql` backend supporting SQLite, Turso/libSQL, MySQL, MariaDB, TiDB, PlanetScale, PostgreSQL, and CockroachDB with automatic dialect detection and startup migrations.
+- **Redis / DragonflyDB / Valkey store** (`pkg/factory/redisstore`): low-latency multi-process factory store implementing both `factory.Store` and `factory.ExtendedStore`.
+- **PostgreSQL store** (`pkg/factory/pgstore`): migration #3 adds `triggers`, `releases`, `optimizations`, and `comprehension_debt` tables with full `factory.ExtendedStore` support.
+
+#### Playbook, CLI, JS SDK, Console UI & Docs
+
+- **Playbook & CLI (`goflow factory init`)**: new `--execution-mode`, `--delivery-mode`, `--features`, and `--db` (`file|memory|postgres|sqlite|mysql|redis`) flags, plus `trigger`, `release`, `telemetry`, `optimize`, and `debt` subcommands.
+- **JS SDK 0.3.0** (`@nuulab/goflow`): full TypeScript types and controllers for `factory.triggers`, `factory.releases`, `factory.optimizations`, `factory.telemetry()`, and Dark comprehension debt.
+- **Console UI**: project execution/delivery mode pickers, per-work-order mode overrides, project tabs for Triggers, Releases, and Optimize (telemetry, proposals, comprehension debt), and mission views for Harness reports, Swarm boards, and Foreman handoffs.
+- **Docs**: new [Factory execution & delivery modes](https://www.goflowai.dev/docs/guide/factory-modes) guide, interactive `<FactoryConfigurator />` on the Factory Playbook page, multi-database storage docs, and updated Factory REST/Go API reference.
+
 ## [0.2.0] - 2026-12-07
 
 GoFlow's first public release, and the largest so far: an MCP platform, long-term memory, end-to-end tracing with a built-in console, the Workflow Kit for end-user workflows, and the GoFlow Factory. Read the [0.2 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-2) before upgrading; the breaking changes are listed at the end of this entry.
@@ -111,6 +138,7 @@ GoFlow's first public release, and the largest so far: an MCP platform, long-ter
 
 - First release: agents with OpenAI, Anthropic, Gemini and local models; code-first durable workflows with retries, pause/resume and signals; Redis/Dragonfly job queues with priorities and a dead-letter queue; a monitoring dashboard; the developer CLI; and the JavaScript SDK.
 
+[0.3.0]: https://github.com/nuulab/goflow/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nuulab/goflow/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/nuulab/goflow/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/nuulab/goflow/compare/v0.1.0...v0.1.1

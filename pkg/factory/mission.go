@@ -390,17 +390,18 @@ func (f *Factory) actPrepare(ctx context.Context, st *workflow.State) (any, erro
 		return nil, err
 	}
 	m, p := rc.mission, rc.project
+	baseBranch := firstNonEmpty(m.TargetBranch, p.Repo.DefaultBranch)
 	var base string
 	switch p.Repo.Provider {
 	case ProviderLocal:
-		base, err = addWorktree(ctx, p.Repo.Path, m.Workspace, m.Branch, p.Repo.DefaultBranch)
+		base, err = addWorktree(ctx, p.Repo.Path, m.Workspace, m.Branch, baseBranch)
 	case ProviderGitHub:
 		token, terr := f.githubToken(ctx)
 		if terr != nil {
 			return nil, terr
 		}
 		cloneURL := strings.TrimRight(f.cfg.GitHubGitURL, "/") + "/" + p.Repo.Owner + "/" + p.Repo.Name + ".git"
-		base, err = cloneWorkspace(ctx, cloneURL, f.cfg.GitHubGitURL, token, m.Workspace, m.Branch, p.Repo.DefaultBranch)
+		base, err = cloneWorkspace(ctx, cloneURL, f.cfg.GitHubGitURL, token, m.Workspace, m.Branch, baseBranch)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("workspace: %w", err)
@@ -491,9 +492,10 @@ func firstLine(s string) string {
 	return s
 }
 
-// evaluateLocked runs the merge decision for m with its current receipt.
+// evaluateLocked runs the merge decision for m with its current receipt and delivery mode.
 func (f *Factory) evaluateLocked(ctx context.Context, m *Mission, approval *Approval) MergeVerdict {
 	p, _ := f.store.GetProject(ctx, m.ProjectID)
+	wo, _ := f.store.GetWorkOrder(ctx, m.WorkOrderID)
 	in := MergeInput{Tier: m.RiskTier, HeadSHA: m.HeadSHA, Approval: approval}
 	if p != nil {
 		in.AutoMergeTiers = p.Settings.AutoMergeTiers
@@ -504,7 +506,26 @@ func (f *Factory) evaluateLocked(ctx context.Context, m *Mission, approval *Appr
 			in.ReceiptErr = f.signer.Verify(r)
 		}
 	}
-	return DecideMerge(in)
+	dIn := DeliveryMergeInput{
+		MergeInput:    in,
+		DeliveryMode:  m.DeliveryMode,
+		DiffStats:     m.DiffStats,
+		StagingBranch: m.TargetBranch,
+	}
+	if wo != nil {
+		dIn.Labels = wo.Labels
+	}
+	if p != nil {
+		if dIn.DeliveryMode == "" {
+			dIn.DeliveryMode = p.Settings.DeliveryMode
+		}
+		dIn.Fleet = p.Settings.Fleet
+		dIn.Dark = p.Settings.Dark
+		if dIn.DeliveryMode == DeliveryDark {
+			dIn.Debt, _ = f.ext.GetComprehensionDebt(ctx, p.ID)
+		}
+	}
+	return DecideDeliveryMerge(dIn)
 }
 
 // actDecide is the merge decision after a passing attempt.
@@ -674,16 +695,18 @@ func (f *Factory) actMerge(ctx context.Context, st *workflow.State) (any, error)
 	}
 	span.SetAttr("merge_sha", mergeSHA)
 	span.End(nil)
+	targetBranch := firstNonEmpty(m.TargetBranch, rc.project.Repo.DefaultBranch)
 	merged, err := f.moveMissionTo(ctx, m.ID, MissionMerged, "", func(mm *Mission) {
 		mm.MergeSHA = mergeSHA
 		if s := mm.Stage(StageMerge); s != nil {
 			s.Status, s.FinishedAt = StagePassed, &end
-			s.Summary = strings.TrimSpace(fmt.Sprintf("merged %s into %s as %s. %s", short(mm.HeadSHA), rc.project.Repo.DefaultBranch, short(mergeSHA), mergeNote(mm)))
+			s.Summary = strings.TrimSpace(fmt.Sprintf("merged %s into %s as %s. %s", short(mm.HeadSHA), targetBranch, short(mergeSHA), mergeNote(mm)))
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
+	f.recordDarkMerge(ctx, rc.project, merged)
 	f.cleanupWorkspace(merged)
 	return mergeSHA, nil
 }
@@ -696,12 +719,15 @@ func mergeNote(m *Mission) string {
 }
 
 func (f *Factory) doMerge(ctx context.Context, p *Project, wo *WorkOrder, m *Mission) (string, error) {
+	f.mergeMu.Lock()
+	defer f.mergeMu.Unlock()
 	title := fmt.Sprintf("%s: %s", wo.Key, wo.Title)
 	msg := fmt.Sprintf("Merge %s (%s) via GoFlow Factory\n\nFactory-Work-Order: %s\nFactory-Mission: %s\nFactory-Receipt: %s\nFactory-Tier: %s",
 		m.Branch, title, wo.Key, m.Key, m.ReceiptID, m.RiskTier)
+	targetBranch := firstNonEmpty(m.TargetBranch, p.Repo.DefaultBranch)
 	switch p.Repo.Provider {
 	case ProviderLocal:
-		return mergeLocal(ctx, p.Repo.Path, p.Repo.DefaultBranch, m.Branch, m.HeadSHA, title+"\n\n"+msg)
+		return mergeLocal(ctx, p.Repo.Path, targetBranch, m.Branch, m.HeadSHA, title+"\n\n"+msg)
 	case ProviderGitHub:
 		if m.PR == nil {
 			return "", errors.New("no pull request to merge")
@@ -785,6 +811,14 @@ func stageRole(name string, m *Mission) Role {
 	case StagePlan:
 		return RoleSA
 	case StageImplement:
+		switch m.ExecutionMode {
+		case ModeLoop:
+			return RoleLoop
+		case ModeSwarm:
+			return RoleSwarmPeer
+		case ModeForeman:
+			return RoleForeman
+		}
 		if m.QAFailures > 0 {
 			return RoleFixer
 		}
@@ -837,6 +871,14 @@ func (f *Factory) stagePlan(ctx context.Context, rc *runCtx) (stageOutcome, erro
 // failed attempt.
 func (f *Factory) stageImplement(ctx context.Context, rc *runCtx) (stageOutcome, error) {
 	m := rc.mission
+	switch m.ExecutionMode {
+	case ModeLoop:
+		return f.stageAgenticLoop(ctx, rc)
+	case ModeSwarm:
+		return f.stageSwarm(ctx, rc)
+	case ModeForeman:
+		return f.stageForeman(ctx, rc)
+	}
 	role := stageRole(StageImplement, m)
 	var b strings.Builder
 	b.WriteString(missionHeader(rc.project, m, m.Workspace))
@@ -868,7 +910,12 @@ func (f *Factory) stageImplement(ctx context.Context, rc *runCtx) (stageOutcome,
 	if err != nil {
 		return stageOutcome{}, fmt.Errorf("commit: %w", err)
 	}
-	if err := f.updateMission(ctx, m.ID, func(mm *Mission) error { mm.HeadSHA = head; return nil }); err != nil {
+	diff := diffStatsFrom(ctx, m.Workspace, m.BaseSHA, false)
+	if err := f.updateMission(ctx, m.ID, func(mm *Mission) error {
+		mm.HeadSHA = head
+		mm.DiffStats = &diff
+		return nil
+	}); err != nil {
 		return stageOutcome{}, err
 	}
 	if !changed {
@@ -885,6 +932,9 @@ func (f *Factory) stageImplement(ctx context.Context, rc *runCtx) (stageOutcome,
 // criterion against the workspace (read-only tools).
 func (f *Factory) stageValidate(ctx context.Context, rc *runCtx) (stageOutcome, error) {
 	m := rc.mission
+	if m.ExecutionMode == ModeLoop && rc.project.Settings.Loop != nil && rc.project.Settings.Loop.SkipReviewStages {
+		return stageOutcome{passed: true, summary: "skipped in agentic loop mode (governed by harness back-pressure & QA gate)"}, nil
+	}
 	if len(rc.wo.AcceptanceCriteria) == 0 {
 		return stageOutcome{summary: "not_testable: the work order has no acceptance criteria", feedback: "Add acceptance criteria to the work order."}, nil
 	}
@@ -920,6 +970,9 @@ func (f *Factory) stageValidate(ctx context.Context, rc *runCtx) (stageOutcome, 
 // stageCritic: the critic reviews the diff against the coding standard.
 func (f *Factory) stageCritic(ctx context.Context, rc *runCtx) (stageOutcome, error) {
 	m := rc.mission
+	if m.ExecutionMode == ModeLoop && rc.project.Settings.Loop != nil && rc.project.Settings.Loop.SkipReviewStages {
+		return stageOutcome{passed: true, summary: "skipped in agentic loop mode (governed by harness back-pressure & QA gate)"}, nil
+	}
 	prompt := missionHeader(rc.project, m, m.Workspace) + "\n" + workOrderBlock(rc.wo) +
 		"\nReview this change (diff against the base):\n" + diffFrom(ctx, m.Workspace, m.BaseSHA, 48<<10)
 	res, err := f.runAgent(ctx, rc.project, m.Workspace, agentTask{Role: RoleCritic, Prompt: prompt})

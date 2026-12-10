@@ -70,6 +70,7 @@ type Config struct {
 type Factory struct {
 	cfg    Config
 	store  Store
+	ext    ExtendedStore
 	engine *workflow.Engine
 	signer *Signer
 	bus    *Bus
@@ -80,7 +81,11 @@ type Factory struct {
 	simGW    *gateway.Gateway
 	simModel core.LLM
 
-	mu sync.Mutex // serializes read-modify-write of records
+	mu      sync.Mutex // serializes read-modify-write of records
+	mergeMu sync.Mutex // serializes git merges onto shared target branches (main / release/*)
+
+	triggerMu   sync.Mutex
+	triggerLast map[string]time.Time
 
 	runsMu sync.Mutex
 	runs   map[string]*missionRun
@@ -148,15 +153,21 @@ func New(cfg Config) (*Factory, error) {
 	if err != nil {
 		return nil, err
 	}
+	extStore, ok := cfg.Store.(ExtendedStore)
+	if !ok {
+		extStore = newMemoryExtendedStore()
+	}
 	f := &Factory{
-		cfg:    cfg,
-		store:  cfg.Store,
-		engine: cfg.Engine,
-		signer: signer,
-		bus:    NewBus(),
-		log:    cfg.Logger.With("component", "factory"),
-		runs:   map[string]*missionRun{},
-		sim:    &SimLLM{},
+		cfg:         cfg,
+		store:       cfg.Store,
+		ext:         extStore,
+		engine:      cfg.Engine,
+		signer:      signer,
+		bus:         NewBus(),
+		log:         cfg.Logger.With("component", "factory"),
+		runs:        map[string]*missionRun{},
+		triggerLast: map[string]time.Time{},
+		sim:         &SimLLM{},
 	}
 	f.simGW, f.simModel = newSimGateway(f.sim)
 	f.gh = &GitHubClient{BaseURL: cfg.GitHubAPIURL, Token: f.githubToken}
@@ -306,11 +317,21 @@ type ProjectInput struct {
 
 // SettingsPatch changes some project settings.
 type SettingsPatch struct {
-	Checks         *[]Check    `json:"checks"`
-	AutoMergeTiers *[]RiskTier `json:"auto_merge_tiers"`
-	ShellAllow     *[]string   `json:"shell_allow"`
-	Model          *string     `json:"model"`
-	Simulated      *bool       `json:"simulated"`
+	Checks              *[]Check               `json:"checks"`
+	AutoMergeTiers      *[]RiskTier            `json:"auto_merge_tiers"`
+	ShellAllow          *[]string              `json:"shell_allow"`
+	Model               *string                `json:"model"`
+	Simulated           *bool                  `json:"simulated"`
+	ExecutionMode       *ExecutionMode         `json:"execution_mode"`
+	DeliveryMode        *DeliveryMode          `json:"delivery_mode"`
+	Harness             *HarnessConfig         `json:"harness"`
+	Loop                *LoopConfig            `json:"loop"`
+	Swarm               *SwarmConfig           `json:"swarm"`
+	Foreman             *ForemanConfig         `json:"foreman"`
+	Fleet               *FleetPolicy           `json:"fleet"`
+	Dark                *DarkPolicy            `json:"dark"`
+	SelfImprovement     *SelfImprovementConfig `json:"self_improvement"`
+	RolePromptOverrides *map[Role]string       `json:"role_prompt_overrides"`
 }
 
 // ProjectPatch changes a project. The key never changes.
@@ -393,6 +414,15 @@ func validateSettings(s *ProjectSettings) error {
 		if c == "" || strings.ContainsAny(c, `/\ `) {
 			return errorf(ErrValidation, "shell_allow entries are executable names, got %q", c)
 		}
+	}
+	if !s.ExecutionMode.Valid() {
+		return errorf(ErrValidation, "execution_mode must be pipeline, loop, swarm, or foreman, got %q", s.ExecutionMode)
+	}
+	if !s.DeliveryMode.Valid() {
+		return errorf(ErrValidation, "delivery_mode must be tiered, pr, release, fleet, or dark, got %q", s.DeliveryMode)
+	}
+	if s.Fleet != nil && s.Fleet.MaxTier != "" && !s.Fleet.MaxTier.Valid() {
+		return errorf(ErrValidation, "fleet.max_tier %q is not a tier", s.Fleet.MaxTier)
 	}
 	return nil
 }
@@ -496,6 +526,36 @@ func (f *Factory) UpdateProject(ctx context.Context, id string, patch ProjectPat
 		if sp.Simulated != nil {
 			s.Simulated = *sp.Simulated
 		}
+		if sp.ExecutionMode != nil {
+			s.ExecutionMode = *sp.ExecutionMode
+		}
+		if sp.DeliveryMode != nil {
+			s.DeliveryMode = *sp.DeliveryMode
+		}
+		if sp.Harness != nil {
+			s.Harness = sp.Harness
+		}
+		if sp.Loop != nil {
+			s.Loop = sp.Loop
+		}
+		if sp.Swarm != nil {
+			s.Swarm = sp.Swarm
+		}
+		if sp.Foreman != nil {
+			s.Foreman = sp.Foreman
+		}
+		if sp.Fleet != nil {
+			s.Fleet = sp.Fleet
+		}
+		if sp.Dark != nil {
+			s.Dark = sp.Dark
+		}
+		if sp.SelfImprovement != nil {
+			s.SelfImprovement = sp.SelfImprovement
+		}
+		if sp.RolePromptOverrides != nil {
+			s.RolePromptOverrides = *sp.RolePromptOverrides
+		}
 		if err := validateSettings(&s); err != nil {
 			return nil, err
 		}
@@ -570,6 +630,9 @@ type WorkOrderInput struct {
 	Labels             []string        `json:"labels"`
 	Status             WorkOrderStatus `json:"status"`
 	Assignee           *Assignee       `json:"assignee"`
+	ExecutionMode      ExecutionMode   `json:"execution_mode,omitempty"`
+	ReleaseID          string          `json:"release_id,omitempty"`
+	TriggerID          string          `json:"trigger_id,omitempty"`
 	CreatedBy          string          `json:"created_by"`
 }
 
@@ -650,6 +713,9 @@ func (f *Factory) CreateWorkOrder(ctx context.Context, projectID string, in Work
 	default:
 		return nil, errorf(ErrValidation, "a work order is created new, approved or ready")
 	}
+	if !in.ExecutionMode.Valid() {
+		return nil, errorf(ErrValidation, "execution_mode must be pipeline, loop, swarm, or foreman")
+	}
 	assignee, err := normalizeAssignee(in.Assignee)
 	if err != nil {
 		return nil, err
@@ -670,6 +736,7 @@ func (f *Factory) CreateWorkOrder(ctx context.Context, projectID string, in Work
 		Title: strings.TrimSpace(in.Title), Description: in.Description,
 		AcceptanceCriteria: cleanList(in.AcceptanceCriteria), RiskTier: in.RiskTier, Priority: in.Priority,
 		Labels: cleanList(in.Labels), Status: in.Status, Assignee: assignee, MissionIDs: []string{},
+		ExecutionMode: in.ExecutionMode, ReleaseID: in.ReleaseID, TriggerID: in.TriggerID,
 		CreatedBy: in.CreatedBy, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := f.store.PutWorkOrder(ctx, wo); err != nil {
@@ -836,6 +903,14 @@ func (f *Factory) ListMissions(ctx context.Context, filter MissionFilter) ([]*Mi
 // StartWorkOrder presses Plan: it creates a mission for an approved or ready
 // work order assigned to the factory and starts its workflow run.
 func (f *Factory) StartWorkOrder(ctx context.Context, workOrderID string) (*Mission, error) {
+	return f.startWorkOrderWithOptions(ctx, workOrderID, nil)
+}
+
+func (f *Factory) startWorkOrderForRelease(ctx context.Context, workOrderID string, rel *Release) (*Mission, error) {
+	return f.startWorkOrderWithOptions(ctx, workOrderID, rel)
+}
+
+func (f *Factory) startWorkOrderWithOptions(ctx context.Context, workOrderID string, rel *Release) (*Mission, error) {
 	if f.isClosed() {
 		return nil, errorf(ErrConflict, "the factory is shut down")
 	}
@@ -873,12 +948,29 @@ func (f *Factory) StartWorkOrder(ctx context.Context, workOrderID string) (*Miss
 	}
 	now := f.now()
 	n := len(wo.MissionIDs) + 1
+	execMode := p.Settings.ExecutionMode.Effective()
+	if wo.ExecutionMode != "" {
+		execMode = wo.ExecutionMode
+	}
+	deliveryMode := p.Settings.DeliveryMode
+	releaseID := wo.ReleaseID
+	targetBranch := ""
+	if rel != nil {
+		deliveryMode = DeliveryRelease
+		releaseID = rel.ID
+		targetBranch = rel.Branch
+	}
 	m := &Mission{
 		ID: newID(), Key: fmt.Sprintf("%s-M%d", p.Key, seq), ProjectID: p.ID, WorkOrderID: wo.ID,
 		Status: MissionDraft, RiskTier: wo.RiskTier, Attempt: 1,
-		Branch:    fmt.Sprintf("factory/%s-%d", wo.Key, n),
-		Stages:    newStages(),
-		CreatedAt: now, UpdatedAt: now,
+		Branch:        fmt.Sprintf("factory/%s-%d", wo.Key, n),
+		Stages:        newStages(),
+		ExecutionMode: execMode,
+		DeliveryMode:  deliveryMode,
+		ReleaseID:     releaseID,
+		TriggerID:     wo.TriggerID,
+		TargetBranch:  targetBranch,
+		CreatedAt:     now, UpdatedAt: now,
 	}
 	m.Workspace = filepath.Join(f.cfg.WorkspaceRoot, p.Key, strings.ToLower(m.Key))
 	wo.MissionIDs = append(wo.MissionIDs, m.ID)
@@ -895,7 +987,20 @@ func (f *Factory) StartWorkOrder(ctx context.Context, workOrderID string) (*Miss
 	f.emit(EventWorkOrderUpdated, wo.ProjectID, wo.ID, m.ID, wo)
 	f.mu.Unlock()
 
-	if err := f.launch(m.ID, wfMission, map[string]any{"mission_id": m.ID}); err != nil {
+	input := map[string]any{"mission_id": m.ID}
+	// Swarm and Foreman plan dynamically inside their own orchestration stage;
+	// mark the separate SA plan stage skipped so execution jumps straight in.
+	if execMode == ModeSwarm || execMode == ModeForeman {
+		input[kSkipPlan] = true
+		_ = f.updateMission(ctx, m.ID, func(mm *Mission) error {
+			if s := mm.Stage(StagePlan); s != nil {
+				s.Status = StageSkipped
+				s.Summary = fmt.Sprintf("handled internally by %s execution mode", execMode)
+			}
+			return nil
+		})
+	}
+	if err := f.launch(m.ID, wfMission, input); err != nil {
 		_, _ = f.blockMission(ctx, m.ID, "stage_error: could not start the mission workflow: "+err.Error())
 		return nil, err
 	}
