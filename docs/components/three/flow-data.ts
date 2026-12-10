@@ -5,7 +5,393 @@
  * which also uses it for the 2D fallback.
  */
 
-export type ModeId = 'queue' | 'workflow' | 'mcp' | 'trace';
+export type ModeId = 'queue' | 'workflow' | 'mcp' | 'trace' | 'factory';
+
+export type FactoryExecId = 'pipeline' | 'loop' | 'swarm' | 'foreman' | 'self_healing';
+export type FactoryDeliveryId = 'tiered' | 'pr' | 'release' | 'fleet' | 'dark';
+
+export interface FactoryOption<T extends string> {
+  id: T;
+  label: string;
+  short: string;
+  blurb: string;
+}
+
+export const FACTORY_EXECS: FactoryOption<FactoryExecId>[] = [
+  {
+    id: 'pipeline',
+    label: 'Pipeline',
+    short: 'plan → build → validate → critic',
+    blurb: 'Structured stage pipeline with separate SA planner, dev/fixer builder, independent validator, and critic.',
+  },
+  {
+    id: 'loop',
+    label: 'Agentic Loop',
+    short: 'Ralph / dark loop + harness',
+    blurb: 'Single-thread continuous plan → act → observe loop wrapped in an Agent Harness with back-pressure checks and stall detection.',
+  },
+  {
+    id: 'swarm',
+    label: 'Agent Swarm',
+    short: 'peer SwarmBoard + voting',
+    blurb: 'Decentralized peers share a SwarmBoard, run read-only research in parallel, debate proposals, vote, and spawn specialists.',
+  },
+  {
+    id: 'foreman',
+    label: 'Foreman DAG',
+    short: 'tech lead → specialists',
+    blurb: 'A central Foreman decomposes the spec into a subtask DAG and routes handoffs to triage, dev, QA, security, and critic workers.',
+  },
+  {
+    id: 'self_healing',
+    label: 'Self-Healing CI',
+    short: 'CI / Sentinel → auto-fix',
+    blurb: 'Inbound CI failures, error logs, or Sentinel alerts deduplicate through trigger rules and spin up autonomous repair loops.',
+  },
+];
+
+export const FACTORY_DELIVERIES: FactoryOption<FactoryDeliveryId>[] = [
+  {
+    id: 'tiered',
+    label: 'Tiered',
+    short: 't0–t2 auto · t3 human',
+    blurb: 'Auto-merges t0–t2 on a verified Ed25519 receipt; t3 work stops for one person to approve.',
+  },
+  {
+    id: 'pr',
+    label: 'PR Factory',
+    short: 'human review per PR',
+    blurb: 'Runs missions in parallel with signed QA receipts, but always pauses on human review before merging any PR.',
+  },
+  {
+    id: 'release',
+    label: 'Release Factory',
+    short: 'batched release/<key>',
+    blurb: 'Assembles multiple missions onto a release/<key> staging branch, signs one batch receipt, and promotes on one approval.',
+  },
+  {
+    id: 'fleet',
+    label: 'Fleet Factory',
+    short: 'bounded blast-radius auto',
+    blurb: 'Zero-human merge strictly within FleetPolicy label, path, and diff-size guardrails; out-of-scope work defers to review.',
+  },
+  {
+    id: 'dark',
+    label: 'Dark Factory',
+    short: 'autonomous + debt ledger',
+    blurb: 'Ships verified passing receipts straight to main while recording unreviewed lines in the Comprehension Debt ledger.',
+  },
+];
+
+const FACTORY_NODE_CONFIGS: Record<
+  FactoryExecId,
+  {
+    intake: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    lead: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    workerA: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    workerB: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    workerC: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+  }
+> = {
+  pipeline: {
+    intake: {
+      label: 'work order',
+      title: 'Work order',
+      body: 'A scoped task (keyed like GF-12) with acceptance criteria, risk tier (t0–t3) and labels.',
+      href: '/docs/guide/factory',
+    },
+    lead: {
+      label: 'plan · SA',
+      title: 'Solution architect (read-only)',
+      body: 'Reads the repository and emits a structured plan of steps and files before any edit starts.',
+      href: '/docs/guide/factory',
+    },
+    workerA: {
+      label: 'implement',
+      title: 'Dev / Fixer agent',
+      body: 'Edits code inside an isolated git worktree; later attempts switch to the Fixer role with failure findings.',
+      href: '/docs/guide/factory',
+    },
+    workerB: {
+      label: 'validate',
+      title: 'Acceptance validator',
+      body: 'Independently checks every acceptance criterion against the diff and workspace files.',
+      href: '/docs/guide/factory',
+    },
+    workerC: {
+      label: 'critic',
+      title: 'Code-standard critic',
+      body: 'Reviews code quality, edge cases and policy rules; blocking findings loop back to the Fixer.',
+      href: '/docs/guide/factory',
+    },
+  },
+  loop: {
+    intake: {
+      label: 'work order',
+      title: 'Work order (loop mode)',
+      body: 'Dispatched with execution_mode: "loop" for continuous single-thread iteration.',
+      href: '/docs/guide/factory-modes',
+    },
+    lead: {
+      label: 'agent harness',
+      title: 'Deterministic Agent Harness',
+      body: 'Wraps the loop with token/duration budgets, scratchpad tools, denied paths and stall detection.',
+      href: '/docs/guide/factory-modes#agent-harness-cross-cutting-wrapper',
+    },
+    workerA: {
+      label: 'loop turn',
+      title: 'Ralph / dark loop agent',
+      body: 'Runs a continuous plan → act → observe cycle in the worktree until exit criteria pass.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerB: {
+      label: 'back-pressure',
+      title: 'Back-pressure checks',
+      body: 'Runs deterministic project tests after each turn and feeds failing output directly back into the loop.',
+      href: '/docs/guide/factory-modes#agent-harness-cross-cutting-wrapper',
+    },
+    workerC: {
+      label: 'stall guard',
+      title: 'Stall & path guard',
+      body: 'Hashes failure fingerprints to halt repeated stalls early and blocks writes to denied paths.',
+      href: '/docs/guide/factory-modes#agent-harness-cross-cutting-wrapper',
+    },
+  },
+  swarm: {
+    intake: {
+      label: 'work order',
+      title: 'Work order (swarm mode)',
+      body: 'Dispatched with execution_mode: "swarm" for decentralized peer-to-peer problem solving.',
+      href: '/docs/guide/factory-modes',
+    },
+    lead: {
+      label: 'SwarmBoard',
+      title: 'Shared SwarmBoard',
+      body: 'Thread-safe board for peer messages, approach proposals, votes, subtasks and dynamic spawn_peer calls.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerA: {
+      label: 'explorer',
+      title: 'Explorer peer (parallel)',
+      body: 'Maps the codebase concurrently with other read-only peers and posts findings to the SwarmBoard.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerB: {
+      label: 'architect',
+      title: 'Architect peer (parallel)',
+      body: 'Proposes approaches, critiques trade-offs and votes until consensus_threshold is reached.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerC: {
+      label: 'implementer',
+      title: 'Implementer peer (serialized)',
+      body: 'Claims subtasks and applies the winning proposal to the git workspace without conflicting writes.',
+      href: '/docs/guide/factory-modes',
+    },
+  },
+  foreman: {
+    intake: {
+      label: 'work order',
+      title: 'Work order (foreman mode)',
+      body: 'Dispatched with execution_mode: "foreman" for hierarchical specialist orchestration.',
+      href: '/docs/guide/factory-modes',
+    },
+    lead: {
+      label: 'Foreman DAG',
+      title: 'Foreman / Tech Lead',
+      body: 'Decomposes the work order into a dependency DAG of subtasks and coordinates specialist handoffs.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerA: {
+      label: 'triage',
+      title: 'Triage specialist',
+      body: 'Scopes affected packages, reproduces issues and hands structured findings to downstream workers.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerB: {
+      label: 'dev + qa',
+      title: 'Coder & QA specialists',
+      body: 'Builds the fix and writes targeted tests; re-dispatched automatically on blocking reviews.',
+      href: '/docs/guide/factory-modes',
+    },
+    workerC: {
+      label: 'security',
+      title: 'Security & critic review',
+      body: 'Audits diffs for unsafe patterns and passes structured ForemanHandoff results before the QA gate.',
+      href: '/docs/guide/factory-modes',
+    },
+  },
+  self_healing: {
+    intake: {
+      label: 'CI failure',
+      title: 'Inbound system event',
+      body: 'CI build failure, error log spike, security alert or goflow-sentinel watchdog incident.',
+      href: '/docs/guide/factory-modes#event-driven--self-healing-ci-loops',
+    },
+    lead: {
+      label: 'dedup trigger',
+      title: 'Trigger rule & cooldown',
+      body: 'Matches branch and severity filters, deduplicates failure fingerprints, enforces concurrency caps and creates a work order.',
+      href: '/docs/guide/factory-modes#event-driven--self-healing-ci-loops',
+    },
+    workerA: {
+      label: 'loop fixer',
+      title: 'Autonomous repair loop',
+      body: 'Inspects failure logs and stack traces in a fresh worktree and iterates on a minimal fix.',
+      href: '/docs/guide/factory-modes#event-driven--self-healing-ci-loops',
+    },
+    workerB: {
+      label: 'harness check',
+      title: 'Back-pressure test suite',
+      body: 'Re-runs the failing build/test commands locally until the exact failure is resolved.',
+      href: '/docs/guide/factory-modes#agent-harness-cross-cutting-wrapper',
+    },
+    workerC: {
+      label: 'diff guard',
+      title: 'Scope & path guard',
+      body: 'Ensures the self-healing patch stays bounded and never touches denied paths or secrets.',
+      href: '/docs/guide/factory-modes#agent-harness-cross-cutting-wrapper',
+    },
+  },
+};
+
+const FACTORY_DELIVERY_NODES: Record<
+  FactoryDeliveryId,
+  {
+    gate: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    ship: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+    meta: Pick<NodeInfo, 'label' | 'title' | 'body' | 'href'>;
+  }
+> = {
+  tiered: {
+    gate: {
+      label: 'merge policy',
+      title: 'Tiered merge decision',
+      body: 'Pure decision function: t0–t2 auto-merge on a verified passing receipt; t3 waits for one human approval.',
+      href: '/docs/guide/factory#risk-tiers',
+    },
+    ship: {
+      label: 'main branch',
+      title: 'Default branch',
+      body: 'Compare-and-swap merge at the exact receipt head_sha; never force-merges if the head moved.',
+      href: '/docs/guide/factory',
+    },
+    meta: {
+      label: 'telemetry',
+      title: 'Self-Improving telemetry',
+      body: 'Tracks merge/failure rates and runs a read-only meta-agent to propose rollbackable prompt & harness tunings.',
+      href: '/docs/guide/factory-modes#self-improving-factory',
+    },
+  },
+  pr: {
+    gate: {
+      label: 'PR review',
+      title: 'PR Factory human gate',
+      body: 'Opens/updates a PR with the signed QA receipt and requires human approval on every PR regardless of tier.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    ship: {
+      label: 'merged PR',
+      title: 'Default branch (after approval)',
+      body: 'Merges only after a named person approves the exact receipt head commit.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    meta: {
+      label: 'telemetry',
+      title: 'Self-Improving telemetry',
+      body: 'Analyzes PR turnaround, QA retries and reviewer rejections to propose prompt improvements.',
+      href: '/docs/guide/factory-modes#self-improving-factory',
+    },
+  },
+  release: {
+    gate: {
+      label: 'release/<key>',
+      title: 'Release staging branch',
+      body: 'Assembles multiple missions onto release/<key>, verifies them together with one batch receipt and waits for one approval.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    ship: {
+      label: 'promote main',
+      title: 'Promoted release',
+      body: 'One human approval promotes the entire verified release batch onto the default branch.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    meta: {
+      label: 'telemetry',
+      title: 'Release & stage telemetry',
+      body: 'Records batch assembly metrics and feeds stage bottlenecks to the Self-Improving meta-agent.',
+      href: '/docs/guide/factory-modes#self-improving-factory',
+    },
+  },
+  fleet: {
+    gate: {
+      label: 'FleetPolicy',
+      title: 'Fleet blast-radius policy',
+      body: 'Auto-merges only when labels, allowed/denied paths, file/line limits and max_tier all pass; otherwise defers to human review.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    ship: {
+      label: 'auto-merged',
+      title: 'Zero-human Fleet merge',
+      body: 'Ships bounded upgrades, migrations and refactors directly to main on a passing signed receipt.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    meta: {
+      label: 'telemetry',
+      title: 'Fleet telemetry & tuning',
+      body: 'Monitors fleet merge rate and proposes tighter guardrails or harness tuning with rollback snapshots.',
+      href: '/docs/guide/factory-modes#self-improving-factory',
+    },
+  },
+  dark: {
+    gate: {
+      label: 'dark policy',
+      title: 'Dark Factory gate',
+      body: 'Requires explicit acknowledge_risk; ships passing receipts straight to main unless Comprehension Debt hits the pause threshold.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    ship: {
+      label: 'main · live',
+      title: 'Autonomous Dark merge',
+      body: 'Zero-human spec-to-main shipping backed by deterministic checks and an Ed25519 receipt.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+    meta: {
+      label: 'debt ledger',
+      title: 'Comprehension Debt + Meta',
+      body: 'Counts unreviewed merges/lines/files and emits dark.comprehension_debt_warning until a human audits and resets.',
+      href: '/docs/guide/factory-modes#delivery-modes-in-detail',
+    },
+  },
+};
+
+export function getFactoryNodes(exec: FactoryExecId, delivery: FactoryDeliveryId): NodeInfo[] {
+  const e = FACTORY_NODE_CONFIGS[exec];
+  const d = FACTORY_DELIVERY_NODES[delivery];
+  return [
+    { id: 'intake', ...e.intake },
+    { id: 'lead', ...e.lead },
+    { id: 'workerA', ...e.workerA },
+    { id: 'workerB', ...e.workerB },
+    { id: 'workerC', ...e.workerC },
+    {
+      id: 'qa',
+      label: 'QA · Ed25519',
+      title: 'QA gate & signed receipt',
+      body: 'Runs deterministic project checks on a clean worktree at the exact head_sha and signs an Ed25519 receipt.',
+      href: '/docs/guide/factory#receipts-and-verification',
+    },
+    { id: 'gate', ...d.gate },
+    { id: 'ship', ...d.ship },
+    { id: 'meta', ...d.meta },
+  ];
+}
+
+export function getFactoryBlurb(exec: FactoryExecId, delivery: FactoryDeliveryId): string {
+  const e = FACTORY_EXECS.find((x) => x.id === exec)!;
+  const d = FACTORY_DELIVERIES.find((x) => x.id === delivery)!;
+  return `${e.blurb} ${d.blurb}`;
+}
 
 export interface NodeInfo {
   id: string;
@@ -164,6 +550,24 @@ export const MODES: ModeInfo[] = [
       { id: 'mail', label: 'smtp send', title: 'Worker span', body: 'Spans persist to JSONL and export over OTLP/HTTP.', href: '/docs/guide/console' },
     ],
     columns: [['http'], ['wf'], ['agent', 'wait', 'job'], ['llm1', 'llm2', 'tool', 'mail']],
+  },
+  {
+    id: 'factory',
+    tab: 'Factory',
+    title: 'Software factory: 10 execution & delivery modes',
+    blurb:
+      'Pick any execution model (Pipeline, Agentic Loop, Swarm, Foreman DAG or Self-Healing CI) and delivery policy (Tiered, PR, Release, Fleet or Dark), then run a mission to watch signed QA receipts and merge decisions in action.',
+    href: '/docs/guide/factory-modes',
+    hrefLabel: 'Factory modes & playbook',
+    actions: [
+      { id: 'run', label: 'Run mission', fallback: ['mission started in isolated worktree', 'agents converged and ran QA checks', 'Ed25519 receipt signed at head_sha', 'delivery policy evaluated'] },
+      { id: 'qa_fail', label: 'Simulate QA fail', fallback: ['attempt 1: QA check failed', 'Fixer / harness retried with failure output', 'attempt 2: all checks passed, signed receipt issued'] },
+      { id: 'approve', label: 'Approve', fallback: ['human approved exact receipt head_sha', 'merged to default branch'] },
+      { id: 'reject', label: 'Reject', fallback: ['changes requested by human reviewer', 'mission returned to Fixer with review notes'] },
+      { id: 'improve', label: 'Self-improve', fallback: ['telemetry analyzed across completed missions', 'meta-agent proposed harness/prompt tuning with rollback snapshot'] },
+    ],
+    nodes: getFactoryNodes('pipeline', 'tiered'),
+    columns: [['intake'], ['lead'], ['workerA', 'workerB', 'workerC'], ['qa'], ['gate', 'meta'], ['ship']],
   },
 ];
 
