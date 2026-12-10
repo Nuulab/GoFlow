@@ -2,7 +2,7 @@ import { llms, loader } from 'fumadocs-core/source';
 import { lucideIconsPlugin } from 'fumadocs-core/source/lucide-icons';
 import { metaSchema, pageSchema } from 'fumadocs-core/source/schema';
 import { defineDocs } from 'fumadocs-mdx/macro';
-import { docsRoute } from './shared';
+import { docsRoute, siteUrl } from './shared';
 
 // `._*` excludes macOS AppleDouble files, which appear on exFAT and network volumes.
 const docs = defineDocs({
@@ -22,7 +22,10 @@ export const source = loader({
 });
 
 export const docsLlms = llms(source, {
-  renderPage: async (page) => `# ${page.data.title} (${page.url})
+  renderPage: async (page) => `# ${page.data.title}
 
+URL: ${siteUrl}${page.url}
+Markdown: ${siteUrl}${page.url}.md
+${page.data.description ? `Summary: ${page.data.description}\n` : ''}
 ${await page.data.getText('processed')}`,
 });

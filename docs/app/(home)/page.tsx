@@ -23,12 +23,14 @@ import { IntegrationStrip, NuulabLogo } from '@/components/home/brand';
 import { CopyCommand } from '@/components/home/copy-command';
 import { HeroStage } from '@/components/home/hero-stage';
 import { SystemExplorer } from '@/components/home/system-explorer';
+import { HOME_FAQS, HomeJsonLd } from '@/components/seo/json-ld';
 import { cn } from '@/lib/cn';
 import { githubUrl } from '@/lib/shared';
 
 export default function HomePage() {
   return (
     <main className="relative flex flex-1 flex-col overflow-x-clip">
+      <HomeJsonLd />
       <Hero />
       <Integrations />
       <SystemExplorer />
@@ -36,6 +38,7 @@ export default function HomePage() {
       <CodeSection />
       <Comparison />
       <PlaygroundSection />
+      <FaqSection />
       <ClosingCta />
       <Footer />
     </main>
@@ -418,6 +421,28 @@ function PlaygroundSection() {
   );
 }
 
+function FaqSection() {
+  return (
+    <section id="faq" aria-label="Frequently asked questions" className="px-6 pb-24">
+      <div className="mx-auto max-w-4xl">
+        <SectionHeading
+          eyebrow="FAQ"
+          title="Common questions about GoFlow"
+          body="Direct answers on GoFlow's architecture, GoFlow Factory modes, supported databases, MCP, and frontend SDKs."
+        />
+        <dl className="mt-10 grid gap-4 sm:grid-cols-2">
+          {HOME_FAQS.map((item) => (
+            <div key={item.question} className="rounded-2xl border bg-fd-card/70 p-5">
+              <dt className="text-sm font-semibold text-fd-foreground">{item.question}</dt>
+              <dd className="mt-2 text-sm leading-relaxed text-fd-muted-foreground">{item.answer}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
+  );
+}
+
 function ClosingCta() {
   return (
     <section className="px-6 pb-24">
@@ -476,10 +501,12 @@ function Footer() {
         <FooterColumn
           title="Platform"
           links={[
+            ['GoFlow Factory', '/docs/guide/factory'],
+            ['Factory Modes', '/docs/guide/factory-modes'],
             ['MCP', '/docs/guide/mcp'],
-            ['AI Gateway', '/docs/guide/gateway'],
-            ['Workflows', '/docs/guide/workflows'],
             ['llms.txt', '/llms.txt'],
+            ['llms-full.txt', '/llms-full.txt'],
+            ['Sitemap', '/sitemap.xml'],
           ]}
         />
         <FooterColumn
