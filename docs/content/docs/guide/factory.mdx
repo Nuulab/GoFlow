@@ -6,6 +6,12 @@ icon: Factory
 
 GoFlow Factory (`pkg/factory`) is a software factory: you write a **work order** with acceptance criteria and a risk tier, press start, and a **mission** of agents plans the change, builds it on its own branch, has it checked by an independent validator and a critic, runs your project's checks at the exact head commit, signs a **QA receipt**, and merges it, by itself for low-risk work, or after one person's review for `t3` work.
 
+<Cards>
+  <Card title="10 Execution & Delivery Modes" description="Run Pipeline, Agentic Loops, Agent Swarms, or Foreman DAGs under PR, Release, Fleet, or Dark Factory delivery — plus Agent Harnesses, Self-Healing CI, and Self-Improving Telemetry." href="/docs/guide/factory-modes" />
+  <Card title="Interactive Factory Playbook" description="Pick your execution mode, delivery mode, features, and database backend to generate a ready-to-run goflow factory init scaffold." href="/docs/guide/factory-playbook" />
+  <Card title="Multi-Database Persistence" description="Zero-setup File or Memory stores, native PostgreSQL (pgstore), universal SQL (SQLite, MySQL, MariaDB, CockroachDB, Turso), and Redis / DragonflyDB / Valkey." href="/docs/guide/factory-integrations#multi-database-storage" />
+</Cards>
+
 ## Concepts
 
 | Term | What it is |

@@ -1,6 +1,6 @@
 // A project: its work orders as a board by status or as a list, with the
 // new work order sheet and the work order sheet.
-import { List, Plus, Rocket, SquareKanban, Trash2 } from 'lucide-react';
+import { List, Package, Plus, Rocket, Sparkles, SquareKanban, Trash2, Zap } from 'lucide-react';
 import * as React from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
@@ -23,7 +23,8 @@ import { count } from '@/lib/format';
 import { pushRecent } from '@/lib/recents';
 import { statusOf, statusOrder } from '@/status/status-map';
 import type { Project, WorkOrder } from '@/types/api';
-import { factoryUnavailable, ProjectTile, RiskPill } from './common';
+import { DeliveryModePill, ExecutionModePill, factoryUnavailable, ProjectTile, RiskPill } from './common';
+import { ReleasesPanel, TelemetryAndOptimizePanel, TriggersPanel } from './project-ops-panels';
 import { NewWorkOrderSheet, WorkOrderSheet } from './work-order-sheet';
 
 function WorkOrderCard({ wo, onOpen }: { wo: WorkOrder; onOpen: () => void }) {
@@ -113,7 +114,8 @@ function WorkOrderList({ items, onOpen }: { items: WorkOrder[]; onOpen: (wo: Wor
 
 function ProjectView({ project }: { project: Project }) {
   const [params, setParams] = useSearchParams();
-  const view = params.get('view') === 'list' ? 'list' : 'board';
+  const rawView = params.get('view');
+  const view = rawView === 'list' || rawView === 'triggers' || rawView === 'releases' || rawView === 'optimize' ? rawView : 'board';
   const openWo = params.get('wo');
   const [q, setQ] = React.useState('');
   const [newOpen, setNewOpen] = React.useState(false);
@@ -148,6 +150,8 @@ function ProjectView({ project }: { project: Project }) {
           <>
             <ProjectTile project={project} />
             {project.repo ? <span className="font-mono text-xs text-muted-foreground">{`${project.repo.provider}:${project.repo.owner}/${project.repo.name}`}</span> : null}
+            <ExecutionModePill mode={project.settings?.execution_mode} showDefault />
+            <DeliveryModePill mode={project.settings?.delivery_mode} showDefault />
             {project.settings?.simulated ? <TonePill tone="neutral">Simulated</TonePill> : null}
             {project.settings?.checks?.length ? <span className="text-xs text-muted-foreground">{project.settings.checks.length} checks</span> : <span className="text-xs text-warn-text">No checks configured</span>}
           </>
@@ -172,47 +176,62 @@ function ProjectView({ project }: { project: Project }) {
             <Segmented
               label="View"
               value={view}
-              onValueChange={(v) => setParam('view', v === 'list' ? 'list' : null)}
+              onValueChange={(v) => setParam('view', v === 'board' ? null : v)}
               items={[
                 { value: 'board', label: 'Board', icon: <SquareKanban /> },
                 { value: 'list', label: 'List', icon: <List /> },
+                { value: 'triggers', label: 'Triggers', icon: <Zap /> },
+                { value: 'releases', label: 'Releases', icon: <Package /> },
+                { value: 'optimize', label: 'Optimize', icon: <Sparkles /> },
               ]}
             />
-            <Input data-page-search aria-label="Search work orders by key or title" placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} className="h-7 w-48" />
-            {wos.data ? <span className="text-xs text-muted-foreground">{count(all.length)} work orders</span> : null}
+            {view === 'board' || view === 'list' ? (
+              <>
+                <Input data-page-search aria-label="Search work orders by key or title" placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} className="h-7 w-48" />
+                {wos.data ? <span className="text-xs text-muted-foreground">{count(all.length)} work orders</span> : null}
+              </>
+            ) : null}
           </>
         }
       />
-      <div className={cn('flex min-h-0 flex-1 flex-col', view === 'list' && 'overflow-auto')}>
-        <QueryState query={wos} what="work orders" unavailable={factoryUnavailable}>
-          {() =>
-            all.length === 0 ? (
-              <EmptyState
-                icon={SquareKanban}
-                action={
-                  <Button onClick={() => setNewOpen(true)}>
-                    <Plus /> New work order
-                  </Button>
-                }
-              >
-                No work orders in {project.key}. Write one, then start a mission on it.
-              </EmptyState>
-            ) : view === 'board' ? (
-              <Board
-                machine="work_order"
-                columns={['new', 'approved', 'ready', 'in_mission', 'in_review', 'done', 'blocked']}
-                items={shown}
-                label={`${project.key} work orders by status`}
-                statusOf={(w) => w.status}
-                keyOf={(w) => w.id}
-                emptyHint={(l) => `No work orders in ${l}`}
-                renderCard={(w) => <WorkOrderCard wo={w} onOpen={() => setParam('wo', w.id)} />}
-              />
-            ) : (
-              <WorkOrderList items={shown} onOpen={(w) => setParam('wo', w.id)} />
-            )
-          }
-        </QueryState>
+      <div className={cn('flex min-h-0 flex-1 flex-col', view !== 'board' && 'overflow-auto')}>
+        {view === 'triggers' ? (
+          <TriggersPanel project={project} />
+        ) : view === 'releases' ? (
+          <ReleasesPanel project={project} workOrders={all} />
+        ) : view === 'optimize' ? (
+          <TelemetryAndOptimizePanel project={project} />
+        ) : (
+          <QueryState query={wos} what="work orders" unavailable={factoryUnavailable}>
+            {() =>
+              all.length === 0 ? (
+                <EmptyState
+                  icon={SquareKanban}
+                  action={
+                    <Button onClick={() => setNewOpen(true)}>
+                      <Plus /> New work order
+                    </Button>
+                  }
+                >
+                  No work orders in {project.key}. Write one, then start a mission on it.
+                </EmptyState>
+              ) : view === 'board' ? (
+                <Board
+                  machine="work_order"
+                  columns={['new', 'approved', 'ready', 'in_mission', 'in_review', 'done', 'blocked']}
+                  items={shown}
+                  label={`${project.key} work orders by status`}
+                  statusOf={(w) => w.status}
+                  keyOf={(w) => w.id}
+                  emptyHint={(l) => `No work orders in ${l}`}
+                  renderCard={(w) => <WorkOrderCard wo={w} onOpen={() => setParam('wo', w.id)} />}
+                />
+              ) : (
+                <WorkOrderList items={shown} onOpen={(w) => setParam('wo', w.id)} />
+              )
+            }
+          </QueryState>
+        )}
       </div>
       <WorkOrderSheet workOrder={selected} onClose={() => setParam('wo', null)} />
       <NewWorkOrderSheet open={newOpen} onOpenChange={setNewOpen} projectId={project.id} />

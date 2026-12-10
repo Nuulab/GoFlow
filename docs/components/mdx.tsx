@@ -8,6 +8,7 @@ import { TypeTable } from 'fumadocs-ui/components/type-table';
 import type { MDXComponents } from 'mdx/types';
 import { Badge, Feature, FeatureGrid, PlaygroundGrid } from './mdx/blocks';
 import { Mermaid } from './mdx/mermaid';
+import { FactoryConfigurator } from './playbook/configurator';
 import { PlaybookProgress, PlaybookStage, StageField, StagePackages } from './playbook/stage';
 import { AgentBuilder } from './playground/agent-builder';
 import { ApiExplorer, ApiPlayground } from './playground/api-playground';
@@ -47,6 +48,7 @@ export function getMDXComponents(components?: MDXComponents) {
     SdkPlayground,
     CronPlayground,
     WorkflowKitPlayground,
+    FactoryConfigurator,
     PlaybookProgress,
     PlaybookStage,
     StageField,

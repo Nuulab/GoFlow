@@ -431,6 +431,61 @@ describe('client.factory', () => {
     const it = client.factory.events();
     await expect(it.next()).rejects.toMatchObject({ status: 401, message: 'unauthorized' });
   });
+
+  it('triggers CRUD and self-healing event ingest', async () => {
+    const { client, call } = setup({ triggers: [{ id: 'tr1' }], id: 'tr1', matched: true });
+    expect(await client.factory.triggers.list('p1')).toEqual([{ id: 'tr1' }]);
+    await client.factory.triggers.create('p1', { name: 'CI Heal', kind: 'ci_failure', execution_mode: 'loop' });
+    await client.factory.triggers.delete('tr/1');
+    const res = await client.factory.triggers.ingest('p1', { kind: 'ci_failure', title: 'Unit tests failed', branch: 'main' });
+    expect(res.matched).toBe(true);
+    expect([call(0).method, call(0).path]).toEqual(['GET', `${F}/projects/p1/triggers`]);
+    expect([call(1).method, call(1).path, call(1).body.execution_mode]).toEqual(['POST', `${F}/projects/p1/triggers`, 'loop']);
+    expect([call(2).method, call(2).rawPath]).toEqual(['DELETE', `${F}/triggers/tr%2F1`]);
+    expect([call(3).method, call(3).path, call(3).body.kind]).toEqual(['POST', `${F}/projects/p1/events/ingest`, 'ci_failure']);
+  });
+
+  it('releases lifecycle (Release Factory)', async () => {
+    const { client, call } = setup({ releases: [{ id: 'rel1' }], id: 'rel1', status: 'promoted' });
+    expect(await client.factory.releases.list('p1')).toEqual([{ id: 'rel1' }]);
+    await client.factory.releases.create('p1', { name: 'v1.2', work_order_ids: ['wo1', 'wo2'] });
+    await client.factory.releases.get('rel1');
+    await client.factory.releases.start('rel1');
+    await client.factory.releases.assemble('rel1');
+    await client.factory.releases.approve('rel1', { decided_by: 'alice', comment: 'ship it' });
+    await client.factory.releases.reject('rel1', { decided_by: 'bob', comment: 'hold' });
+    expect([call(0).method, call(0).path]).toEqual(['GET', `${F}/projects/p1/releases`]);
+    expect([call(1).method, call(1).path, call(1).body.work_order_ids]).toEqual(['POST', `${F}/projects/p1/releases`, ['wo1', 'wo2']]);
+    expect([call(2).method, call(2).path]).toEqual(['GET', `${F}/releases/rel1`]);
+    expect([call(3).method, call(3).path]).toEqual(['POST', `${F}/releases/rel1/start`]);
+    expect([call(4).method, call(4).path]).toEqual(['POST', `${F}/releases/rel1/assemble`]);
+    expect([call(5).method, call(5).path, call(5).body.decided_by]).toEqual(['POST', `${F}/releases/rel1/approve`, 'alice']);
+    expect([call(6).method, call(6).path, call(6).body.decided_by]).toEqual(['POST', `${F}/releases/rel1/reject`, 'bob']);
+  });
+
+  it('telemetry, self-improving optimizations, and Dark comprehension debt', async () => {
+    const { client, call } = setup({
+      project_id: 'p1',
+      total_missions: 5,
+      optimizations: [{ id: 'opt1' }],
+      telemetry: { project_id: 'p1' },
+      unreviewed_merges: 2,
+    });
+    await client.factory.telemetry('p1');
+    expect(await client.factory.optimizations.list('p1')).toEqual([{ id: 'opt1' }]);
+    await client.factory.optimizations.propose('p1');
+    await client.factory.optimizations.apply('opt1');
+    await client.factory.optimizations.rollback('opt1');
+    await client.factory.comprehensionDebt('p1');
+    await client.factory.acknowledgeComprehensionDebt('p1');
+    expect([call(0).method, call(0).path]).toEqual(['GET', `${F}/projects/p1/telemetry`]);
+    expect([call(1).method, call(1).path]).toEqual(['GET', `${F}/projects/p1/optimizations`]);
+    expect([call(2).method, call(2).path]).toEqual(['POST', `${F}/projects/p1/optimizations`]);
+    expect([call(3).method, call(3).path]).toEqual(['POST', `${F}/optimizations/opt1/apply`]);
+    expect([call(4).method, call(4).path]).toEqual(['POST', `${F}/optimizations/opt1/rollback`]);
+    expect([call(5).method, call(5).path]).toEqual(['GET', `${F}/projects/p1/comprehension-debt`]);
+    expect([call(6).method, call(6).path]).toEqual(['POST', `${F}/projects/p1/comprehension-debt/acknowledge`]);
+  });
 });
 
 describe('client.workflowKit', () => {

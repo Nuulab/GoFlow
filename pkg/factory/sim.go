@@ -207,6 +207,113 @@ func (s *SimLLM) GenerateWithTools(ctx context.Context, req core.ModelRequest) (
 		}
 		out.Summary = fmt.Sprintf("%d finding(s); verdict %s.", len(out.Findings), out.Verdict)
 		resp = simJSON(out)
+	case RoleLoop:
+		switch {
+		case step == 0 && !facts.has("sim:no-change"):
+			var b strings.Builder
+			fmt.Fprintf(&b, "# %s: %s\n\n%s\n\n## Acceptance criteria\n\n", facts.key, facts.title, facts.desc)
+			for _, c := range facts.criteria {
+				fmt.Fprintf(&b, "- [x] %s\n", c)
+			}
+			fmt.Fprintf(&b, "\n_Built by agentic loop (attempt %d)._\n", facts.attempt)
+			resp = simCall("write_file", map[string]any{"path": facts.file(), "content": b.String()})
+		case step == 1 && !facts.has("sim:no-change"):
+			resp = simCall("harness_note_write", map[string]any{"note": "Wrote " + facts.file() + " and ready for back-pressure checks"})
+		default:
+			resp = simJSON(LoopOutput{
+				Summary: fmt.Sprintf("Agentic loop updated %s.", facts.file()),
+				Done:    true,
+				Note:    "Verified criteria in " + facts.file(),
+			})
+		}
+	case RoleSwarmPeer:
+		hasWrite := false
+		for _, t := range req.Tools {
+			if t.Name == "write_file" {
+				hasWrite = true
+				break
+			}
+		}
+		isExplorer := strings.Contains(req.System, "specialist role: explorer")
+		isArchitect := strings.Contains(req.System, "specialist role: architect")
+		switch {
+		case step == 0 && isExplorer:
+			if facts.has("sim:swarm-spawn") {
+				resp = simCall("spawn_peer", map[string]any{"role": "security_scout", "objective": "Check security edge cases", "write": false})
+			} else {
+				resp = simCall("board_post", map[string]any{"kind": "finding", "content": "Explored workspace for " + facts.key})
+			}
+		case step == 0 && isArchitect:
+			resp = simCall("propose_approach", map[string]any{"summary": "Implement " + facts.key + " in " + facts.file()})
+		case step == 0 && hasWrite && !facts.has("sim:no-change"):
+			var b strings.Builder
+			fmt.Fprintf(&b, "# %s: %s\n\n%s\n\n## Acceptance criteria\n\n", facts.key, facts.title, facts.desc)
+			for _, c := range facts.criteria {
+				fmt.Fprintf(&b, "- [x] %s\n", c)
+			}
+			fmt.Fprintf(&b, "\n_Built by agent swarm._\n")
+			resp = simCall("write_file", map[string]any{"path": facts.file(), "content": b.String()})
+		case step == 1 && hasWrite:
+			resp = simCall("vote_proposal", map[string]any{"decision": "approve"})
+		default:
+			resp = simJSON(SwarmPeerOutput{
+				Summary:         fmt.Sprintf("Swarm peer completed contribution for %s.", facts.key),
+				Vote:            "approve",
+				ReadyToConverge: true,
+			})
+		}
+	case RoleForeman:
+		if step == 0 {
+			resp = simCall("list_directory", map[string]any{"path": "."})
+		} else {
+			resp = simJSON(ForemanPlan{
+				Summary: fmt.Sprintf("Foreman decomposed %s into triage, dev, qa_engineer, and security.", facts.key),
+				Subtasks: []ForemanSubtask{
+					{ID: "t1", Title: "Triage scope", Role: RoleTriage, Instructions: "Analyze impacted files and edge cases.", Write: false},
+					{ID: "t2", Title: "Implement work order", Role: RoleDev, Instructions: "Implement all acceptance criteria in " + facts.file(), DependsOn: []string{"t1"}, Write: true},
+					{ID: "t3", Title: "QA verification", Role: RoleQAEngineer, Instructions: "Verify tests and criteria.", DependsOn: []string{"t2"}, Write: true},
+					{ID: "t4", Title: "Security review", Role: RoleSecurity, Instructions: "Audit changes for security issues.", DependsOn: []string{"t2"}, Write: false},
+				},
+			})
+		}
+	case RoleTriage:
+		resp = simJSON(SpecialistOutput{
+			Summary:   fmt.Sprintf("Triaged %s: target file is %s.", facts.key, facts.file()),
+			Artifacts: []string{facts.file()},
+			Passed:    true,
+		})
+	case RoleQAEngineer:
+		resp = simJSON(SpecialistOutput{
+			Summary:   fmt.Sprintf("QA specialist verified %s criteria.", facts.key),
+			Artifacts: []string{facts.file()},
+			Passed:    true,
+		})
+	case RoleSecurity:
+		if facts.has("sim:security-blocking") && step == 0 {
+			resp = simJSON(SpecialistOutput{
+				Summary:        "Security audit found one blocking issue (simulated).",
+				BlockingIssues: []string{"missing input validation (simulated)"},
+				Passed:         false,
+			})
+		} else {
+			resp = simJSON(SpecialistOutput{
+				Summary: "Security audit passed with no blocking findings.",
+				Passed:  true,
+			})
+		}
+	case RoleMeta:
+		resp = simJSON(map[string]any{
+			"summary": "Analyzed factory telemetry and generated optimization proposals.",
+			"proposals": []map[string]any{
+				{
+					"kind":          string(OptPromptUpdate),
+					"title":         "Add pre-commit self-check guidance to dev role",
+					"rationale":     "Reduces QA retry cycles by reminding dev agents to verify acceptance criteria before finishing.",
+					"target_role":   string(RoleDev),
+					"prompt_append": "Before finishing, verify each acceptance criterion and run all allowed checks.",
+				},
+			},
+		})
 	default:
 		resp = &core.ModelResponse{Text: `{"summary":"simulated model: unknown role"}`, FinishReason: "stop"}
 	}

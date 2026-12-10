@@ -12,7 +12,7 @@ Each of these components is a Go package you can import alone, compose with othe
   <Card title="Notifications" description="pkg/factory/integrations/notify: email with STARTTLS, Slack, Teams, fan-out once per event and channel, needs-you templates." />
   <Card title="Deploy targets" description="pkg/factory/deploy: read-only status, health and the served revision for HTTP, Kubernetes, Fly.io and Railway." />
   <Card title="Object storage" description="pkg/factory/blob: filesystem and S3-compatible stores, signed URLs, content-addressed uploads, write-once mode." />
-  <Card title="PostgreSQL" description="pkg/factory/pgstore (the factory store) and pkg/queue/pgqueue (a SKIP LOCKED job queue with leases)." />
+  <Card title="Multi-Database Storage" description="FileStore, MemoryStore, pkg/factory/pgstore (PostgreSQL), pkg/factory/sqlstore (SQLite, MySQL, MariaDB, CockroachDB, Turso), and pkg/factory/redisstore (Redis, DragonflyDB, Valkey)." />
   <Card title="Identity" description="pkg/factory/identity: OIDC sign-in with PKCE, signed session cookies, personal access tokens, service accounts, middleware." />
 </Cards>
 
@@ -24,6 +24,8 @@ Each of these components is a Go package you can import alone, compose with othe
 | Deploy targets | `pkg/factory/deploy` |
 | Object storage | `pkg/factory/blob` |
 | PostgreSQL store, schema `factory` | `pkg/factory/pgstore` |
+| Universal SQL store (SQLite, MySQL, Postgres, Turso) | `pkg/factory/sqlstore` |
+| Redis / DragonflyDB / Valkey store | `pkg/factory/redisstore` |
 | Job queue | `pkg/queue/pgqueue` |
 | Sign-in, sessions and tokens | `pkg/factory/identity` |
 
@@ -296,6 +298,74 @@ link, _ := store.SignedURL(ctx, info.Key, "GET", 5*time.Minute)
 audit := blob.WriteOnce(store) // audit exports and merge snapshots
 _, err := audit.Put(ctx, "audit/2026-12.jsonl", export, nil) // blob.ErrExists on a second write
 ```
+
+## Multi-database storage
+
+GoFlow Factory is **not** tied to PostgreSQL. Every store implements both `factory.Store` (projects, work orders, missions, receipts, approvals, sequences) and `factory.ExtendedStore` (triggers, releases, optimization proposals, and Dark Factory comprehension debt):
+
+| Backend | Package | Drivers / Servers | Best for |
+| --- | --- | --- | --- |
+| **JSON Files** | `pkg/factory` (`NewFileStore`) | Built-in (zero deps) | Single-node laptops, local demos, zero external services |
+| **In-Memory** | `pkg/factory` (`NewMemoryStore`) | Built-in (zero deps) | Unit/E2E tests, ephemeral CI runs |
+| **PostgreSQL (native)** | `pkg/factory/pgstore` | `pgx/v5` | Multi-replica production with advisory-locked migrations and `SELECT … FOR UPDATE` row locks |
+| **Universal SQL** | `pkg/factory/sqlstore` | Any `database/sql` driver (`modernc.org/sqlite`, `go-sql-driver/mysql`, `pgx/v5/stdlib`, `libsql`) | SQLite, Turso/libSQL, MySQL 8, MariaDB, TiDB, PlanetScale, CockroachDB |
+| **Redis / DragonflyDB** | `pkg/factory/redisstore` | `go-redis/v9` | Low-latency multi-process state on Redis, DragonflyDB, or Valkey |
+
+<Tabs items={['SQLite / Turso (sqlstore)', 'MySQL / MariaDB (sqlstore)', 'Redis / Dragonfly (redisstore)']}>
+  <Tab value="SQLite / Turso (sqlstore)">
+    ```go
+    import (
+    	_ "modernc.org/sqlite"
+    	"github.com/nuulab/goflow/pkg/factory"
+    	"github.com/nuulab/goflow/pkg/factory/sqlstore"
+    )
+
+    store, err := sqlstore.Open(ctx, "sqlite", "file:factory.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", sqlstore.Options{})
+    if err != nil {
+    	return err
+    }
+    defer store.Close()
+    f, err := factory.New(factory.Config{Store: store})
+    ```
+  </Tab>
+  <Tab value="MySQL / MariaDB (sqlstore)">
+    ```go
+    import (
+    	_ "github.com/go-sql-driver/mysql"
+    	"github.com/nuulab/goflow/pkg/factory"
+    	"github.com/nuulab/goflow/pkg/factory/sqlstore"
+    )
+
+    store, err := sqlstore.Open(ctx, "mysql", "goflow:secret@tcp(127.0.0.1:3306)/goflow?parseTime=true", sqlstore.Options{
+    	TablePrefix: "gf_",
+    })
+    if err != nil {
+    	return err
+    }
+    defer store.Close()
+    f, err := factory.New(factory.Config{Store: store})
+    ```
+  </Tab>
+  <Tab value="Redis / Dragonfly (redisstore)">
+    ```go
+    import (
+    	"github.com/nuulab/goflow/pkg/factory"
+    	"github.com/nuulab/goflow/pkg/factory/redisstore"
+    )
+
+    store, err := redisstore.Open(ctx, os.Getenv("GOFLOW_FACTORY_REDIS_URL"), redisstore.Options{
+    	Prefix: "goflow:factory",
+    })
+    if err != nil {
+    	return err
+    }
+    defer store.Close()
+    f, err := factory.New(factory.Config{Store: store})
+    ```
+  </Tab>
+</Tabs>
+
+`sqlstore` automatically detects the SQL dialect (`DialectSQLite`, `DialectMySQL`, `DialectPostgres`) from the driver name, runs idempotent table migrations on startup, and uses atomic `ON CONFLICT` / `ON DUPLICATE KEY` upserts for sequences and documents. `redisstore` uses sorted sets for creation-time ordering and atomic `INCR` for sequences.
 
 ## PostgreSQL store
 

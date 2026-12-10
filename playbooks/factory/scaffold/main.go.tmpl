@@ -39,6 +39,14 @@
 {{- if .Has.pgstore}}
 //	GOFLOW_FACTORY_DATABASE_URL  keep records in PostgreSQL (pkg/factory/pgstore)
 {{- end}}
+{{- if .Has.sqlstore}}
+//	GOFLOW_FACTORY_SQL_DRIVER    database/sql driver name (e.g. sqlite, mysql, pgx, libsql)
+//	GOFLOW_FACTORY_SQL_DSN       database/sql connection string (pkg/factory/sqlstore)
+{{- end}}
+{{- if .Has.redisstore}}
+//	GOFLOW_FACTORY_REDIS_URL     keep records in Redis / DragonflyDB (pkg/factory/redisstore)
+{{- end}}
+//	GOFLOW_FACTORY_STORE         set "memory" to keep records in RAM (default: file under GOFLOW_FACTORY_DIR)
 //	GOFLOW_API_KEY        when set, /api requires "Authorization: Bearer <key>"
 {{- if .Has.console}}
 //	                      (or a console session)
@@ -74,6 +82,16 @@ import (
 	"github.com/nuulab/goflow/pkg/factory"
 {{- if .Has.pgstore}}
 	"github.com/nuulab/goflow/pkg/factory/pgstore"
+{{- end}}
+{{- if .Has.sqlstore}}
+	"github.com/nuulab/goflow/pkg/factory/sqlstore"
+	// Blank-import your database/sql driver here, e.g.:
+	// _ "modernc.org/sqlite"
+	// _ "github.com/go-sql-driver/mysql"
+	// _ "github.com/jackc/pgx/v5/stdlib"
+{{- end}}
+{{- if .Has.redisstore}}
+	"github.com/nuulab/goflow/pkg/factory/redisstore"
 {{- end}}
 {{- if .Has.sandbox}}
 	"github.com/nuulab/goflow/pkg/factory/sandbox"
@@ -232,8 +250,11 @@ func run() error {
 }
 
 // openStore returns the factory's record store: files under dir/store{{if .Has.pgstore}},
-// or PostgreSQL when GOFLOW_FACTORY_DATABASE_URL is set (migrations run on
-// start, so several factory processes can share missions){{end}}.
+// PostgreSQL when GOFLOW_FACTORY_DATABASE_URL is set{{end}}{{if .Has.redisstore}},
+// Redis/DragonflyDB when GOFLOW_FACTORY_REDIS_URL is set{{end}},
+// or in-memory when GOFLOW_FACTORY_STORE=memory.
+// For SQLite, MySQL, MariaDB, CockroachDB, or Turso/libSQL, import your
+// preferred database/sql driver and call sqlstore.Open(ctx, driver, dsn, ...).
 func openStore(ctx context.Context, dir string) (factory.Store, func(), error) {
 {{- if .Has.pgstore}}
 	if url := strings.TrimSpace(os.Getenv("GOFLOW_FACTORY_DATABASE_URL")); url != "" {
@@ -245,6 +266,30 @@ func openStore(ctx context.Context, dir string) (factory.Store, func(), error) {
 		return pg, pg.Close, nil
 	}
 {{- end}}
+{{- if .Has.sqlstore}}
+	if driver, dsn := strings.TrimSpace(os.Getenv("GOFLOW_FACTORY_SQL_DRIVER")), strings.TrimSpace(os.Getenv("GOFLOW_FACTORY_SQL_DSN")); driver != "" && dsn != "" {
+		ss, err := sqlstore.Open(ctx, driver, dsn, sqlstore.Options{})
+		if err != nil {
+			return nil, nil, err
+		}
+		log.Printf("factory: records in SQL (%s)", driver)
+		return ss, func() { _ = ss.Close() }, nil
+	}
+{{- end}}
+{{- if .Has.redisstore}}
+	if url := strings.TrimSpace(os.Getenv("GOFLOW_FACTORY_REDIS_URL")); url != "" {
+		rs, err := redisstore.Open(ctx, url, redisstore.Options{})
+		if err != nil {
+			return nil, nil, err
+		}
+		log.Print("factory: records in Redis / DragonflyDB")
+		return rs, func() { _ = rs.Close() }, nil
+	}
+{{- end}}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("GOFLOW_FACTORY_STORE")), "memory") {
+		log.Print("factory: records in memory")
+		return factory.NewMemoryStore(), func() {}, nil
+	}
 	fs, err := factory.NewFileStore(filepath.Join(dir, "store"))
 	if err != nil {
 		return nil, nil, err

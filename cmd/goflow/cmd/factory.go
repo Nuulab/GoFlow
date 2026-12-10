@@ -34,7 +34,8 @@ func init() {
 
 	factoryCmd.AddCommand(factoryInitCmd, factoryComponentsCmd, factoryVerifyCmd,
 		factoryProjectCmd, factoryWorkOrderCmd, factoryMissionCmd,
-		factoryApprovalsCmd, factoryApproveCmd, factoryRejectCmd)
+		factoryApprovalsCmd, factoryApproveCmd, factoryRejectCmd,
+		factoryTriggerCmd, factoryReleaseCmd, factoryOptimizeCmd)
 
 	fl := factoryInitCmd.Flags()
 	fl.StringSlice("with", nil, "components to wire, comma-separated, or \"all\" (default core,sandbox,console)")
@@ -45,6 +46,10 @@ func init() {
 	fl.String("key", "", "project key in factory/project.json (default from the directory name)")
 	fl.String("name", "", "project name in factory/project.json (default: the directory name)")
 	fl.String("repo", "", "repository path in factory/project.json (default /tmp/goflow-factory-demo)")
+	fl.String("execution-mode", "", "execution mode: pipeline (default), loop, swarm, or foreman")
+	fl.String("delivery-mode", "", "delivery mode: tiered (default), pr, release, fleet, or dark")
+	fl.StringSlice("features", nil, "factory features: harness, self-healing, self-improving, dark-ack, dark-t3, skip-review-stages")
+	fl.String("db", "file", "database backend: file (default), memory, postgres, sqlite, mysql, or redis (dragonfly/valkey)")
 	fl.Bool("force", false, "overwrite existing files")
 
 	factoryVerifyCmd.Flags().String("key", "", "public key file: PEM, base64, or the JSON from GET "+factoryAPI+"/keys")
@@ -65,6 +70,8 @@ func init() {
 	pf.StringSlice("auto-merge-tiers", nil, "tiers that merge without a person (default t0,t1,t2)")
 	pf.String("model", "", "model spec, e.g. anthropic/claude-opus-5-5")
 	pf.Bool("simulated", false, "scripted agents, no API key")
+	pf.String("execution-mode", "", "execution mode: pipeline (default), loop, swarm, or foreman")
+	pf.String("delivery-mode", "", "delivery mode: tiered (default), pr, release, fleet, or dark")
 
 	factoryWorkOrderCmd.AddCommand(factoryWOCreateCmd, factoryWOListCmd, factoryWOStartCmd)
 	wf := factoryWOCreateCmd.Flags()
@@ -76,6 +83,7 @@ func init() {
 	wf.String("priority", "", "critical, high, normal or low")
 	wf.StringArrayP("label", "l", nil, "label (repeatable)")
 	wf.String("status", "", "initial status: new, approved (default) or ready")
+	wf.String("execution-mode", "", "override project execution mode: pipeline, loop, swarm, or foreman")
 	wf.String("created-by", "", "who asked for it (default $GOFLOW_USER or $USER)")
 	_ = factoryWOCreateCmd.MarkFlagRequired("project")
 	_ = factoryWOCreateCmd.MarkFlagRequired("title")
@@ -99,6 +107,44 @@ func init() {
 		c.Flags().String("by", "", "the person deciding (default $GOFLOW_USER or $USER)")
 		c.Flags().StringP("comment", "m", "", "comment")
 	}
+
+	factoryTriggerCmd.AddCommand(factoryTriggerCreateCmd, factoryTriggerListCmd, factoryTriggerIngestCmd)
+	tf := factoryTriggerCreateCmd.Flags()
+	tf.StringP("project", "p", "", "project id or key (required)")
+	tf.String("name", "", "trigger rule name")
+	tf.String("kind", "ci_failure", "ci_failure, error_log, security_alert, sentinel_alert, or custom")
+	tf.String("execution-mode", "loop", "execution mode for self-healing missions: loop, swarm, foreman, or pipeline")
+	tf.String("tier", "t2", "risk tier for generated work orders")
+	tf.String("branch", "", "optional branch prefix filter")
+	_ = factoryTriggerCreateCmd.MarkFlagRequired("project")
+	factoryTriggerListCmd.Flags().StringP("project", "p", "", "project id or key (required)")
+	_ = factoryTriggerListCmd.MarkFlagRequired("project")
+	ing := factoryTriggerIngestCmd.Flags()
+	ing.StringP("project", "p", "", "project id or key (required)")
+	ing.String("kind", "ci_failure", "event kind")
+	ing.StringP("title", "t", "", "event title (required)")
+	ing.String("logs", "", "failure logs or stack trace")
+	ing.String("branch", "", "git branch")
+	_ = factoryTriggerIngestCmd.MarkFlagRequired("project")
+	_ = factoryTriggerIngestCmd.MarkFlagRequired("title")
+
+	factoryReleaseCmd.AddCommand(factoryReleaseCreateCmd, factoryReleaseStartCmd, factoryReleaseAssembleCmd, factoryReleaseApproveCmd)
+	rf := factoryReleaseCreateCmd.Flags()
+	rf.StringP("project", "p", "", "project id or key (required)")
+	rf.StringP("name", "n", "", "release name (required)")
+	rf.StringSlice("wo", nil, "work order ids or keys (required)")
+	rf.String("staging-url", "", "optional staging environment URL")
+	_ = factoryReleaseCreateCmd.MarkFlagRequired("project")
+	_ = factoryReleaseCreateCmd.MarkFlagRequired("name")
+	_ = factoryReleaseCreateCmd.MarkFlagRequired("wo")
+	factoryReleaseApproveCmd.Flags().String("by", "", "the person approving (default $GOFLOW_USER or $USER)")
+	factoryReleaseApproveCmd.Flags().StringP("comment", "m", "", "approval comment")
+
+	factoryOptimizeCmd.AddCommand(factoryOptimizeTelemetryCmd, factoryOptimizeProposeCmd, factoryOptimizeApplyCmd, factoryOptimizeRollbackCmd)
+	factoryOptimizeTelemetryCmd.Flags().StringP("project", "p", "", "project id or key (required)")
+	_ = factoryOptimizeTelemetryCmd.MarkFlagRequired("project")
+	factoryOptimizeProposeCmd.Flags().StringP("project", "p", "", "project id or key (required)")
+	_ = factoryOptimizeProposeCmd.MarkFlagRequired("project")
 }
 
 var factoryCmd = &cobra.Command{
@@ -144,6 +190,12 @@ profile, and libraries are listed in main.go for your own code to import.`,
 		opts.ProjectKey, _ = fl.GetString("key")
 		opts.ProjectName, _ = fl.GetString("name")
 		opts.RepoPath, _ = fl.GetString("repo")
+		em, _ := fl.GetString("execution-mode")
+		opts.ExecutionMode = factory.ExecutionMode(em)
+		dm, _ := fl.GetString("delivery-mode")
+		opts.DeliveryMode = factory.DeliveryMode(dm)
+		opts.Features, _ = fl.GetStringSlice("features")
+		opts.Database, _ = fl.GetString("db")
 		opts.Force, _ = fl.GetBool("force")
 		if opts.GoFlowVersion == "" {
 			if v := buildVersion(); strings.HasPrefix(v, "v") {
@@ -408,6 +460,8 @@ func projectFromFlags(cmd *cobra.Command) (*factory.ProjectInput, error) {
 	}
 	s.Model = str("model")
 	s.Simulated, _ = fl.GetBool("simulated")
+	s.ExecutionMode = factory.ExecutionMode(str("execution-mode"))
+	s.DeliveryMode = factory.DeliveryMode(str("delivery-mode"))
 	in.Settings = s
 	return in, nil
 }
@@ -533,6 +587,8 @@ var factoryWOCreateCmd = &cobra.Command{
 		in.Priority = factory.Priority(prio)
 		status, _ := fl.GetString("status")
 		in.Status = factory.WorkOrderStatus(status)
+		execMode, _ := fl.GetString("execution-mode")
+		in.ExecutionMode = factory.ExecutionMode(execMode)
 		in.CreatedBy, _ = fl.GetString("created-by")
 		if in.CreatedBy == "" {
 			in.CreatedBy = currentUser()
@@ -991,6 +1047,307 @@ func decideApproval(cmd *cobra.Command, id, verb string) error {
 	}
 	fmt.Fprintf(stdout, "%s Approval %s %s by %s (mission %s, head %s)\n", green("✓"), a.ID, a.Status, a.DecidedBy, a.MissionID, shortSHA(a.HeadSHA))
 	return nil
+}
+
+/* ───────────────────────── triggers, releases, self-improvement ───────────────────────── */
+
+var factoryTriggerCmd = &cobra.Command{Use: "trigger", Short: "Manage event-driven self-healing CI triggers"}
+
+var factoryTriggerCreateCmd = &cobra.Command{
+	Use:   "create",
+	Short: "Create a self-healing event trigger rule",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		fl := cmd.Flags()
+		c := NewAPIClient()
+		proj, _ := fl.GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		name, _ := fl.GetString("name")
+		kind, _ := fl.GetString("kind")
+		mode, _ := fl.GetString("execution-mode")
+		tier, _ := fl.GetString("tier")
+		branch, _ := fl.GetString("branch")
+		var rule factory.TriggerRule
+		if err := c.PostWithResponse(factoryAPI+"/projects/"+url.PathEscape(pid)+"/triggers", factory.TriggerRuleInput{
+			Name:          name,
+			Kind:          factory.TriggerKind(kind),
+			ExecutionMode: factory.ExecutionMode(mode),
+			RiskTier:      factory.RiskTier(tier),
+			BranchFilter:  branch,
+		}, &rule); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rule)
+		}
+		fmt.Fprintf(stdout, "%s Created trigger %s (%s) kind=%s mode=%s\n", green("✓"), bold(rule.Name), rule.ID, rule.Kind, rule.ExecutionMode)
+		return nil
+	},
+}
+
+var factoryTriggerListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List trigger rules on a project",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		c := NewAPIClient()
+		proj, _ := cmd.Flags().GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		var out struct {
+			Triggers []factory.TriggerRule `json:"triggers"`
+		}
+		if err := c.Get(factoryAPI+"/projects/"+url.PathEscape(pid)+"/triggers", &out); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(out.Triggers)
+		}
+		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "NAME\tKIND\tMODE\tTIER\tENABLED\tID")
+		for _, r := range out.Triggers {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%v\t%s\n", r.Name, r.Kind, r.ExecutionMode, r.RiskTier, r.Enabled, r.ID)
+		}
+		return w.Flush()
+	},
+}
+
+var factoryTriggerIngestCmd = &cobra.Command{
+	Use:   "ingest",
+	Short: "Ingest a CI failure, error log, or security alert event",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		fl := cmd.Flags()
+		c := NewAPIClient()
+		proj, _ := fl.GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		kind, _ := fl.GetString("kind")
+		title, _ := fl.GetString("title")
+		logs, _ := fl.GetString("logs")
+		branch, _ := fl.GetString("branch")
+		var res factory.TriggerResult
+		if err := c.PostWithResponse(factoryAPI+"/projects/"+url.PathEscape(pid)+"/events/ingest", factory.SystemEvent{
+			Kind:   factory.TriggerKind(kind),
+			Title:  title,
+			Logs:   logs,
+			Branch: branch,
+		}, &res); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(res)
+		}
+		fmt.Fprintf(stdout, "%s Event ingested (matched=%v, dedup=%v)\n", green("✓"), res.Matched, res.Deduplicated)
+		if res.Mission != nil {
+			fmt.Fprintf(stdout, "  started self-healing mission %s (%s)\n", bold(res.Mission.Key), res.Mission.ID)
+		}
+		return nil
+	},
+}
+
+var factoryReleaseCmd = &cobra.Command{Use: "release", Short: "Manage Release Factory staging batches"}
+
+var factoryReleaseCreateCmd = &cobra.Command{
+	Use:   "create",
+	Short: "Create a release batch from scoped work orders",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		fl := cmd.Flags()
+		c := NewAPIClient()
+		proj, _ := fl.GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		name, _ := fl.GetString("name")
+		stagingURL, _ := fl.GetString("staging-url")
+		rawWOs, _ := fl.GetStringSlice("wo")
+		woIDs := make([]string, 0, len(rawWOs))
+		for _, ref := range rawWOs {
+			id, err := resolveWorkOrder(c, ref)
+			if err != nil {
+				return err
+			}
+			woIDs = append(woIDs, id)
+		}
+		var rel factory.Release
+		if err := c.PostWithResponse(factoryAPI+"/projects/"+url.PathEscape(pid)+"/releases", factory.ReleaseInput{
+			Name:         name,
+			StagingURL:   stagingURL,
+			WorkOrderIDs: woIDs,
+			CreatedBy:    currentUser(),
+		}, &rel); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rel)
+		}
+		fmt.Fprintf(stdout, "%s Created release %s (%s) on branch %s (%d work orders)\n", green("✓"), bold(rel.Key), rel.ID, rel.Branch, len(rel.WorkOrderIDs))
+		return nil
+	},
+}
+
+var factoryReleaseStartCmd = &cobra.Command{
+	Use:   "start <release-id>",
+	Short: "Start all missions in a release batch",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		var rel factory.Release
+		if err := NewAPIClient().PostWithResponse(factoryAPI+"/releases/"+url.PathEscape(args[0])+"/start", map[string]any{}, &rel); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rel)
+		}
+		fmt.Fprintf(stdout, "%s Release %s building (%d missions)\n", green("✓"), bold(rel.Key), len(rel.MissionIDs))
+		return nil
+	},
+}
+
+var factoryReleaseAssembleCmd = &cobra.Command{
+	Use:   "assemble <release-id>",
+	Short: "Run batch checks on the staging branch and request batch approval",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		var rel factory.Release
+		if err := NewAPIClient().PostWithResponse(factoryAPI+"/releases/"+url.PathEscape(args[0])+"/assemble", map[string]any{}, &rel); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rel)
+		}
+		fmt.Fprintf(stdout, "%s Release %s assembled: status=%s receipt=%s\n", green("✓"), bold(rel.Key), rel.Status, rel.ReceiptID)
+		return nil
+	},
+}
+
+var factoryReleaseApproveCmd = &cobra.Command{
+	Use:   "approve <release-id>",
+	Short: "Approve and promote a verified release batch to main",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		by, _ := cmd.Flags().GetString("by")
+		if by == "" {
+			by = currentUser()
+		}
+		comment, _ := cmd.Flags().GetString("comment")
+		var rel factory.Release
+		if err := NewAPIClient().PostWithResponse(factoryAPI+"/releases/"+url.PathEscape(args[0])+"/approve", map[string]string{
+			"decided_by": by,
+			"comment":    comment,
+		}, &rel); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rel)
+		}
+		fmt.Fprintf(stdout, "%s Release %s promoted by %s (merge %s)\n", green("✓"), bold(rel.Key), rel.ApprovedBy, shortSHA(rel.MergeSHA))
+		return nil
+	},
+}
+
+var factoryOptimizeCmd = &cobra.Command{Use: "optimize", Short: "Self-Improving Factory telemetry and meta-agent optimizations"}
+
+var factoryOptimizeTelemetryCmd = &cobra.Command{
+	Use:   "telemetry",
+	Short: "Inspect project factory telemetry and bottlenecks",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		c := NewAPIClient()
+		proj, _ := cmd.Flags().GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		var rep factory.TelemetryReport
+		if err := c.Get(factoryAPI+"/projects/"+url.PathEscape(pid)+"/telemetry", &rep); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(rep)
+		}
+		fmt.Fprintf(stdout, "Missions: %d (merged=%d blocked=%d merge_rate=%.0f%% avg_qa_failures=%.2f bottleneck=%s)\n",
+			rep.TotalMissions, rep.MergedMissions, rep.BlockedMissions, rep.MergeRate*100, rep.AvgQAFailures, firstNonEmptyStr(rep.BottleneckStage, "none"))
+		return nil
+	},
+}
+
+var factoryOptimizeProposeCmd = &cobra.Command{
+	Use:   "propose",
+	Short: "Run the meta-agent to propose prompt, mode, or harness improvements",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		c := NewAPIClient()
+		proj, _ := cmd.Flags().GetString("project")
+		pid, err := resolveProject(c, proj)
+		if err != nil {
+			return err
+		}
+		var out struct {
+			Optimizations []factory.OptimizationProposal `json:"optimizations"`
+		}
+		if err := c.PostWithResponse(factoryAPI+"/projects/"+url.PathEscape(pid)+"/optimizations", map[string]any{}, &out); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(out.Optimizations)
+		}
+		for _, opt := range out.Optimizations {
+			fmt.Fprintf(stdout, "- [%s] %s (%s): %s\n", opt.Status, bold(opt.Title), opt.ID, opt.Rationale)
+		}
+		return nil
+	},
+}
+
+var factoryOptimizeApplyCmd = &cobra.Command{
+	Use:   "apply <optimization-id>",
+	Short: "Apply a pending optimization proposal",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		var prop factory.OptimizationProposal
+		if err := NewAPIClient().PostWithResponse(factoryAPI+"/optimizations/"+url.PathEscape(args[0])+"/apply", map[string]any{}, &prop); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(prop)
+		}
+		fmt.Fprintf(stdout, "%s Applied optimization %s (%s)\n", green("✓"), bold(prop.Title), prop.ID)
+		return nil
+	},
+}
+
+var factoryOptimizeRollbackCmd = &cobra.Command{
+	Use:   "rollback <optimization-id>",
+	Short: "Roll back an applied optimization proposal",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		var prop factory.OptimizationProposal
+		if err := NewAPIClient().PostWithResponse(factoryAPI+"/optimizations/"+url.PathEscape(args[0])+"/rollback", map[string]any{}, &prop); err != nil {
+			return err
+		}
+		if factoryJSONOut(cmd) {
+			return factoryJSON(prop)
+		}
+		fmt.Fprintf(stdout, "%s Rolled back optimization %s (%s)\n", green("✓"), bold(prop.Title), prop.ID)
+		return nil
+	},
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 /* ───────────────────────── helpers ───────────────────────── */

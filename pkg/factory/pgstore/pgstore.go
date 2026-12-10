@@ -37,11 +37,15 @@ import (
 type Collection string
 
 const (
-	Projects   Collection = "projects"
-	WorkOrders Collection = "work_orders"
-	Missions   Collection = "missions"
-	Receipts   Collection = "receipts"
-	Approvals  Collection = "approvals"
+	Projects          Collection = "projects"
+	WorkOrders        Collection = "work_orders"
+	Missions          Collection = "missions"
+	Receipts          Collection = "receipts"
+	Approvals         Collection = "approvals"
+	Triggers          Collection = "triggers"
+	Releases          Collection = "releases"
+	Optimizations     Collection = "optimizations"
+	ComprehensionDebt Collection = "comprehension_debt"
 )
 
 // DefaultSchema is the schema the tables live in.
@@ -63,7 +67,10 @@ type Store struct {
 	owned  bool
 }
 
-var _ factory.Store = (*Store)(nil)
+var (
+	_ factory.Store         = (*Store)(nil)
+	_ factory.ExtendedStore = (*Store)(nil)
+)
 
 var schemaRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
@@ -144,6 +151,22 @@ var migrations = []string{
 	`CREATE INDEX IF NOT EXISTS missions_work_order ON {{missions}} ((data->>'work_order_id'));
 	 CREATE INDEX IF NOT EXISTS receipts_mission ON {{receipts}} ((data->>'mission_id'));
 	 CREATE INDEX IF NOT EXISTS approvals_status ON {{approvals}} ((data->>'status'), sort_at);`,
+	// 3: extended records for triggers, releases, self-improving optimizations, and dark comprehension debt.
+	`CREATE TABLE IF NOT EXISTS {{triggers}} (
+	   id text PRIMARY KEY, project_id text NOT NULL DEFAULT '', data jsonb NOT NULL, version bigint NOT NULL DEFAULT 1,
+	   sort_at timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+	 CREATE INDEX IF NOT EXISTS triggers_project ON {{triggers}} (project_id, sort_at, id);
+	 CREATE TABLE IF NOT EXISTS {{releases}} (
+	   id text PRIMARY KEY, project_id text NOT NULL DEFAULT '', data jsonb NOT NULL, version bigint NOT NULL DEFAULT 1,
+	   sort_at timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+	 CREATE INDEX IF NOT EXISTS releases_project ON {{releases}} (project_id, sort_at, id);
+	 CREATE TABLE IF NOT EXISTS {{optimizations}} (
+	   id text PRIMARY KEY, project_id text NOT NULL DEFAULT '', data jsonb NOT NULL, version bigint NOT NULL DEFAULT 1,
+	   sort_at timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+	 CREATE INDEX IF NOT EXISTS optimizations_project ON {{optimizations}} (project_id, sort_at, id);
+	 CREATE TABLE IF NOT EXISTS {{comprehension_debt}} (
+	   id text PRIMARY KEY, data jsonb NOT NULL, version bigint NOT NULL DEFAULT 1,
+	   sort_at timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());`,
 }
 
 var placeholder = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
@@ -228,7 +251,7 @@ func (s *Store) put(ctx context.Context, coll Collection, r row) error {
 		return fmt.Errorf("%w: %s record without id", factory.ErrValidation, coll)
 	}
 	var err error
-	if coll == WorkOrders {
+	if coll == WorkOrders || coll == Triggers || coll == Releases || coll == Optimizations {
 		_, err = s.pool.Exec(ctx, `INSERT INTO `+s.table(string(coll))+` (id, project_id, data, sort_at) VALUES ($1, $2, $3, $4)
 		  ON CONFLICT (id) DO UPDATE SET project_id = EXCLUDED.project_id, data = EXCLUDED.data, sort_at = EXCLUDED.sort_at,
 		  version = `+s.table(string(coll))+`.version + 1, updated_at = now()`, r.id, r.projectID, r.data, sortTime(r.sortAt))
@@ -547,4 +570,78 @@ func (s *Store) UpdateApproval(ctx context.Context, id string, fn func(*factory.
 // atomically with their own SQL against Pool's tables).
 func (s *Store) Tx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)
+}
+
+/* ───────────────────────── factory.ExtendedStore ───────────────────────── */
+
+func (s *Store) PutTriggerRule(ctx context.Context, r *factory.TriggerRule) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return s.put(ctx, Triggers, row{id: r.ID, projectID: r.ProjectID, sortAt: r.CreatedAt, data: data})
+}
+
+func (s *Store) GetTriggerRule(ctx context.Context, id string) (*factory.TriggerRule, error) {
+	return getDoc[factory.TriggerRule](ctx, s, Triggers, id)
+}
+
+func (s *Store) ListTriggerRules(ctx context.Context, projectID string) ([]*factory.TriggerRule, error) {
+	return listDocs[factory.TriggerRule](ctx, s, Triggers, projectID)
+}
+
+func (s *Store) DeleteTriggerRule(ctx context.Context, id string) error {
+	if !validID(id) {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM `+s.table(string(Triggers))+` WHERE id = $1`, id)
+	return err
+}
+
+func (s *Store) PutRelease(ctx context.Context, rel *factory.Release) error {
+	data, err := json.Marshal(rel)
+	if err != nil {
+		return err
+	}
+	return s.put(ctx, Releases, row{id: rel.ID, projectID: rel.ProjectID, sortAt: rel.CreatedAt, data: data})
+}
+
+func (s *Store) GetRelease(ctx context.Context, id string) (*factory.Release, error) {
+	return getDoc[factory.Release](ctx, s, Releases, id)
+}
+
+func (s *Store) ListReleases(ctx context.Context, projectID string) ([]*factory.Release, error) {
+	return listDocs[factory.Release](ctx, s, Releases, projectID)
+}
+
+func (s *Store) PutOptimization(ctx context.Context, p *factory.OptimizationProposal) error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return s.put(ctx, Optimizations, row{id: p.ID, projectID: p.ProjectID, sortAt: p.CreatedAt, data: data})
+}
+
+func (s *Store) GetOptimization(ctx context.Context, id string) (*factory.OptimizationProposal, error) {
+	return getDoc[factory.OptimizationProposal](ctx, s, Optimizations, id)
+}
+
+func (s *Store) ListOptimizations(ctx context.Context, projectID string) ([]*factory.OptimizationProposal, error) {
+	return listDocs[factory.OptimizationProposal](ctx, s, Optimizations, projectID)
+}
+
+func (s *Store) PutComprehensionDebt(ctx context.Context, projectID string, d *factory.ComprehensionDebt) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return s.put(ctx, ComprehensionDebt, row{id: projectID, sortAt: d.LastShippedAt, data: data})
+}
+
+func (s *Store) GetComprehensionDebt(ctx context.Context, projectID string) (*factory.ComprehensionDebt, error) {
+	d, err := getDoc[factory.ComprehensionDebt](ctx, s, ComprehensionDebt, projectID)
+	if errors.Is(err, factory.ErrNotFound) {
+		return &factory.ComprehensionDebt{}, nil
+	}
+	return d, err
 }

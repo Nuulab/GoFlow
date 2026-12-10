@@ -4,7 +4,23 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { useCallback } from 'react';
 import { api, listOf } from '@/lib/api';
 import { useEventSource } from '@/lib/sse';
-import type { Approval, FactoryEvent, FactoryStats, Mission, Project, Receipt, VerifyResult, WorkOrder } from '@/types/api';
+import type {
+  Approval,
+  ComprehensionDebt,
+  FactoryEvent,
+  FactoryStats,
+  Mission,
+  OptimizationProposal,
+  Project,
+  Receipt,
+  Release,
+  SystemEvent,
+  TelemetryReport,
+  TriggerResult,
+  TriggerRule,
+  VerifyResult,
+  WorkOrder,
+} from '@/types/api';
 import { qk } from './keys';
 import { streamUrls } from './ops';
 
@@ -123,6 +139,145 @@ export function useFactoryStats() {
   return useQuery({ queryKey: qk.factoryStats, queryFn: () => api.get<FactoryStats>(`${FACTORY}/stats`), retry: 0, refetchInterval: SLOW });
 }
 
+export function useFactoryTriggers(projectId: string | undefined) {
+  return useQuery({
+    queryKey: qk.factoryTriggers(projectId ?? ''),
+    queryFn: async () => listOf<TriggerRule>(await api.get(`${FACTORY}/projects/${enc(projectId ?? '')}/triggers`), 'triggers'),
+    enabled: !!projectId,
+    retry: 0,
+    refetchInterval: SLOW,
+  });
+}
+
+export function useTriggerActions(projectId: string) {
+  const qc = useQueryClient();
+  const done = () => {
+    void qc.invalidateQueries({ queryKey: qk.factoryTriggers(projectId) });
+    void qc.invalidateQueries({ queryKey: qk.factory });
+  };
+  return {
+    create: useMutation({
+      mutationFn: (input: Partial<TriggerRule>) => api.post<TriggerRule>(`${FACTORY}/projects/${enc(projectId)}/triggers`, input),
+      onSettled: done,
+    }),
+    remove: useMutation({
+      mutationFn: (id: string) => api.del(`${FACTORY}/triggers/${enc(id)}`),
+      onSettled: done,
+    }),
+    ingest: useMutation({
+      mutationFn: (event: SystemEvent) => api.post<TriggerResult>(`${FACTORY}/projects/${enc(projectId)}/events/ingest`, event),
+      onSettled: done,
+    }),
+  };
+}
+
+export function useFactoryReleases(projectId: string | undefined) {
+  return useQuery({
+    queryKey: qk.factoryReleases(projectId ?? ''),
+    queryFn: async () => listOf<Release>(await api.get(`${FACTORY}/projects/${enc(projectId ?? '')}/releases`), 'releases'),
+    enabled: !!projectId,
+    retry: 0,
+    refetchInterval: SLOW,
+  });
+}
+
+export function useReleaseActions(projectId: string) {
+  const qc = useQueryClient();
+  const done = () => {
+    void qc.invalidateQueries({ queryKey: qk.factoryReleases(projectId) });
+    void qc.invalidateQueries({ queryKey: qk.factory });
+  };
+  return {
+    create: useMutation({
+      mutationFn: (input: { name: string; description?: string; staging_url?: string; work_order_ids: string[] }) =>
+        api.post<Release>(`${FACTORY}/projects/${enc(projectId)}/releases`, input),
+      onSettled: done,
+    }),
+    start: useMutation({
+      mutationFn: (id: string) => api.post<Release>(`${FACTORY}/releases/${enc(id)}/start`),
+      onSettled: done,
+    }),
+    assemble: useMutation({
+      mutationFn: (id: string) => api.post<Release>(`${FACTORY}/releases/${enc(id)}/assemble`),
+      onSettled: done,
+    }),
+    approve: useMutation({
+      mutationFn: (v: { id: string; decided_by: string; comment?: string }) =>
+        api.post<Release>(`${FACTORY}/releases/${enc(v.id)}/approve`, { decided_by: v.decided_by, comment: v.comment }),
+      onSettled: done,
+    }),
+    reject: useMutation({
+      mutationFn: (v: { id: string; decided_by: string; comment?: string }) =>
+        api.post<Release>(`${FACTORY}/releases/${enc(v.id)}/reject`, { decided_by: v.decided_by, comment: v.comment }),
+      onSettled: done,
+    }),
+  };
+}
+
+export function useFactoryTelemetry(projectId: string | undefined) {
+  return useQuery({
+    queryKey: qk.factoryTelemetry(projectId ?? ''),
+    queryFn: () => api.get<TelemetryReport>(`${FACTORY}/projects/${enc(projectId ?? '')}/telemetry`),
+    enabled: !!projectId,
+    retry: 0,
+    refetchInterval: SLOW,
+  });
+}
+
+export function useFactoryOptimizations(projectId: string | undefined) {
+  return useQuery({
+    queryKey: qk.factoryOptimizations(projectId ?? ''),
+    queryFn: async () => listOf<OptimizationProposal>(await api.get(`${FACTORY}/projects/${enc(projectId ?? '')}/optimizations`), 'optimizations'),
+    enabled: !!projectId,
+    retry: 0,
+    refetchInterval: SLOW,
+  });
+}
+
+export function useOptimizationActions(projectId: string) {
+  const qc = useQueryClient();
+  const done = () => {
+    void qc.invalidateQueries({ queryKey: qk.factoryOptimizations(projectId) });
+    void qc.invalidateQueries({ queryKey: qk.factoryTelemetry(projectId) });
+    void qc.invalidateQueries({ queryKey: qk.project(projectId) });
+  };
+  return {
+    propose: useMutation({
+      mutationFn: () => api.post<{ optimizations: OptimizationProposal[]; telemetry: TelemetryReport }>(`${FACTORY}/projects/${enc(projectId)}/optimizations`),
+      onSettled: done,
+    }),
+    apply: useMutation({
+      mutationFn: (id: string) => api.post<OptimizationProposal>(`${FACTORY}/optimizations/${enc(id)}/apply`),
+      onSettled: done,
+    }),
+    rollback: useMutation({
+      mutationFn: (id: string) => api.post<OptimizationProposal>(`${FACTORY}/optimizations/${enc(id)}/rollback`),
+      onSettled: done,
+    }),
+  };
+}
+
+export function useComprehensionDebt(projectId: string | undefined) {
+  return useQuery({
+    queryKey: qk.factoryComprehensionDebt(projectId ?? ''),
+    queryFn: () => api.get<ComprehensionDebt>(`${FACTORY}/projects/${enc(projectId ?? '')}/comprehension-debt`),
+    enabled: !!projectId,
+    retry: 0,
+    refetchInterval: SLOW,
+  });
+}
+
+export function useAcknowledgeComprehensionDebt(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<ComprehensionDebt>(`${FACTORY}/projects/${enc(projectId)}/comprehension-debt/acknowledge`),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.factoryComprehensionDebt(projectId) });
+      void qc.invalidateQueries({ queryKey: qk.factoryTelemetry(projectId) });
+    },
+  });
+}
+
 /** Factory events invalidate the reads they touch, so boards and lists stay live without polling hard. */
 export function useFactoryEvents(enabled = true) {
   const qc = useQueryClient();
@@ -134,6 +289,13 @@ export function useFactoryEvents(enabled = true) {
       void qc.invalidateQueries({ queryKey: ['factory', 'work-orders'] });
       if (ev.type.startsWith('approval')) void qc.invalidateQueries({ queryKey: ['factory', 'approvals'] });
       if (ev.type.startsWith('project')) void qc.invalidateQueries({ queryKey: qk.projects });
+      if (ev.type.startsWith('trigger') && ev.project_id) void qc.invalidateQueries({ queryKey: qk.factoryTriggers(ev.project_id) });
+      if (ev.type.startsWith('release') && ev.project_id) void qc.invalidateQueries({ queryKey: qk.factoryReleases(ev.project_id) });
+      if (ev.type.startsWith('self_improve') && ev.project_id) {
+        void qc.invalidateQueries({ queryKey: qk.factoryOptimizations(ev.project_id) });
+        void qc.invalidateQueries({ queryKey: qk.factoryTelemetry(ev.project_id) });
+      }
+      if (ev.type.startsWith('dark') && ev.project_id) void qc.invalidateQueries({ queryKey: qk.factoryComprehensionDebt(ev.project_id) });
     },
     [qc],
   );

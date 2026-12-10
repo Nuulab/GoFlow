@@ -13,7 +13,7 @@ COPY . .
 
 # goflow-server: standalone server (-mode all|api|worker|scheduler)
 # goflow:        the CLI (goflow server/worker/scheduler, mcp, tools, ...)
-# Release builds pass --build-arg VERSION=v0.2.0; empty means "v<Release>-dev".
+# Release builds pass --build-arg VERSION=v0.3.0; empty means "v<Release>-dev".
 ARG VERSION=
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X github.com/nuulab/goflow/pkg/version.Version=${VERSION}" -o /out/goflow-server ./cmd/server \
  && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X github.com/nuulab/goflow/pkg/version.Version=${VERSION}" -o /out/goflow ./cmd/goflow

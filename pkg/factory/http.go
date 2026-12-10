@@ -63,6 +63,30 @@ func Handler(f *Factory) http.Handler {
 	mux.HandleFunc("POST /v1/approvals/{id}/approve", h.approve)
 	mux.HandleFunc("POST /v1/approvals/{id}/reject", h.reject)
 
+	// Event-driven / Self-healing CI triggers
+	mux.HandleFunc("GET /v1/projects/{id}/triggers", h.listTriggers)
+	mux.HandleFunc("POST /v1/projects/{id}/triggers", h.createTrigger)
+	mux.HandleFunc("DELETE /v1/triggers/{id}", h.deleteTrigger)
+	mux.HandleFunc("POST /v1/projects/{id}/events/ingest", h.ingestEvent)
+
+	// Release Factory
+	mux.HandleFunc("GET /v1/projects/{id}/releases", h.listReleases)
+	mux.HandleFunc("POST /v1/projects/{id}/releases", h.createRelease)
+	mux.HandleFunc("GET /v1/releases/{id}", h.getRelease)
+	mux.HandleFunc("POST /v1/releases/{id}/start", h.startRelease)
+	mux.HandleFunc("POST /v1/releases/{id}/assemble", h.assembleRelease)
+	mux.HandleFunc("POST /v1/releases/{id}/approve", h.approveRelease)
+	mux.HandleFunc("POST /v1/releases/{id}/reject", h.rejectRelease)
+
+	// Telemetry, Self-Improving Factory & Dark Comprehension Debt
+	mux.HandleFunc("GET /v1/projects/{id}/telemetry", h.projectTelemetry)
+	mux.HandleFunc("GET /v1/projects/{id}/optimizations", h.listOptimizations)
+	mux.HandleFunc("POST /v1/projects/{id}/optimizations", h.proposeOptimizations)
+	mux.HandleFunc("POST /v1/optimizations/{id}/apply", h.applyOptimization)
+	mux.HandleFunc("POST /v1/optimizations/{id}/rollback", h.rollbackOptimization)
+	mux.HandleFunc("GET /v1/projects/{id}/comprehension-debt", h.getComprehensionDebt)
+	mux.HandleFunc("POST /v1/projects/{id}/comprehension-debt/acknowledge", h.ackComprehensionDebt)
+
 	mux.HandleFunc("GET /v1/stats", h.stats)
 	mux.HandleFunc("GET /v1/events", h.events)
 
@@ -419,4 +443,209 @@ func (h *api) events(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+/* ───────────────────────── triggers, releases, telemetry, self-improvement ───────────────────────── */
+
+func (h *api) listTriggers(w http.ResponseWriter, r *http.Request) {
+	rules, err := h.f.ListTriggerRules(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	if rules == nil {
+		rules = []*TriggerRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"triggers": rules})
+}
+
+func (h *api) createTrigger(w http.ResponseWriter, r *http.Request) {
+	var in TriggerRuleInput
+	if !decode(w, r, &in, false) {
+		return
+	}
+	rule, err := h.f.CreateTriggerRule(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (h *api) deleteTrigger(w http.ResponseWriter, r *http.Request) {
+	if err := h.f.DeleteTriggerRule(r.Context(), r.PathValue("id")); err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *api) ingestEvent(w http.ResponseWriter, r *http.Request) {
+	var ev SystemEvent
+	if !decode(w, r, &ev, false) {
+		return
+	}
+	res, err := h.f.IngestEvent(r.Context(), r.PathValue("id"), ev)
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	status := http.StatusOK
+	if res.Matched && !res.Deduplicated && !res.Throttled {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+}
+
+func (h *api) listReleases(w http.ResponseWriter, r *http.Request) {
+	rels, err := h.f.ListReleases(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	if rels == nil {
+		rels = []*Release{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"releases": rels})
+}
+
+func (h *api) createRelease(w http.ResponseWriter, r *http.Request) {
+	var in ReleaseInput
+	if !decode(w, r, &in, false) {
+		return
+	}
+	rel, err := h.f.CreateRelease(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rel)
+}
+
+func (h *api) getRelease(w http.ResponseWriter, r *http.Request) {
+	rel, err := h.f.GetRelease(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (h *api) startRelease(w http.ResponseWriter, r *http.Request) {
+	rel, err := h.f.StartRelease(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (h *api) assembleRelease(w http.ResponseWriter, r *http.Request) {
+	rel, err := h.f.AssembleRelease(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (h *api) approveRelease(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DecidedBy string `json:"decided_by"`
+		Comment   string `json:"comment"`
+	}
+	if !decode(w, r, &body, false) {
+		return
+	}
+	rel, err := h.f.ApproveRelease(r.Context(), r.PathValue("id"), body.DecidedBy, body.Comment)
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (h *api) rejectRelease(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DecidedBy string `json:"decided_by"`
+		Comment   string `json:"comment"`
+	}
+	if !decode(w, r, &body, false) {
+		return
+	}
+	rel, err := h.f.RejectRelease(r.Context(), r.PathValue("id"), body.DecidedBy, body.Comment)
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (h *api) projectTelemetry(w http.ResponseWriter, r *http.Request) {
+	rep, err := h.f.AnalyzeTelemetry(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (h *api) listOptimizations(w http.ResponseWriter, r *http.Request) {
+	opts, err := h.f.ListOptimizations(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	if opts == nil {
+		opts = []*OptimizationProposal{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"optimizations": opts})
+}
+
+func (h *api) proposeOptimizations(w http.ResponseWriter, r *http.Request) {
+	opts, rep, err := h.f.ProposeImprovements(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	if opts == nil {
+		opts = []*OptimizationProposal{}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"optimizations": opts, "telemetry": rep})
+}
+
+func (h *api) applyOptimization(w http.ResponseWriter, r *http.Request) {
+	prop, err := h.f.ApplyOptimization(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prop)
+}
+
+func (h *api) rollbackOptimization(w http.ResponseWriter, r *http.Request) {
+	prop, err := h.f.RollbackOptimization(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prop)
+}
+
+func (h *api) getComprehensionDebt(w http.ResponseWriter, r *http.Request) {
+	debt, err := h.f.GetComprehensionDebt(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, debt)
+}
+
+func (h *api) ackComprehensionDebt(w http.ResponseWriter, r *http.Request) {
+	debt, err := h.f.AcknowledgeComprehensionDebt(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeFactoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, debt)
 }

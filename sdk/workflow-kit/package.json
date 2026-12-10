@@ -1,6 +1,6 @@
 {
   "name": "@nuulab/workflow-kit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Embeddable workflow editor, run history and headless core for the GoFlow Workflow Kit. Web Components for any framework, React wrappers, and a Fetch-based remote action handler.",
   "type": "module",
   "main": "./dist/index.cjs",

@@ -50,11 +50,24 @@ which is the scaffolder behind `goflow factory init`.
 
 ```bash
 go install github.com/nuulab/goflow/cmd/goflow@latest
-goflow factory init my-factory --module example.com/my-factory --simulated
+goflow factory init my-factory \
+  --module example.com/my-factory \
+  --execution-mode pipeline \
+  --delivery-mode tiered \
+  --features harness,self-healing,self-improving \
+  --db file \
+  --simulated
 cd my-factory
 go get github.com/nuulab/goflow@latest && go mod tidy
 go build ./... && go vet ./...
 ```
+
+Pick the factory shape you want at scaffold time:
+
+- `--execution-mode`: `pipeline` (default), `loop` (agentic Ralph/dark loop), `swarm` (dynamic peer-to-peer board), or `foreman` (DAG orchestrator with specialist handoffs).
+- `--delivery-mode`: `tiered` (default), `pr` (always open a PR, never auto-merge), `release` (batch work orders onto a `release/<key>` staging branch), `fleet` (bounded blast-radius auto-merge), or `dark` (autonomous merge + comprehension debt ledger).
+- `--features`: comma-separated `harness`, `self-healing`, `self-improving`, `dark-ack`, `dark-t3`, `skip-review-stages`.
+- `--db`: `file` (default), `memory`, `postgres`, `sqlite`, `mysql`, or `redis` (also works with DragonflyDB and Valkey).
 
 **4. Config.** Read every file under `factory/`
 ([`templates/factory/README.md`](templates/factory/README.md) explains each). Then:
@@ -185,6 +198,8 @@ leases, people and tokens, secrets from a store, and certificates for runners.
 | Component | Package | Without it |
 | --- | --- | --- |
 | `pgstore` | `pkg/factory/pgstore` | `factory.NewFileStore` |
+| `sqlstore` | `pkg/factory/sqlstore` (SQLite, MySQL, PostgreSQL, CockroachDB, Turso) | `factory.NewFileStore` |
+| `redisstore` | `pkg/factory/redisstore` (Redis, DragonflyDB, Valkey) | `factory.NewFileStore` |
 | `pgqueue` | `pkg/queue/pgqueue` | `pkg/queue` on Redis or Dragonfly |
 | `identity` | `pkg/factory/identity` | `GOFLOW_API_KEY` + console sessions |
 | `secrets` | `pkg/factory/secrets` | environment variables |
@@ -194,11 +209,16 @@ leases, people and tokens, secrets from a store, and certificates for runners.
 **3. Run.**
 
 ```bash
-goflow factory init /tmp/next --with core,sandbox,console,pgstore,pgqueue   # then merge main.go
+# PostgreSQL (pgx/v5)
+goflow factory init /tmp/next --db postgres --with core,sandbox,console,pgqueue
 docker run -d --name factory-postgres -p 5432:5432 \
   -e POSTGRES_USER=goflow -e POSTGRES_PASSWORD=goflow -e POSTGRES_DB=goflow postgres:17-alpine
 export GOFLOW_FACTORY_DATABASE_URL='postgres://goflow:goflow@localhost:5432/goflow?sslmode=disable'
 go run .                                                                   # migrations run on start
+
+# Or SQLite / MySQL / Turso via pkg/factory/sqlstore, or Redis / DragonflyDB via pkg/factory/redisstore
+goflow factory init /tmp/sqlite-factory --db sqlite
+goflow factory init /tmp/redis-factory --db redis
 ```
 
 With the deploy files instead: `docker compose --profile postgres up` in
@@ -206,7 +226,8 @@ With the deploy files instead: `docker compose --profile postgres up` in
 
 **4. Config.**
 
-- `GOFLOW_FACTORY_DATABASE_URL` switches the factory's store to `pgstore`.
+- `GOFLOW_FACTORY_DATABASE_URL` switches the factory's store to `pgstore` (for `postgres://`) or `sqlstore` (for SQLite/MySQL/PostgreSQL `database/sql` drivers).
+- `GOFLOW_FACTORY_REDIS_URL` switches the factory's store to `redisstore` (Redis, DragonflyDB, or Valkey).
 - A secret backend: environment, an AES-GCM encrypted file, Vault KV v2, or an
   exec helper such as the AWS CLI.
 - Object storage on the filesystem (signed URLs) or S3-compatible storage.

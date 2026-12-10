@@ -31,6 +31,24 @@ GoFlow Factory is served under `/api/factory`. Every request and response body i
 | `GET` | `/v1/approvals/{id}` | | Approval |
 | `POST` | `/v1/approvals/{id}/approve` | `{comment, decided_by}` | Approval |
 | `POST` | `/v1/approvals/{id}/reject` | `{comment, decided_by}` | Approval |
+| `GET` | `/v1/projects/{id}/triggers` | | `{"triggers": [TriggerRule]}` |
+| `POST` | `/v1/projects/{id}/triggers` | `{name, kind, branch_filter?, severity_filter?, execution_mode?, risk_tier?, cooldown_seconds?, max_concurrent?, auto_start?}` | `201` TriggerRule |
+| `DELETE` | `/v1/triggers/{id}` | | `204` |
+| `POST` | `/v1/projects/{id}/events/ingest` | `{kind, source?, fingerprint?, title, summary?, severity?, branch?, commit_sha?, logs?, url?, labels?}` | `202` (matched) or `200` TriggerResult |
+| `GET` | `/v1/projects/{id}/releases` | | `{"releases": [Release]}` |
+| `POST` | `/v1/projects/{id}/releases` | `{name, description?, staging_url?, work_order_ids, created_by?}` | `201` Release |
+| `GET` | `/v1/releases/{id}` | | Release |
+| `POST` | `/v1/releases/{id}/start` | | Release (launches child missions onto `release/<key>`) |
+| `POST` | `/v1/releases/{id}/assemble` | | Release (batch QA receipt + release approval) |
+| `POST` | `/v1/releases/{id}/approve` | `{decided_by, comment?}` | Release (promotes to default branch) |
+| `POST` | `/v1/releases/{id}/reject` | `{decided_by, comment?}` | Release |
+| `GET` | `/v1/projects/{id}/telemetry` | | TelemetryReport |
+| `GET` | `/v1/projects/{id}/optimizations` | | `{"optimizations": [OptimizationProposal]}` |
+| `POST` | `/v1/projects/{id}/optimizations` | | `201 {"optimizations": [OptimizationProposal], "telemetry": TelemetryReport}` |
+| `POST` | `/v1/optimizations/{id}/apply` | | OptimizationProposal (snapshots previous settings) |
+| `POST` | `/v1/optimizations/{id}/rollback` | | OptimizationProposal (restores previous settings) |
+| `GET` | `/v1/projects/{id}/comprehension-debt` | | ComprehensionDebt |
+| `POST` | `/v1/projects/{id}/comprehension-debt/acknowledge` | | ComprehensionDebt (resets counters after audit) |
 | `GET` | `/v1/stats` | | Stats |
 | `GET` | `/v1/events?project_id=&mission_id=&work_order_id=` | | server-sent events |
 
@@ -59,7 +77,11 @@ GoFlow Factory is served under `/api/factory`. Every request and response body i
     "auto_merge_tiers": ["t0", "t1", "t2"],
     "shell_allow": ["go"],
     "model": "anthropic/claude-opus-5-5",
-    "simulated": false
+    "simulated": false,
+    "execution_mode": "pipeline",
+    "delivery_mode": "tiered",
+    "harness": { "max_iterations": 10, "stall_limit": 3, "require_checks": true },
+    "self_improvement": { "enabled": true, "min_missions": 3 }
   },
   "created_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-07T10:00:00Z"
 }
@@ -113,9 +135,12 @@ GoFlow Factory is served under `/api/factory`. Every request and response body i
 | `status` | `draft`, `planning`, `in_progress`, `awaiting_review`, `changes_requested`, `merge_queued`, `merged`, `blocked`, `cancelled` |
 | `stages[].name` | `plan`, `implement`, `validate`, `critic`, `qa`, `merge`, in that order |
 | `stages[].status` | `pending`, `running`, `passed`, `failed`, `error`, `skipped`, `waiting`, `cancelled` |
-| `stages[].role` | `sa`, `dev` or `fixer`, `acceptance`, `critic`, `gate`, `system` |
+| `stages[].role` | `sa`, `dev`, `fixer`, `acceptance`, `critic`, `gate`, `system`, `loop`, `foreman`, `triage`, `qa_engineer`, `security`, `swarm_peer`, `meta` |
+| `execution_mode` | `pipeline` (default), `loop`, `swarm`, `foreman` |
+| `delivery_mode` | `""` / `tiered` (default), `pr`, `release`, `fleet`, `dark` |
 | `merge_decision.decision` | `auto_merge`, `needs_approval`, `blocked` |
-| `merge_decision.mismatches` | `receipt_missing`, `receipt_not_pass`, `receipt_stale`, `receipt_unverified`, `tier_above_max`, `review_rejected`, `tier_invalid` |
+| `merge_decision.mismatches` | `receipt_missing`, `receipt_not_pass`, `receipt_stale`, `receipt_unverified`, `tier_above_max`, `review_rejected`, `tier_invalid`, `pr_factory_requires_review`, `release_batch_pending`, `fleet_label_not_allowed`, `fleet_path_denied`, `fleet_path_outside_scope`, `fleet_diff_files_exceeded`, `fleet_diff_lines_exceeded`, `fleet_tier_exceeded`, `dark_risk_unacknowledged`, `dark_debt_threshold_exceeded` |
+| `harness_report`, `swarm_summary`, `foreman_summary`, `diff_stats` | Structured execution telemetry recorded by Harness, Swarm, Foreman, Fleet, and Dark modes |
 | `blocked_reason` | starts with `qa_retries_exhausted`, `stage_error`, `merge_denied`, `merge_failed`, `main_conflict`, `worker_restarted` or `worker_stopped` |
 
 `attempt` counts runs of the mission (a retry adds one); `qa_failures` counts failed build attempts in the current run.
@@ -176,6 +201,13 @@ GoFlow Factory is served under `/api/factory`. Every request and response body i
 | `receipt.issued` | Receipt |
 | `merge.decided` | the mission's `merge_decision` |
 | `approval.requested`, `approval.decided` | Approval |
+| `harness.iteration` | Harness iteration progress & back-pressure check results |
+| `swarm.peer_spawned`, `swarm.message`, `swarm.converged` | SwarmBoard collaboration events |
+| `foreman.planned`, `foreman.handoff` | Foreman DAG plan & specialist handoff events |
+| `trigger.fired` | Event-driven self-healing trigger result |
+| `release.created`, `release.updated`, `release.promoted` | Release Factory lifecycle events |
+| `dark.comprehension_debt_warning` | Dark Factory unreviewed-line threshold alert |
+| `self_improve.proposed`, `self_improve.applied`, `self_improve.rolled_back` | Self-Improving Factory optimization events |
 
 A comment line (`: ping`) is sent every 15 seconds. A client that falls more than 256 events behind loses events; re-read state over REST after reconnecting.
 
@@ -214,6 +246,23 @@ func (f *Factory) ListMissions(ctx context.Context, filter MissionFilter) ([]*Mi
 func (f *Factory) CancelMission(ctx context.Context, id, reason string) (*Mission, error)
 func (f *Factory) RetryMission(ctx context.Context, id string) (*Mission, error)
 func (f *Factory) Wait(ctx context.Context, missionID string) error // until the current run ends
+
+// Triggers, releases, telemetry, optimizations, and Dark comprehension debt
+func (f *Factory) CreateTriggerRule(ctx context.Context, projectID string, in TriggerRuleInput) (*TriggerRule, error)
+func (f *Factory) ListTriggerRules(ctx context.Context, projectID string) ([]*TriggerRule, error)
+func (f *Factory) DeleteTriggerRule(ctx context.Context, id string) error
+func (f *Factory) IngestEvent(ctx context.Context, projectID string, ev SystemEvent) (*TriggerResult, error)
+func (f *Factory) CreateRelease(ctx context.Context, projectID string, in ReleaseInput) (*Release, error)
+func (f *Factory) StartRelease(ctx context.Context, id string) (*Release, error)
+func (f *Factory) AssembleRelease(ctx context.Context, id string) (*Release, error)
+func (f *Factory) ApproveRelease(ctx context.Context, id, decidedBy, comment string) (*Release, error)
+func (f *Factory) RejectRelease(ctx context.Context, id, decidedBy, comment string) (*Release, error)
+func (f *Factory) AnalyzeTelemetry(ctx context.Context, projectID string) (*TelemetryReport, error)
+func (f *Factory) ProposeImprovements(ctx context.Context, projectID string) ([]*OptimizationProposal, *TelemetryReport, error)
+func (f *Factory) ApplyOptimization(ctx context.Context, id string) (*OptimizationProposal, error)
+func (f *Factory) RollbackOptimization(ctx context.Context, id string) (*OptimizationProposal, error)
+func (f *Factory) GetComprehensionDebt(ctx context.Context, projectID string) (*ComprehensionDebt, error)
+func (f *Factory) AcknowledgeComprehensionDebt(ctx context.Context, projectID string) (*ComprehensionDebt, error)
 
 // Receipts, keys, approvals, stats, events
 func (f *Factory) GetReceipt(ctx context.Context, id string) (*Receipt, error)

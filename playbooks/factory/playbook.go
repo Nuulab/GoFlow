@@ -108,6 +108,16 @@ type Options struct {
 	// RepoPath is the repository factory/project.json points at
 	// (default /tmp/goflow-factory-demo).
 	RepoPath string
+	// ExecutionMode chooses how missions run: pipeline (default), loop, swarm, or foreman.
+	ExecutionMode gf.ExecutionMode
+	// DeliveryMode chooses how verified code ships: "" / tiered (default), pr, release, fleet, or dark.
+	DeliveryMode gf.DeliveryMode
+	// Features enables optional factory capabilities: harness, self-healing,
+	// self-improving, dark-ack, dark-t3, skip-review-stages.
+	Features []string
+	// Database chooses the persistence backend: file (default), memory, postgres,
+	// sqlite, mysql, or redis (also supports dragonfly/valkey).
+	Database string
 	// Force overwrites existing files. Without it Write refuses to touch a
 	// directory that already holds any file it would write.
 	Force bool
@@ -130,15 +140,36 @@ func Write(dir string, opts Options) (*Result, error) {
 	if dir == "" {
 		return nil, errors.New("playbook: a target directory is required")
 	}
+	if !opts.ExecutionMode.Valid() {
+		return nil, fmt.Errorf("playbook: invalid execution_mode %q (valid: pipeline, loop, swarm, foreman)", opts.ExecutionMode)
+	}
+	if !opts.DeliveryMode.Valid() {
+		return nil, fmt.Errorf("playbook: invalid delivery_mode %q (valid: tiered, pr, release, fleet, dark)", opts.DeliveryMode)
+	}
+	featSet, err := parseFeatures(opts.Features)
+	if err != nil {
+		return nil, err
+	}
+	dbNorm, extraComps, err := normalizeDatabase(opts.Database)
+	if err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	comps, err := Resolve(opts.With)
+	with := append([]string(nil), opts.With...)
+	if len(extraComps) > 0 {
+		if len(with) == 0 {
+			with = append(with, DefaultComponents...)
+		}
+		with = append(with, extraComps...)
+	}
+	comps, err := Resolve(with)
 	if err != nil {
 		return nil, err
 	}
-	data := newScaffoldData(abs, opts, comps)
+	data := newScaffoldData(abs, opts, comps, featSet, dbNorm)
 
 	files := map[string][]byte{}
 	// The factory folder.
@@ -185,6 +216,13 @@ func Write(dir string, opts Options) (*Result, error) {
 		return nil, err
 	}
 	files["factory/project.json"] = project
+	if data.Features["self-healing"] {
+		trig, err := triggerJSON(data)
+		if err != nil {
+			return nil, err
+		}
+		files["factory/trigger.json"] = trig
+	}
 
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -231,6 +269,11 @@ type scaffoldData struct {
 	Module, GoFlowVersion, GetVersion, Replace string
 	ProjectName, ProjectKey, RepoPath          string
 	Simulated                                  bool
+	ExecutionMode                              gf.ExecutionMode
+	DeliveryMode                               gf.DeliveryMode
+	Database                                   string
+	Features                                   map[string]bool
+	FeatureList                                []string
 	All, Built, Coming                         []Component
 	// Wired are built components main.go wires; Services run as compose
 	// services; Libraries are built packages for the user's own code.
@@ -242,8 +285,59 @@ type scaffoldData struct {
 var reNonKey = regexp.MustCompile(`[^A-Z0-9]`)
 var reModuleElem = regexp.MustCompile(`[^a-z0-9._-]+`)
 
-func newScaffoldData(abs string, opts Options, comps []Component) scaffoldData {
+var validFeatures = map[string]bool{
+	"harness":            true,
+	"self-healing":       true,
+	"self-improving":     true,
+	"dark-ack":           true,
+	"dark-t3":            true,
+	"skip-review-stages": true,
+}
+
+func parseFeatures(raw []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, entry := range raw {
+		for _, tok := range strings.Split(entry, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok == "" {
+				continue
+			}
+			if !validFeatures[tok] {
+				return nil, fmt.Errorf("playbook: unknown feature %q (valid: harness, self-healing, self-improving, dark-ack, dark-t3, skip-review-stages)", tok)
+			}
+			out[tok] = true
+		}
+	}
+	return out, nil
+}
+
+func normalizeDatabase(db string) (string, []string, error) {
+	db = strings.ToLower(strings.TrimSpace(db))
+	switch db {
+	case "", "file":
+		return "file", nil, nil
+	case "memory":
+		return "memory", nil, nil
+	case "postgres", "postgresql", "pg":
+		return "postgres", []string{"pgstore"}, nil
+	case "sqlite", "sqlite3", "libsql", "turso":
+		return "sqlite", []string{"sqlstore"}, nil
+	case "mysql", "mariadb", "tidb", "planetscale":
+		return "mysql", []string{"sqlstore"}, nil
+	case "redis", "dragonfly", "valkey":
+		return "redis", []string{"redisstore"}, nil
+	default:
+		return "", nil, fmt.Errorf("playbook: unknown database %q (valid: file, memory, postgres, sqlite, mysql, redis)", db)
+	}
+}
+
+func newScaffoldData(abs string, opts Options, comps []Component, features map[string]bool, db string) scaffoldData {
 	base := filepath.Base(abs)
+	featList := make([]string, 0, len(features))
+	for k := range features {
+		featList = append(featList, k)
+	}
+	sort.Strings(featList)
 	d := scaffoldData{
 		Module:        opts.Module,
 		GoFlowVersion: opts.GoFlowVersion,
@@ -252,6 +346,11 @@ func newScaffoldData(abs string, opts Options, comps []Component) scaffoldData {
 		ProjectKey:    opts.ProjectKey,
 		RepoPath:      opts.RepoPath,
 		Simulated:     opts.Simulated,
+		ExecutionMode: opts.ExecutionMode.Effective(),
+		DeliveryMode:  opts.DeliveryMode,
+		Database:      db,
+		Features:      features,
+		FeatureList:   featList,
 		All:           comps,
 		Has:           map[string]bool{},
 	}
@@ -312,7 +411,7 @@ func newScaffoldData(abs string, opts Options, comps []Component) scaffoldData {
 
 // wiredInMain are the components the generated main.go wires itself.
 var wiredInMain = map[string]bool{
-	"core": true, "gateway": true, "trace": true, "console": true, "sandbox": true, "pgstore": true,
+	"core": true, "gateway": true, "trace": true, "console": true, "sandbox": true, "pgstore": true, "redisstore": true,
 }
 
 // sideServices are the compose services of components that ship a binary.
@@ -343,17 +442,101 @@ var sideServices = map[string]sideService{
 // projectJSON is the body of POST /api/factory/v1/projects for the
 // generated project.
 func projectJSON(d scaffoldData) ([]byte, error) {
+	settings := &gf.ProjectSettings{
+		Checks:         []gf.Check{{Name: "readme", Command: "test -f README.md", TimeoutSeconds: 60}},
+		AutoMergeTiers: slices.Clone(gf.DefaultAutoMergeTiers),
+		ShellAllow:     []string{},
+		Simulated:      d.Simulated,
+	}
+	if d.ExecutionMode != "" && d.ExecutionMode != gf.ModePipeline {
+		settings.ExecutionMode = d.ExecutionMode
+	}
+	switch d.ExecutionMode {
+	case gf.ModeLoop:
+		settings.Loop = &gf.LoopConfig{
+			MaxIterations:    15,
+			StallWindow:      3,
+			SkipReviewStages: d.Features["skip-review-stages"],
+		}
+	case gf.ModeSwarm:
+		settings.Swarm = &gf.SwarmConfig{
+			InitialRoles:       []string{"explorer", "architect", "implementer"},
+			MaxPeers:           6,
+			MaxRounds:          4,
+			ConsensusThreshold: 0.5,
+		}
+	case gf.ModeForeman:
+		settings.Foreman = &gf.ForemanConfig{
+			MaxSubtasks:      8,
+			MaxReassignments: 2,
+			ParallelReadOnly: true,
+		}
+	}
+
+	if d.DeliveryMode != "" && d.DeliveryMode != "tiered" {
+		settings.DeliveryMode = d.DeliveryMode
+	}
+	switch d.DeliveryMode {
+	case gf.DeliveryPR:
+		settings.AutoMergeTiers = []gf.RiskTier{}
+	case gf.DeliveryFleet:
+		settings.Fleet = &gf.FleetPolicy{
+			AllowedLabels:   slices.Clone(gf.DefaultFleetLabels),
+			MaxFilesChanged: 20,
+			MaxLinesChanged: 500,
+			MaxTier:         gf.TierT2,
+		}
+	case gf.DeliveryDark:
+		settings.Dark = &gf.DarkPolicy{
+			AcknowledgeRisk:      d.Features["dark-ack"],
+			AllowT3AutoMerge:     d.Features["dark-t3"],
+			MaxDebtLines:         2000,
+			PauseOnDebtThreshold: true,
+		}
+	}
+
+	if d.Features["harness"] || d.ExecutionMode == gf.ModeLoop {
+		settings.Harness = &gf.HarnessConfig{
+			RequireChecks: true,
+			StallLimit:    3,
+			DeniedPaths:   []string{"secrets/**"},
+		}
+	}
+	if d.Features["self-improving"] {
+		settings.SelfImprovement = &gf.SelfImprovementConfig{
+			Enabled:              true,
+			MinMissions:          3,
+			FailureRateThreshold: 0.25,
+		}
+	}
+
 	in := gf.ProjectInput{
 		Key:         d.ProjectKey,
 		Name:        d.ProjectName,
 		Description: "Created by goflow factory init. Create it with: goflow factory project create --file factory/project.json",
 		Repo:        gf.Repo{Provider: gf.ProviderLocal, Path: d.RepoPath, DefaultBranch: "main"},
-		Settings: &gf.ProjectSettings{
-			Checks:         []gf.Check{{Name: "readme", Command: "test -f README.md", TimeoutSeconds: 60}},
-			AutoMergeTiers: slices.Clone(gf.DefaultAutoMergeTiers),
-			ShellAllow:     []string{},
-			Simulated:      d.Simulated,
-		},
+		Settings:    settings,
+	}
+	b, err := json.MarshalIndent(in, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func triggerJSON(d scaffoldData) ([]byte, error) {
+	mode := d.ExecutionMode
+	if mode == "" || mode == gf.ModePipeline {
+		mode = gf.ModeLoop
+	}
+	in := gf.TriggerRuleInput{
+		Name:            "self-heal-ci",
+		Kind:            gf.TriggerCIFailure,
+		ExecutionMode:   mode,
+		RiskTier:        gf.TierT2,
+		Priority:        gf.PriorityHigh,
+		CooldownSeconds: 900,
+		MaxConcurrent:   2,
 	}
 	b, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {

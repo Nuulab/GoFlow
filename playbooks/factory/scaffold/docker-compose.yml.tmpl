@@ -34,6 +34,9 @@ services:
 {{- if .Has.pgstore}}
       GOFLOW_FACTORY_DATABASE_URL: ${GOFLOW_FACTORY_DATABASE_URL:-}
 {{- end}}
+{{- if .Has.redisstore}}
+      GOFLOW_FACTORY_REDIS_URL: ${GOFLOW_FACTORY_REDIS_URL:-}
+{{- end}}
     volumes:
       - factory-data:/app/.goflow
       # Local repositories the factory works on (repo.provider "local").

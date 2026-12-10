@@ -33,4 +33,10 @@ export const qk = {
   receipt: (id: string) => ['factory', 'receipt', id] as const,
   approvals: (status?: string) => ['factory', 'approvals', status ?? 'all'] as const,
   factoryStats: ['factory', 'stats'] as const,
+  factoryTriggers: (projectId: string) => ['factory', 'triggers', projectId] as const,
+  factoryReleases: (projectId: string) => ['factory', 'releases', projectId] as const,
+  factoryRelease: (id: string) => ['factory', 'release', id] as const,
+  factoryTelemetry: (projectId: string) => ['factory', 'telemetry', projectId] as const,
+  factoryOptimizations: (projectId: string) => ['factory', 'optimizations', projectId] as const,
+  factoryComprehensionDebt: (projectId: string) => ['factory', 'comprehension-debt', projectId] as const,
 };
