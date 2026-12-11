@@ -114,6 +114,18 @@ type HarnessConfig struct {
 	DeniedPaths []string `json:"denied_paths,omitempty"`
 	// RequireChecks requires at least one passing back-pressure check to consider done.
 	RequireChecks bool `json:"require_checks,omitempty"`
+
+	// UseCodingHarness runs factory agent stages on pkg/harness.Session instead
+	// of stateless ai.GenerateText, enabling tree-structured JSONL transcripts,
+	// surgical edit diffs, and hot-reloadable .goflow/extensions/*.js hooks.
+	UseCodingHarness bool `json:"use_coding_harness,omitempty"`
+	// CodingHarnessProfile sets the harness safety profile ("safe" default, or "yolo").
+	CodingHarnessProfile string `json:"coding_harness_profile,omitempty"`
+	// CodingHarnessExtensions lists additional directories containing *.js extensions.
+	CodingHarnessExtensions []string `json:"coding_harness_extensions,omitempty"`
+	// CodingHarnessSessionDir, when set, persists per-stage tree JSONL transcripts
+	// outside the mission git worktree.
+	CodingHarnessSessionDir string `json:"coding_harness_session_dir,omitempty"`
 }
 
 // LoopConfig configures single-thread Agentic Loop ("Ralph loop" / "dark loop") runs.

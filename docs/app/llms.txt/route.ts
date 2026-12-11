@@ -46,6 +46,7 @@ export async function GET() {
     '## Key Capabilities',
     '',
     '- **AI SDK & Agents (`pkg/ai`, `pkg/agent`):** `GenerateText`, `StreamText`, `GenerateObject`, embeddings, parallel tool execution, and structured multi-agent orchestration.',
+    '- **Coding Agent Harness (`pkg/harness`, `goflow code`):** Minimalist coding-agent runtime with 4 core tools (`read`, `write`, `edit`, `bash`), tree-structured JSONL sessions with in-place branching and compaction, mid-session model hot-swapping, hot-reloadable `.goflow/extensions/*.js` extensions, interactive ANSI TUI, JSON-RPC 2.0 (`--rpc`), and opt-in `/api/harness` HTTP+SSE API.',
     '- **Model Gateway (`pkg/gateway`):** Unified OpenAI, Anthropic, Gemini, and Ollama routing with automatic failover, health checks, and cost/latency metrics.',
     '- **Durable Workflows & Queues (`pkg/workflow`, `pkg/queue`, `pkg/queue/pgqueue`):** Checkpointable workflows with retries, sleep, webhook hooks, and Redis/Dragonfly/PostgreSQL queues.',
     '- **MCP Platform (`pkg/mcp`):** Streamable HTTP and stdio MCP server, gateway mode (`search_tools`, `describe_tools`, `call_tools`, `run_code`), custom tools, and upstream MCP aggregation.',

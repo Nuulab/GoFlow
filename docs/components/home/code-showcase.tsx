@@ -22,6 +22,25 @@ res, err := a.Run(ctx, "Summarize this week's incident reports")
 fmt.Println(res.Output, res.Iterations)`,
   },
   {
+    label: 'Harness',
+    file: 'harness.go',
+    lang: 'go',
+    code: `sess, err := harness.NewSession(harness.SessionConfig{
+	WorkDir:     ".",
+	SessionPath: ".goflow/sessions/feature.jsonl",
+	Model:       "anthropic/claude-opus-5-5",
+	Profile:     harness.ProfileSafe, // 4 core tools: read, write, edit, bash
+})
+must(err)
+
+sess.Subscribe(func(ev harness.Event) {
+	if ev.Kind == harness.EventTextDelta { fmt.Print(ev.Text) }
+})
+
+res, err := sess.Prompt(ctx, "Fix the flaky auth retry test and run go test -race")
+must(sess.SetModel("openai/gpt-6.2-sol")) // hot-swap mid-session without losing tree history`,
+  },
+  {
     label: 'Gateway',
     file: 'gateway.go',
     lang: 'go',

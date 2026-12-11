@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"github.com/nuulab/goflow/pkg/console"
 	"github.com/nuulab/goflow/pkg/factory"
+	"github.com/nuulab/goflow/pkg/harness"
 	"github.com/nuulab/goflow/pkg/memory"
 	"github.com/nuulab/goflow/pkg/trace"
 	"io"
@@ -170,6 +171,8 @@ type App struct {
 	// WorkflowKit serves end-user workflows at /api/workflow-kit; nil when
 	// GOFLOW_WORKFLOW_KIT=off or the API doesn't run in this process.
 	WorkflowKit *workflowkit.Kit
+	// Harness serves coding-agent sessions at /api/harness when GOFLOW_HARNESS=1.
+	Harness *harness.Manager
 
 	cache      cache.Cache
 	log        *log.Logger
@@ -361,6 +364,22 @@ func New(cfg Config) (*App, error) {
 			a.WorkflowKit = kit
 			a.log.Printf("🧩 Workflow Kit: enabled (/api/workflow-kit, %d action(s))", len(kit.Registry().List()))
 		}
+		if envBool("GOFLOW_HARNESS") || envBool("GOFLOW_HARNESS_ENABLED") {
+			profile := harness.ProfileSafe
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("GOFLOW_HARNESS_PROFILE")), string(harness.ProfileYOLO)) {
+				profile = harness.ProfileYOLO
+			}
+			a.Harness = harness.NewManager(harness.ManagerConfig{
+				DefaultWorkDir: cfg.WorkspaceDir,
+				AllowedRootDir: cfg.WorkspaceDir,
+				DefaultModel:   cfg.LLM.Model,
+				DefaultProfile: profile,
+				Gateway:        a.Gateway,
+				LLM:            a.LLM,
+				SessionsDir:    ".goflow/sessions",
+			})
+			a.log.Printf("🛠️  Harness: enabled (/api/harness, profile=%s)", profile)
+		}
 		con := console.New(console.ConfigFromEnv())
 		switch {
 		case con.Mode() == console.ModeOff && cfg.APIKey != "":
@@ -391,6 +410,7 @@ func New(cfg Config) (*App, error) {
 			Traces:      a.Traces,
 			Factory:     a.Factory,
 			WorkflowKit: a.WorkflowKit,
+			Harness:     a.Harness,
 			Settings: &api.Settings{
 				MaxIterations:  cfg.MaxIterations,
 				DefaultTimeout: cfg.DefaultTimeout,
@@ -575,6 +595,9 @@ func (a *App) Close() {
 		if a.WorkflowKit != nil {
 			_ = a.WorkflowKit.Close()
 		}
+		if a.Harness != nil {
+			a.Harness.CloseAll()
+		}
 		if a.Queue != nil {
 			_ = a.Queue.Close()
 		}
@@ -601,4 +624,13 @@ func orDefault(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

@@ -2,6 +2,15 @@
 
 All notable changes to `@nuulab/goflow` are documented here.
 
+## 0.4.0
+
+### Added
+
+- `client.harness`: framework-agnostic HTTP + SSE controller for `/api/harness` (`createSession`, `listSessions`, `getSession`, `deleteSession`, `prompt`, `steer`, `abort`, `setModel`, `getTree`, `branch`, `label`, `compact`, `reloadExtensions`, `command`, `listTools`, `listExtensions`, `streamEvents`).
+- `HarnessRPCClient` and `HarnessLineTransport` exported from the browser-safe main entry `@nuulab/goflow`.
+- `@nuulab/goflow/harness-rpc` subpath exporting `spawnHarnessRPC()` for spawning and driving `goflow code --rpc` over stdio in Node, Bun, and Deno.
+- Added `use_coding_harness`, `coding_harness_profile`, `coding_harness_extensions`, and `coding_harness_session_dir` to `FactoryHarnessConfig`.
+
 ## 0.3.0
 
 ### Added

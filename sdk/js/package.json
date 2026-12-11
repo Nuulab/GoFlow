@@ -1,6 +1,6 @@
 {
   "name": "@nuulab/goflow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "JavaScript/TypeScript SDK for GoFlow AI orchestration framework",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -24,6 +24,16 @@
       "require": {
         "types": "./dist/ui.d.ts",
         "default": "./dist/ui.js"
+      }
+    },
+    "./harness-rpc": {
+      "import": {
+        "types": "./dist/harness-rpc.d.mts",
+        "default": "./dist/harness-rpc.mjs"
+      },
+      "require": {
+        "types": "./dist/harness-rpc.d.ts",
+        "default": "./dist/harness-rpc.js"
       }
     }
   },

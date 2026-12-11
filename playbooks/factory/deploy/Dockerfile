@@ -13,7 +13,7 @@ RUN apk add --no-cache git
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-# Release builds pass --build-arg VERSION=v0.3.0; empty means "v<Release>-dev".
+# Release builds pass --build-arg VERSION=v0.4.0; empty means "v<Release>-dev".
 ARG VERSION=
 RUN set -e; mkdir -p /out; \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/nuulab/goflow/pkg/version.Version=${VERSION}" -o /out/goflow-server ./cmd/server; \

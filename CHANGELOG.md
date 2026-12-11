@@ -2,6 +2,27 @@
 
 All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
 
+## [0.4.0] - 2026-12-11
+
+Introduces **GoFlow Harness** (`pkg/harness` and `goflow code`) — a minimalist, zero-bloat coding agent runtime with four core tools, tree-structured JSONL sessions, mid-session model hot-swapping, hot-reloadable JS extensions, an interactive ANSI TUI, headless JSON-RPC 2.0, an opt-in HTTP+SSE API, optional GoFlow Factory integration, and matching TypeScript SDK clients.
+
+### Added
+
+#### GoFlow Harness (`pkg/harness`, `goflow code`)
+
+- **Minimalist core runtime** (`pkg/harness`): zero new Go dependencies and zero dependency on `pkg/factory`. Ships with four sharp tools (`read`, `write`, `edit` exact-match surgical diffs, `bash`), a short system prompt, and `yolo` (default locally) and `safe` (workspace-confined + destructive-shell guardrails) profiles.
+- **Tree-structured JSONL sessions** (`TreeSession`): append-only JSONL graph with `id` / `parent_id` links supporting instant in-place branching (`/branch`), bookmarks (`/label`), context compaction (`/compact`), token accounting, and ASCII tree rendering (`/tree`).
+- **Streaming runtime & model hot-swapping** (`Session`): streaming tool loops (`core.ToolStreamer` with `core.ToolLLM` fallback), mid-session model switching over `pkg/gateway` (`/model`), live turn steering (`Steer`), turn abort (`Abort`), event subscriptions, and `pkg/trace` spans.
+- **Hot-reloadable extensions** (`ExtensionHost`): Go `Extension` interface plus zero-compile `.goflow/extensions/*.js` extensions powered by GoFlow's embedded `goja` runtime (`harness.registerTool`, `harness.registerCommand`, `before_turn`, `after_turn`, `before_tool`, `after_tool`) with live `/reload`.
+- **Interactive TUI, CLI & Headless JSON-RPC 2.0** (`cmd/goflow/cmd/code.go`, `RunTUI`, `ServeRPC`): `goflow code` (alias `goflow harness`) runs as an interactive ANSI TUI, print mode (`-p`), or newline-delimited JSON-RPC 2.0 over stdin/stdout (`--rpc`).
+- **HTTP + SSE API** (`pkg/harness/http.go`, `/api/harness`): opt-in session manager (`GOFLOW_HARNESS=1`, safe-by-default) exposing REST CRUD, `/prompt`, `/steer`, `/abort`, `/model`, `/tree`, `/branch`, `/label`, `/compact`, `/reload`, `/command`, `/tools`, `/extensions`, and live SSE `/events`.
+
+#### Factory, JS SDK & Docs
+
+- **Optional Factory Coding Harness backend** (`pkg/factory/harness_session.go`): enable `settings.harness.use_coding_harness: true` to run Factory stages on `pkg/harness.Session` with external per-stage JSONL tree transcripts (`coding_harness_session_dir`), surgical `edit` diffs for write-enabled roles, and `.goflow/extensions/*.js` hooks while strictly preserving read-only roles.
+- **JS SDK 0.4.0** (`@nuulab/goflow`): framework-agnostic `client.harness` HTTP+SSE controller and `HarnessRPCClient` in the browser-safe main bundle, plus `@nuulab/goflow/harness-rpc` (`spawnHarnessRPC`) for Node, Bun, and Deno.
+- **Docs & Homepage**: new [Coding Agent Harness](https://www.goflowai.dev/docs/guide/harness) guide, homepage Harness spotlight and `CodeShowcase` tab, updated `llms.txt` / FAQ JSON-LD, and `factory-modes` integration docs.
+
 ## [0.3.0] - 2026-12-10
 
 Expands GoFlow Factory across all 10 execution and delivery models, adds multi-database persistence beyond PostgreSQL, updates the Console UI and JS SDK to match, and introduces an interactive Factory Playbook configurator in the docs.

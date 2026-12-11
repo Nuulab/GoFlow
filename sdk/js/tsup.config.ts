@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/ui.ts'],
+  entry: ['src/index.ts', 'src/ui.ts', 'src/harness-rpc.ts'],
   format: ['cjs', 'esm'],
   dts: true,
   // Share one copy of the UI classes between the `.` and `/ui` entries (ESM and CJS),

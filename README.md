@@ -38,6 +38,7 @@ Use it two ways:
 | [Model gateway](https://www.goflowai.dev/docs/guide/gateway) | `pkg/gateway`: one API over OpenAI, Anthropic, Gemini and the Vercel AI Gateway, with `provider/model` routing, ordered failover, bring-your-own-key and per-provider health, token and cost stats. |
 | [Connect](https://www.goflowai.dev/docs/guide/connect) | `pkg/connect`: managed OAuth, API-key and MCP connectors, installations, project links, short-lived tokens and signed webhook triggers. |
 | [Workspace](https://www.goflowai.dev/docs/guide/workspace) | `pkg/workspace`: durable, filesystem-first agent sessions with markdown instructions, skills and principal-scoped memory slots. |
+| [Coding Agent Harness](https://www.goflowai.dev/docs/guide/harness) | `pkg/harness` & `goflow code`: minimalist coding agent with 4 core tools (`read`, `write`, `edit`, `bash`), tree-structured JSONL sessions, mid-session model hot-swapping, hot-reloadable `.goflow/extensions/*.js` extensions, interactive ANSI TUI, JSON-RPC 2.0 (`--rpc`), and `/api/harness` HTTP+SSE API. |
 | [Long-term memory](https://www.goflowai.dev/docs/guide/memory) | `pkg/memory`: fact extraction and reconciliation, temporal history and hybrid vector and keyword search, on in-memory, file or Postgres (pgvector) stores, or a Mem0 server. Exposed at `/api/memory` and as `memory.*` tools. |
 
 ### MCP

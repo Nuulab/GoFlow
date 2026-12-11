@@ -78,11 +78,16 @@ Configure `settings.harness` to wrap **any** execution mode (`pipeline`, `loop`,
       "max_tokens": 120000,
       "stall_limit": 3,
       "denied_paths": [".github/workflows/", "infra/prod/"],
-      "require_checks": true
+      "require_checks": true,
+      "use_coding_harness": true,
+      "coding_harness_profile": "safe",
+      "coding_harness_session_dir": "/tmp/goflow-factory-sessions"
     }
   }
 }
 ```
+
+When `use_coding_harness: true` is set, Factory stages run on [`pkg/harness.Session`](/docs/guide/harness) — gaining per-stage tree JSONL transcripts outside `.git`, exact-match surgical `edit` diffs for write-enabled roles, and `.goflow/extensions/*.js` hooks while strictly preserving Factory's read-only roles.
 
 Every harness-wrapped mission records a structured `harness_report` on the `Mission` object (`iterations`, `stop_reason`, `stall_count`, `tokens_used`, `diff_stats`, `policy_errors`, and per-iteration `history`).
 

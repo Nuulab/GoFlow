@@ -12,6 +12,7 @@ import {
   Layers,
   Network,
   Route,
+  Terminal,
   Workflow,
   Wrench,
   type LucideIcon,
@@ -62,11 +63,11 @@ function Hero() {
       <div className="relative z-20 mx-auto w-full max-w-6xl lg:pointer-events-none">
         <div className="animate-fade-up max-w-[36rem] lg:pointer-events-auto">
           <Link
-            href="/docs/changelog"
+            href="/docs/guide/harness"
             className="group mb-7 inline-flex max-w-full items-center gap-2 rounded-full border bg-fd-card/70 py-1 pr-3 pl-1 text-xs backdrop-blur transition hover:border-fd-primary/40"
           >
-            <span className="bg-flow shrink-0 rounded-full px-2 py-0.5 font-medium text-white">New in 0.3</span>
-            <span className="truncate text-fd-muted-foreground">10 Factory modes, multi-DB stores &amp; Playbook configurator</span>
+            <span className="bg-flow shrink-0 rounded-full px-2 py-0.5 font-medium text-white">New in 0.4</span>
+            <span className="truncate text-fd-muted-foreground">Coding Agent Harness (goflow code), 10 Factory modes &amp; multi-DB stores</span>
             <ArrowRight className="size-3 shrink-0 text-fd-muted-foreground transition group-hover:translate-x-0.5" />
           </Link>
           <h1 className="text-[2.7rem] leading-[1.02] font-semibold tracking-[-0.045em] text-balance sm:text-6xl lg:text-[4.4rem]">
@@ -131,6 +132,56 @@ function Bento() {
         body="Each capability is a plain Go package you can use alone, or together behind one server with REST, SSE, WebSocket and MCP APIs."
       />
       <div className="mx-auto mt-12 grid max-w-6xl gap-4 md:grid-cols-6">
+        <Cell
+          className="md:col-span-6"
+          icon={Terminal}
+          badge="Featured · goflow code"
+          title="Minimalist Coding Agent Harness"
+          body="Zero-bloat coding agent built on four sharp tools (read, write, edit, bash), tree-structured JSONL sessions with in-place branching, mid-session model hot-swapping, and hot-reloadable .goflow/extensions/*.js — via interactive TUI, headless JSON-RPC 2.0, HTTP+SSE, or inside GoFlow Factory."
+          href="/docs/guide/harness"
+        >
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-2 rounded-2xl border bg-fd-background/70 p-3.5 font-mono text-[11.5px]">
+              <div className="flex items-center justify-between gap-2 text-[10.5px] text-fd-muted-foreground">
+                <span>$ goflow code --profile safe</span>
+                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-600 dark:text-emerald-400">
+                  4 core tools
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {['read', 'write', 'edit', 'bash'].map((tool) => (
+                  <span key={tool} className="rounded-md border bg-fd-card px-2 py-0.5 text-fd-foreground">
+                    {tool}
+                  </span>
+                ))}
+                <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-sky-600 dark:text-sky-400">
+                  /model
+                </span>
+                <span className="rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-violet-600 dark:text-violet-400">
+                  /reload
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10.5px] text-fd-muted-foreground">
+                <span className="rounded-full bg-fd-muted px-2 py-0.5">Interactive TUI</span>
+                <span className="rounded-full bg-fd-muted px-2 py-0.5">Print (-p)</span>
+                <span className="rounded-full bg-fd-muted px-2 py-0.5">JSON-RPC 2.0 (--rpc)</span>
+                <span className="rounded-full bg-fd-muted px-2 py-0.5">/api/harness SSE</span>
+              </div>
+            </div>
+            <div className="space-y-1.5 rounded-2xl border bg-fd-background/70 p-3.5 font-mono text-[11.5px]">
+              <div className="flex items-center justify-between text-[10.5px] text-fd-muted-foreground">
+                <span>.goflow/sessions/feature.jsonl</span>
+                <span>tree branching</span>
+              </div>
+              <div className="space-y-1 text-[11px]">
+                <div className="truncate text-fd-muted-foreground">e1  user  &quot;fix flaky auth retry test&quot;</div>
+                <div className="truncate text-sky-600 dark:text-sky-400">├─ e2  edit  pkg/auth/retry.go (+4/-2)</div>
+                <div className="truncate text-emerald-600 dark:text-emerald-400">│  └─ * e3 [green]  bash  go test -race ./...</div>
+                <div className="truncate text-violet-600 dark:text-violet-400">└─ e4  /branch e1 → /model openai/gpt-6.2-sol</div>
+              </div>
+            </div>
+          </div>
+        </Cell>
         <Cell
           className="md:col-span-4"
           icon={Bot}
@@ -329,6 +380,7 @@ function Bento() {
 
 function Cell({
   icon: Icon,
+  badge,
   title,
   body,
   href,
@@ -336,6 +388,7 @@ function Cell({
   children,
 }: {
   icon: LucideIcon;
+  badge?: string;
   title: string;
   body: string;
   href: string;
@@ -352,11 +405,18 @@ function Cell({
     >
       <span aria-hidden className="bg-flow absolute inset-x-6 top-0 h-px opacity-0 transition group-hover:opacity-100" />
       <div>
-        <span className="mb-4 grid size-9 place-items-center rounded-xl border bg-fd-background text-fd-primary">
-          <Icon className="size-4" />
-        </span>
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <span className="grid size-9 place-items-center rounded-xl border bg-fd-background text-fd-primary">
+            <Icon className="size-4" />
+          </span>
+          {badge && (
+            <span className="bg-flow rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white">
+              {badge}
+            </span>
+          )}
+        </div>
         <h3 className="font-semibold tracking-tight">{title}</h3>
-        <p className="mt-1.5 max-w-md text-sm leading-relaxed text-fd-muted-foreground">{body}</p>
+        <p className={cn('mt-1.5 text-sm leading-relaxed text-fd-muted-foreground', badge ? 'max-w-3xl' : 'max-w-md')}>{body}</p>
       </div>
       {children}
     </Link>

@@ -12,6 +12,17 @@ import {
 } from './ui';
 
 export * from './ui';
+export * from './harness-core';
+import type {
+  HarnessCreateSessionRequest,
+  HarnessEvent,
+  HarnessExtensionsResponse,
+  HarnessSessionStatus,
+  HarnessToolInfo,
+  HarnessTreeEntry,
+  HarnessTreeResponse,
+  HarnessTurnResult,
+} from './harness-core';
 
 // ===== Core & Configuration Types =====
 
@@ -1035,6 +1046,14 @@ export class GoFlowClient {
    */
   get workflowKit(): WorkflowKitController {
     return new WorkflowKitController(this);
+  }
+
+  /**
+   * Minimalist coding-agent Harness (`/api/harness`): tree-structured JSONL sessions,
+   * mid-session model hot-swapping, live steering, hot-reloadable JS extensions, and SSE events.
+   */
+  get harness(): HarnessController {
+    return new HarnessController(this);
   }
 
   /**
@@ -2172,6 +2191,14 @@ export interface FactoryHarnessConfig {
   stall_limit?: number;
   denied_paths?: string[];
   require_checks?: boolean;
+  /** Run factory agent stages on pkg/harness.Session (tree transcripts, surgical edit, JS extensions). */
+  use_coding_harness?: boolean;
+  /** Safety profile when use_coding_harness is true ('safe' default, or 'yolo'). */
+  coding_harness_profile?: 'safe' | 'yolo';
+  /** Extra directories containing *.js extensions loaded into factory coding harness stages. */
+  coding_harness_extensions?: string[];
+  /** Optional directory outside the git worktree for persisting per-stage JSONL tree transcripts. */
+  coding_harness_session_dir?: string;
 }
 
 /** Single-thread Agentic Loop ("Ralph loop" / "dark loop") settings. */
@@ -3607,6 +3634,136 @@ export class WorkflowKitController {
   /** Tenants that have workflows (API key only). */
   async tenants(): Promise<{ tenant_id: string; workflows: number; enabled: number; updated_at: string }[]> {
     return (await this.client._fetch<{ tenants: { tenant_id: string; workflows: number; enabled: number; updated_at: string }[] }>(`${KIT}/tenants`)).tenants;
+  }
+}
+
+const HARNESS = '/api/harness';
+
+/**
+ * Harness Controller — Minimalist coding-agent sessions (`/api/harness`).
+ * Works in any JS framework or runtime (browser, React, Vue, Svelte, Solid, Node, Bun, Deno).
+ */
+export class HarnessController {
+  constructor(private client: GoFlowClient) {}
+
+  /** List all active Harness sessions on the server. */
+  async listSessions(): Promise<HarnessSessionStatus[]> {
+    const res = await this.client._fetch<{ sessions: HarnessSessionStatus[] }>(`${HARNESS}/sessions`);
+    return res.sessions;
+  }
+
+  /** Create a new Harness session. */
+  async createSession(request: HarnessCreateSessionRequest = {}): Promise<HarnessSessionStatus> {
+    return this.client._fetch<HarnessSessionStatus>(`${HARNESS}/sessions`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /** Get current status for one Harness session. */
+  async getSession(sessionId: string): Promise<HarnessSessionStatus> {
+    return this.client._fetch<HarnessSessionStatus>(`${HARNESS}/sessions/${enc(sessionId)}`);
+  }
+
+  /** Abort any running turn and delete a Harness session. */
+  async deleteSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
+    return this.client._fetch<{ deleted: boolean; session_id: string }>(`${HARNESS}/sessions/${enc(sessionId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** Run a prompt turn in a Harness session. */
+  async prompt(sessionId: string, text: string): Promise<HarnessTurnResult> {
+    return this.client._fetch<HarnessTurnResult>(`${HARNESS}/sessions/${enc(sessionId)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+  }
+
+  /** Queue a steering message injected between tool iterations of an active turn. */
+  async steer(sessionId: string, text: string): Promise<{ queued: boolean }> {
+    return this.client._fetch<{ queued: boolean }>(`${HARNESS}/sessions/${enc(sessionId)}/steer`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+  }
+
+  /** Abort the currently running turn without closing the session. */
+  async abort(sessionId: string): Promise<{ aborted: boolean }> {
+    return this.client._fetch<{ aborted: boolean }>(`${HARNESS}/sessions/${enc(sessionId)}/abort`, {
+      method: 'POST',
+    });
+  }
+
+  /** Hot-swap the LLM model mid-session without losing tree history. */
+  async setModel(sessionId: string, model: string): Promise<{ model: string }> {
+    return this.client._fetch<{ model: string }>(`${HARNESS}/sessions/${enc(sessionId)}/model`, {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    });
+  }
+
+  /** Fetch the full tree of JSONL entries, active leaf ID, and ASCII rendering. */
+  async getTree(sessionId: string): Promise<HarnessTreeResponse> {
+    return this.client._fetch<HarnessTreeResponse>(`${HARNESS}/sessions/${enc(sessionId)}/tree`);
+  }
+
+  /** Move the active leaf pointer to any previous entry ID or label to branch in place. */
+  async branch(sessionId: string, target: string): Promise<{ leaf_id: string; entry?: HarnessTreeEntry }> {
+    return this.client._fetch<{ leaf_id: string; entry?: HarnessTreeEntry }>(`${HARNESS}/sessions/${enc(sessionId)}/branch`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    });
+  }
+
+  /** Attach a bookmark label to the current leaf entry. */
+  async label(sessionId: string, name: string): Promise<HarnessTreeEntry> {
+    return this.client._fetch<HarnessTreeEntry>(`${HARNESS}/sessions/${enc(sessionId)}/label`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  /** Compact the active branch into a summary checkpoint node. */
+  async compact(sessionId: string, keepRecent?: number): Promise<HarnessTreeEntry> {
+    return this.client._fetch<HarnessTreeEntry>(`${HARNESS}/sessions/${enc(sessionId)}/compact`, {
+      method: 'POST',
+      body: JSON.stringify(keepRecent !== undefined ? { keep_recent: keepRecent } : {}),
+    });
+  }
+
+  /** Hot-reload `.goflow/extensions/*.js` extensions without restarting the session. */
+  async reloadExtensions(sessionId: string): Promise<HarnessExtensionsResponse> {
+    return this.client._fetch<HarnessExtensionsResponse>(`${HARNESS}/sessions/${enc(sessionId)}/reload`, {
+      method: 'POST',
+    });
+  }
+
+  /** Run a slash command (e.g. `/tree`, `/tools`, `/ext`, `/compact`) in the session. */
+  async command(sessionId: string, line: string): Promise<{ output: string }> {
+    return this.client._fetch<{ output: string }>(`${HARNESS}/sessions/${enc(sessionId)}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ line }),
+    });
+  }
+
+  /** List registered tools (core tools + extension tools). */
+  async listTools(sessionId: string): Promise<HarnessToolInfo[]> {
+    const res = await this.client._fetch<{ tools: HarnessToolInfo[] }>(`${HARNESS}/sessions/${enc(sessionId)}/tools`);
+    return res.tools;
+  }
+
+  /** List loaded extensions and custom slash commands. */
+  async listExtensions(sessionId: string): Promise<HarnessExtensionsResponse> {
+    return this.client._fetch<HarnessExtensionsResponse>(`${HARNESS}/sessions/${enc(sessionId)}/extensions`);
+  }
+
+  /**
+   * Stream live `HarnessEvent` frames over SSE (`GET /api/harness/sessions/{id}/events`).
+   * Break out of the loop or abort `signal` to close the stream.
+   */
+  streamEvents(sessionId: string, options: { signal?: AbortSignal } = {}): AsyncGenerator<HarnessEvent, void, unknown> {
+    return streamSSE<HarnessEvent>(this.client, `${HARNESS}/sessions/${enc(sessionId)}/events`, options.signal);
   }
 }
 
