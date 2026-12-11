@@ -22,6 +22,11 @@ export const HOME_FAQS: FaqItem[] = [
       'GoFlow is an open-source (MIT) Go framework by Nuulab for building production AI backends. One Go module includes an AI SDK (GenerateText, StreamText, GenerateObject), tool-using agents, a multi-provider model gateway with failover, durable workflows, Redis/Dragonfly and PostgreSQL job queues, a Model Context Protocol (MCP) server, OpenTelemetry tracing with an embedded Console UI, Workflow Kit, and GoFlow Factory.',
   },
   {
+    question: 'What is GoFlow Harness (goflow code)?',
+    answer:
+      'GoFlow Harness (pkg/harness and the goflow code CLI) is a minimalist, zero-bloat coding agent runtime built natively on GoFlow. It exposes four core tools (read, write, edit, bash), tree-structured JSONL sessions with in-place branching and compaction, mid-session model hot-swapping over pkg/gateway, hot-reloadable .goflow/extensions/*.js extensions, an interactive ANSI TUI, headless JSON-RPC 2.0 (--rpc), an opt-in /api/harness HTTP+SSE API, and optional integration into GoFlow Factory stages.',
+  },
+  {
     question: 'What execution and delivery models does GoFlow Factory support?',
     answer:
       'GoFlow Factory supports all 10 execution and delivery models: Structured Pipelines, Agentic Loops (Ralph/dark loops), Agent Harnesses, Dynamic Peer-to-Peer Agent Swarms, Foreman DAG orchestrators, Event-Driven Self-Healing CI loops, PR Factory, Release Factory (batched release branches), Fleet Factory (bounded blast-radius auto-merge), Dark Factory with comprehension debt tracking, and Self-Improving Telemetry with rollbackable meta-agent proposals.',

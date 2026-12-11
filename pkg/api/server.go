@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/nuulab/goflow/pkg/console"
 	"github.com/nuulab/goflow/pkg/factory"
+	"github.com/nuulab/goflow/pkg/harness"
 	"github.com/nuulab/goflow/pkg/memory"
 	"github.com/nuulab/goflow/pkg/trace"
 	"github.com/nuulab/goflow/pkg/version"
@@ -65,6 +66,7 @@ type Server struct {
 	cron        *workflow.Cron
 	mcpPlatform *platform.Platform
 	workflowKit *workflowkit.Kit
+	harness     *harness.Manager
 }
 
 // ManagedAgent wraps an agent with metadata. Status, LastRunAt and the
@@ -207,6 +209,9 @@ type Config struct {
 	// tokens are accepted as credentials on that prefix only (see
 	// authMiddleware). Nil disables it.
 	WorkflowKit *workflowkit.Kit
+	// Harness enables the minimalist coding-agent Harness REST/SSE API at
+	// /api/harness. Nil disables it.
+	Harness *harness.Manager
 }
 
 // NewServer creates a new API server.
@@ -254,6 +259,7 @@ func NewServer(cfg Config) *Server {
 		console:     cfg.Console,
 		cron:        cfg.Cron,
 		workflowKit: cfg.WorkflowKit,
+		harness:     cfg.Harness,
 	}
 
 	return s
@@ -360,6 +366,13 @@ func (s *Server) Handler() http.Handler {
 		kh := s.workflowKit.Handler()
 		mux.HandleFunc(workflowkit.HandlerPrefix, s.corsMiddleware(kh.ServeHTTP))
 		mux.HandleFunc(workflowkit.HandlerPrefix+"/", s.corsMiddleware(kh.ServeHTTP))
+	}
+
+	// Harness: minimalist coding-agent sessions, tree branching, hot-reloadable extensions, SSE
+	if s.harness != nil {
+		hh := harness.Handler(s.harness)
+		mux.HandleFunc(harness.HandlerPrefix, s.corsMiddleware(hh.ServeHTTP))
+		mux.HandleFunc(harness.HandlerPrefix+"/", s.corsMiddleware(hh.ServeHTTP))
 	}
 
 	// Console (embedded SPA + session API)

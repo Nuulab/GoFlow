@@ -164,6 +164,9 @@ func (f *Factory) runAgentWithTools(ctx context.Context, proj *Project, ws strin
 		system += "\n\n" + strings.TrimSpace(task.ExtraSystem)
 	}
 	system += "\n\n" + untrustedNote + "\n\nFactory role: " + string(task.Role)
+	if proj != nil && proj.Settings.Harness != nil && proj.Settings.Harness.UseCodingHarness {
+		return f.runAgentViaCodingHarness(ctx, proj, ws, reg, model, system, task)
+	}
 	res, err := ai.GenerateText(ctx, ai.GenerateTextRequest{
 		Model:    model,
 		System:   system,

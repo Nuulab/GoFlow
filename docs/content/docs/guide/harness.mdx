@@ -1,0 +1,238 @@
+---
+title: Coding Agent Harness
+description: Minimalist, zero-bloat coding agent harness (`pkg/harness` and `goflow code`) with 4 core tools, tree-structured JSONL sessions, mid-session model hot-swapping, hot-reloadable JS extensions, JSON-RPC 2.0, and HTTP+SSE API.
+icon: Terminal
+---
+
+`pkg/harness` (and the `goflow code` CLI) is a minimalist, high-speed coding agent harness built natively on GoFlow. It trades bloated multi-dozen tool catalogs and rigid sub-agent frameworks for four sharp primitives, a short system prompt, tree-structured JSONL sessions, and hot-reloadable extensions.
+
+## Design principles
+
+- **Four core tools only:** `read`, `write`, `edit` (exact-match surgical replacement with diff output), and `bash`.
+- **Short system prompt:** under 200 words by default, keeping token budgets focused on your codebase.
+- **Tree-structured JSONL sessions:** every message, compaction, label, and model switch is appended as a node with `id` and `parent_id`, so you can branch in place (`/branch`) without losing history.
+- **Mid-session model hot-swapping:** switch between OpenAI, Anthropic, Gemini, and Ollama models via `pkg/gateway` (`/model anthropic/claude-opus-5-5`) without restarting or losing context.
+- **Hot-reloadable extensions:** drop `.js` files into `.goflow/extensions/` (or `~/.goflow/extensions/`) to register custom tools, slash commands, and lifecycle hooks (`before_turn`, `after_turn`, `before_tool`, `after_tool`) and reload them live with `/reload`.
+- **Zero dependency on `pkg/factory`:** `pkg/harness` is completely standalone; `pkg/factory` can optionally opt in to `pkg/harness` as its coding-agent backend.
+
+---
+
+## CLI (`goflow code`)
+
+`goflow code` (alias `goflow harness`) runs in three modes:
+
+```bash
+# 1. Interactive ANSI TUI (default)
+goflow code
+goflow code --model anthropic/claude-opus-5-5 --profile safe
+
+# 2. Single-prompt print mode for scripts and CI
+goflow code -p "summarize pkg/harness and list any edge cases"
+
+# 3. Headless JSON-RPC 2.0 over newline-delimited stdin/stdout
+goflow code --rpc
+```
+
+### Interactive TUI commands
+
+| Command | Action |
+| --- | --- |
+| `/tree` | Render the ASCII conversation tree with labels and active leaf (`*`) |
+| `/branch <id\|label>` | Jump the active leaf to any previous entry or bookmark |
+| `/label <name>` | Bookmark the current leaf node |
+| `/new` | Start a new root branch in the same JSONL file |
+| `/model <provider/model>` | Hot-swap the LLM mid-session |
+| `/compact [keep_recent]` | Summarize older messages into a compaction checkpoint node |
+| `/reload` | Hot-reload `.goflow/extensions/*.js` without restarting |
+| `/ext` | List loaded extensions and custom commands |
+| `/tools` | List active tools |
+| `/status` | Show model, profile, token usage, and queue state |
+| `/clear` | Clear terminal screen |
+| `/help` | Show command reference |
+| `/quit` | Exit cleanly |
+
+Press `Ctrl+C` during generation to abort the active turn without losing your session or tree history.
+
+### Safety profiles
+
+- `yolo` (default for local `goflow code`): full workspace speed — unrestricted file/bash access for trusted local development.
+- `safe` (default for HTTP `/api/harness` and Factory stages): confines `read`/`write`/`edit` paths to `WorkDir` and blocks destructive shell patterns (`rm -rf /`, `sudo`, fork bombs, etc.).
+
+---
+
+## Hot-reloadable JS extensions
+
+Drop any `.js` file into `.goflow/extensions/` (project-local) or `~/.goflow/extensions/` (global). GoFlow loads it inside its embedded `goja` runtime and reloads it immediately when you run `/reload`:
+
+```js title=".goflow/extensions/guard.js"
+// Register a custom tool
+harness.registerTool({
+  name: "todo_count",
+  description: "Count TODO markers in a file",
+  parameters: {
+    type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"],
+  },
+  execute: function (args) {
+    var content = harness.readFile(args.path);
+    var matches = content.match(/TODO/g) || [];
+    return "Found " + matches.length + " TODO(s)";
+  },
+});
+
+// Register a custom slash command (/hello <name>)
+harness.registerCommand("hello", "Greet from extension", function (args) {
+  return "Hello, " + (args || "GoFlow") + "!";
+});
+
+// Intercept tool calls before execution (return { block: true, reason: "..." } to deny)
+harness.on("before_tool", function (ev) {
+  if (ev.name === "bash" && ev.args.indexOf("git push --force") !== -1) {
+    return { block: true, reason: "force push blocked by guard.js" };
+  }
+});
+```
+
+---
+
+## Go library usage
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nuulab/goflow/pkg/harness"
+)
+
+func main() {
+	sess, err := harness.NewSession(harness.SessionConfig{
+		WorkDir:     ".",
+		SessionPath: ".goflow/sessions/feature.jsonl",
+		Model:       "anthropic/claude-opus-5-5",
+		Profile:     harness.ProfileSafe,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	unsub := sess.Subscribe(func(ev harness.Event) {
+		if ev.Kind == harness.EventTextDelta {
+			fmt.Print(ev.Text)
+		}
+	})
+	defer unsub()
+
+	res, err := sess.Prompt(context.Background(), "Add table-driven tests for pkg/mathutil")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("\nDone in %d step(s), %d tokens\n", res.Steps, res.Usage.TotalTokens)
+}
+```
+
+---
+
+## HTTP + SSE API (`/api/harness`)
+
+Enable the opt-in Harness HTTP/SSE API on `goflow server` with `GOFLOW_HARNESS=1` (defaults to `profile=safe` confined to `--workspace` / `workspace.dir`), or mount `harness.Handler(mgr)` directly on your own `http.ServeMux`:
+
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /api/harness/sessions` | List active sessions |
+| `POST /api/harness/sessions` | Create a new session |
+| `GET /api/harness/sessions/{id}` | Session status |
+| `DELETE /api/harness/sessions/{id}` | Abort and remove session |
+| `POST /api/harness/sessions/{id}/prompt` | Run a prompt turn |
+| `POST /api/harness/sessions/{id}/steer` | Queue steering text mid-turn |
+| `POST /api/harness/sessions/{id}/abort` | Abort active turn |
+| `POST /api/harness/sessions/{id}/model` | Hot-swap model mid-session |
+| `GET /api/harness/sessions/{id}/tree` | Inspect tree entries and ASCII view |
+| `POST /api/harness/sessions/{id}/branch` | Branch to an entry ID or label |
+| `POST /api/harness/sessions/{id}/label` | Label the current leaf |
+| `POST /api/harness/sessions/{id}/compact` | Compact context into a summary node |
+| `POST /api/harness/sessions/{id}/reload` | Hot-reload `.goflow/extensions/*.js` |
+| `POST /api/harness/sessions/{id}/command` | Execute a slash command |
+| `GET /api/harness/sessions/{id}/tools` | List active tools |
+| `GET /api/harness/sessions/{id}/extensions` | List loaded extensions |
+| `GET /api/harness/sessions/{id}/events` | Stream live `HarnessEvent` frames over SSE |
+
+---
+
+## JavaScript & TypeScript SDK
+
+### Any JS framework (HTTP + SSE)
+
+`client.harness` works in browsers, React, Vue, Svelte, Solid, Node, Bun, and Deno with zero Node-only imports:
+
+```ts title="harness-http.ts"
+import { GoFlowClient } from '@nuulab/goflow';
+
+const client = new GoFlowClient({
+  baseUrl: 'http://localhost:8080',
+  apiKey: process.env.GOFLOW_API_KEY,
+  autoConnect: false,
+});
+
+const session = await client.harness.createSession({
+  model: 'anthropic/claude-opus-5-5',
+  profile: 'safe',
+});
+
+// Stream live events while running a prompt
+const controller = new AbortController();
+(async () => {
+  for await (const ev of client.harness.streamEvents(session.session_id, { signal: controller.signal })) {
+    if (ev.kind === 'text_delta') process.stdout.write(ev.text ?? '');
+  }
+})();
+
+const result = await client.harness.prompt(session.session_id, 'Fix the flaky test in auth_test.go');
+controller.abort();
+console.log('\nLeaf:', result.leaf_id);
+```
+
+### Local JSON-RPC 2.0 (`@nuulab/goflow/harness-rpc`)
+
+Spawn `goflow code --rpc` directly from Node, Bun, or Deno (or pass any custom `HarnessLineTransport` such as WebSocket or Electron IPC to `HarnessRPCClient`):
+
+```ts title="harness-rpc.ts"
+import { spawnHarnessRPC } from '@nuulab/goflow/harness-rpc';
+
+const { client, close } = await spawnHarnessRPC({
+  cwd: process.cwd(),
+  model: 'anthropic/claude-opus-5-5',
+  profile: 'safe',
+});
+
+client.onEvent((ev) => {
+  if (ev.kind === 'text_delta') process.stdout.write(ev.text ?? '');
+});
+
+const result = await client.prompt('Refactor the HTTP middleware for clarity');
+await client.label('after-refactor');
+close();
+```
+
+---
+
+## Optional GoFlow Factory integration
+
+Inside GoFlow Factory, set `settings.harness.use_coding_harness: true` on a project to run Factory stages on `pkg/harness.Session` — adding per-stage JSONL tree transcripts (stored outside `.git` via `coding_harness_session_dir`), surgical `edit` diffs for write-enabled roles, and `.goflow/extensions/*.js` lifecycle hooks while strictly preserving Factory's read-only roles (`sa`, `acceptance`, `critic`, `security`, `triage`, `foreman`).
+
+```json title="factory/project.json"
+{
+  "settings": {
+    "harness": {
+      "use_coding_harness": true,
+      "coding_harness_profile": "safe",
+      "coding_harness_extensions": ["./.goflow/extensions"],
+      "coding_harness_session_dir": "/var/lib/goflow/harness-sessions"
+    }
+  }
+}
+```

@@ -1,7 +1,7 @@
 {
   "name": "goflow-console",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "GoFlow Console: operate workflows, queues, agents, tools and the factory. Built into pkg/console/dist and embedded in the Go server.",
   "scripts": {

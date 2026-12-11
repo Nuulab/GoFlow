@@ -7,10 +7,10 @@
 //
 // Release builds stamp the exact version with
 //
-//	go build -ldflags "-X github.com/nuulab/goflow/pkg/version.Version=v0.3.0" ./cmd/server
+//	go build -ldflags "-X github.com/nuulab/goflow/pkg/version.Version=v0.4.0" ./cmd/server
 //
 // Without that, String falls back to the module version Go records for
-// `go install github.com/nuulab/goflow/cmd/...@v0.3.0`, and then to
+// `go install github.com/nuulab/goflow/cmd/...@v0.4.0`, and then to
 // Release plus "-dev" for builds from a source checkout.
 package version
 
@@ -22,9 +22,9 @@ import (
 // Release is the version this source tree is being developed as. It is
 // bumped when a release is cut and must match CHANGELOG.md, sdk/js,
 // sdk/workflow-kit, ui and docs/lib/version.ts (TestVersionsAgree checks).
-const Release = "0.3.0"
+const Release = "0.4.0"
 
-// Version is stamped at build time with -ldflags "-X …/pkg/version.Version=v0.3.0".
+// Version is stamped at build time with -ldflags "-X …/pkg/version.Version=v0.4.0".
 var Version = ""
 
 // String returns the version of the running binary, always with a leading
