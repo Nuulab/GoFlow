@@ -79,6 +79,12 @@ func NewLLM(cfg LLMConfig) (core.LLM, string, error) {
 			return nil, provider, fmt.Errorf("Azure needs endpoint, deployment and API key")
 		}
 		return openai.New(key, openai.WithAzure(base, cfg.Model, os.Getenv("AZURE_OPENAI_API_VERSION"))), provider, nil
+	case "groq", "deepseek", "xai", "mistral", "together", "perplexity", "cohere":
+		c, err := llm.NewPreset(provider, key, cfg.Model, cfg.BaseURL)
+		if err != nil {
+			return nil, provider, err
+		}
+		return c, provider, nil
 	case "openrouter":
 		key = orDefault(key, os.Getenv("OPENROUTER_API_KEY"))
 		if key == "" || cfg.Model == "" {

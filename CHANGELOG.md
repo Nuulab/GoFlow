@@ -2,17 +2,17 @@
 
 All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, the Rust client, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
 
-## [0.5.0] - 2026-12-12
+## [0.5.0] - 2026-12-13
 
 This release adds PostgreSQL-backed deployments, expands model support and introduces Go and Rust HTTP clients. Read the [0.5 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-5) before upgrading applications that import GoFlow packages.
 
 ### Added
 
-- User messages accept text, images, audio and files on supported models. Model options include prompt caching, reasoning effort, thinking budgets and embedding dimensions. Streams can carry reasoning and tool argument deltas.
-- New adapters for Ollama, Azure OpenAI, AWS Bedrock Converse, Vertex AI, OpenRouter and OpenAI Responses. Ollama, Bedrock and Responses currently buffer each completion.
-- Model comparisons and regression thresholds in `pkg/eval`, document retrieval with source offsets in `pkg/rag`, and input and output checks in `pkg/ai`.
+- User messages accept text, images, audio and files on supported models. Media interfaces (`core.Transcriber`, `core.SpeechSynthesizer`, `core.ImageGenerator`) add speech-to-text, text-to-speech, and image generation via OpenAI and `/api/ai/{transcribe,speech,images}`. Model options include prompt caching, reasoning effort, thinking budgets and embedding dimensions. Streams can carry reasoning and tool argument deltas.
+- New adapters for Ollama, Azure OpenAI, AWS Bedrock Converse/ConverseStream, Vertex AI, OpenRouter, OpenAI Responses, and built-in presets for Groq, DeepSeek, xAI (Grok), Mistral, Together, Perplexity, Cohere, and Voyage AI embeddings. All native adapters support incremental streaming.
+- Model comparisons and regression thresholds in `pkg/eval`, pluggable RAG (`rag.VectorStore` with in-memory, `pgvector` and Qdrant stores, `FileLoader`, `RecursiveChunk`/`MarkdownChunk`, Cohere/Voyage rerankers, and RRF) in `pkg/rag`, `DynamicContext`/`DynamicTools`/conversation compaction and `pkg/ai/cassette` record-and-replay testing in `pkg/ai`, and input/output guardrails.
 - PostgreSQL queues, workflow snapshots, Workflow Kit storage and trace persistence via `GOFLOW_DATABASE_URL`. The CLI includes `goflow db migrate`, `status` and `rollback`.
-- Scoped keys, OIDC subject grants, per-process rate and budget limits, optional Connect encryption, signed webhooks, Prometheus metrics and sampled OTLP/gRPC exports.
+- Scoped keys, OIDC subject grants, per-process rate and budget limits, optional Connect encryption, signed webhooks, Prometheus metrics and sampled OTLP/gRPC exports with OpenTelemetry `gen_ai.*` semantic conventions.
 - MCP resource and prompt operations, configurable roots, sampling, elicitation and OAuth handlers, tool list notifications and nested tool schemas.
 - Go and async Rust HTTP clients, an OpenAPI 3.1 document covering 23 operations and generated TypeScript types.
 - Console views for coding sessions, long-term memory and workspaces, connector registration and the embedded Workflow Kit editor.

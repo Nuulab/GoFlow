@@ -297,10 +297,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workflows/", s.corsMiddleware(s.handleWorkflow))
 	mux.HandleFunc("/.well-known/workflow/v1/webhook/", s.corsMiddleware(s.handleWorkflowWebhook))
 
-	// AI SDK (generate, stream, embed) & AI Gateway
+	// AI SDK (generate, stream, embed, media) & AI Gateway
 	mux.HandleFunc("/api/ai/generate", s.corsMiddleware(s.handleAIGenerate))
 	mux.HandleFunc("/api/ai/stream", s.corsMiddleware(s.handleAIStream))
 	mux.HandleFunc("/api/ai/embed", s.corsMiddleware(s.handleAIEmbed))
+	mux.HandleFunc("/api/ai/transcribe", s.corsMiddleware(s.handleAITranscribe))
+	mux.HandleFunc("/api/ai/speech", s.corsMiddleware(s.handleAISpeech))
+	mux.HandleFunc("/api/ai/images", s.corsMiddleware(s.handleAIImages))
 	mux.HandleFunc("/api/gateway/stats", s.corsMiddleware(s.handleGatewayStats))
 	mux.HandleFunc("/api/gateway/providers", s.corsMiddleware(s.handleGatewayProviders))
 	mux.HandleFunc("/api/gateway/generate", s.corsMiddleware(s.handleGatewayGenerate))

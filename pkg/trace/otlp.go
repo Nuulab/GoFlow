@@ -357,10 +357,20 @@ func encodeSpan(s SpanData) map[string]any {
 	}
 	switch s.Kind {
 	case KindLLM:
+		attrs = append(attrs, kv("gen_ai.operation.name", "chat"))
 		alias(AttrProvider, "gen_ai.system")
 		alias(AttrModel, "gen_ai.request.model")
 		alias(AttrTokensIn, "gen_ai.usage.input_tokens")
 		alias(AttrTokensOut, "gen_ai.usage.output_tokens")
+		alias(AttrCacheReadTokens, "gen_ai.usage.cache_read_input_tokens")
+		alias(AttrCacheWriteTokens, "gen_ai.usage.cache_creation_input_tokens")
+		alias(AttrReasoningTokens, "gen_ai.usage.reasoning_tokens")
+	case KindTool:
+		attrs = append(attrs, kv("gen_ai.operation.name", "execute_tool"))
+		alias(AttrTool, "gen_ai.tool.name")
+	case KindAgent:
+		attrs = append(attrs, kv("gen_ai.operation.name", "invoke_agent"))
+		alias(AttrAgentID, "gen_ai.agent.name")
 	case KindHTTP:
 		alias(AttrHTTPMethod, "http.request.method")
 		alias(AttrHTTPStatus, "http.response.status_code")

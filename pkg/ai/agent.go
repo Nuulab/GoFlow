@@ -69,15 +69,18 @@ type PendingApproval struct {
 
 // ToolLoopConfig configures a ToolLoopAgent (AI SDK v6 ToolLoopAgent equivalent).
 type ToolLoopConfig struct {
-	Guardrails   *Guardrails
-	Model        core.LLM
-	Instructions string
-	Tools        *tools.Registry
-	ToolChoice   *core.ToolChoice
-	Output       *OutputSpec
-	StopWhen     []StopCondition
-	PrepareStep  PrepareStepFunc
-	OnStepFinish func(StepResult)
+	Guardrails     *Guardrails
+	Model          core.LLM
+	Instructions   string
+	Tools          *tools.Registry
+	ToolChoice     *core.ToolChoice
+	Output         *OutputSpec
+	StopWhen       []StopCondition
+	PrepareStep    PrepareStepFunc
+	OnStepFinish   func(StepResult)
+	DynamicContext *DynamicContextConfig
+	DynamicTools   *DynamicToolsConfig
+	Compaction     *CompactionConfig
 	// NeedsApproval gates tools behind human approval. When a step contains
 	// gated calls, the other calls of that step still run immediately; the
 	// run stops with StoppedBy "approval" and ApproveAndResume answers the
@@ -373,6 +376,46 @@ func (a *ToolLoopAgent) loop(ctx context.Context, history []core.ChatMessage, pr
 		instructions := a.cfg.Instructions
 		toolChoice := a.cfg.ToolChoice
 		var activeTools map[string]bool
+
+		if a.cfg.Compaction != nil {
+			if compacted, ok := CompactMessages(sctx, res.Messages, *a.cfg.Compaction); ok {
+				res.Messages = compacted
+			}
+		}
+
+		query := latestUserQuery(res.Messages)
+		if dc := a.cfg.DynamicContext; dc != nil && dc.Retriever != nil && query != "" && (stepNum == 0 || dc.EveryStep) {
+			topK := dc.TopK
+			if topK <= 0 {
+				topK = 4
+			}
+			chunks, rerr := dc.Retriever.Retrieve(sctx, query, topK)
+			if rerr != nil {
+				stepSpan.End(rerr)
+				return res, fmt.Errorf("ai: dynamic context retrieval: %w", rerr)
+			}
+			if ctxBlock := formatDynamicContext(dc.Header, chunks); ctxBlock != "" {
+				if instructions != "" {
+					instructions += "\n\n" + ctxBlock
+				} else {
+					instructions = ctxBlock
+				}
+			}
+		}
+
+		if a.cfg.DynamicTools != nil && a.cfg.Tools != nil && query != "" {
+			selected, terr := a.cfg.DynamicTools.selectTools(sctx, a.cfg.Tools, query)
+			if terr != nil {
+				stepSpan.End(terr)
+				return res, fmt.Errorf("ai: dynamic tools selection: %w", terr)
+			}
+			if len(selected) > 0 {
+				activeTools = make(map[string]bool, len(selected))
+				for _, name := range selected {
+					activeTools[name] = true
+				}
+			}
+		}
 
 		if a.cfg.PrepareStep != nil {
 			override := a.cfg.PrepareStep(ctx, PrepareStepContext{

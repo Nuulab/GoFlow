@@ -36,7 +36,8 @@ See the [platform setup guide](PLATFORM.md) for model configuration, PostgreSQL,
 | --- | --- |
 | [Agents](https://www.goflowai.dev/docs/guide/agents) | ReAct-style agents that call tools from a registry, with lifecycle hooks, memory, streaming steps and plan-and-execute. |
 | [Tools](https://www.goflowai.dev/docs/guide/tools) | Typed Go tools and ready-made toolkits (web, data, math, file, shell, git), with a filesystem toolkit confined to allowed directories and a shell toolkit that runs commands with an allow-listed environment. |
-| [AI SDK](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/ai`: `GenerateText`, `StreamText`, `GenerateObject`, embeddings and tool loops that run independent tool calls concurrently. |
+| [AI SDK](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/ai`: `GenerateText`, `StreamText`, `GenerateObject`, embeddings, media (`Transcriber`/`SpeechSynthesizer`/`ImageGenerator`), `ToolLoopAgent` with `DynamicContext` (auto-RAG), `DynamicTools`, conversation compaction, guardrails, and `pkg/ai/cassette` record/replay testing. |
+| [RAG & Evals](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/rag` (pluggable `VectorStore` with in-memory, `pgvector` and Qdrant stores, `FileLoader`, `RecursiveChunk`/`MarkdownChunk`, Cohere/Voyage rerankers, RRF) and `pkg/eval` (dataset comparisons, exact & LLM-judge graders, cost/latency gates). |
 | [Model gateway](https://www.goflowai.dev/docs/guide/gateway) | `pkg/gateway`: one API over OpenAI, Anthropic, Gemini and the Vercel AI Gateway, with `provider/model` routing, ordered failover, bring-your-own-key and per-provider health, token and cost stats. |
 | [Connect](https://www.goflowai.dev/docs/guide/connect) | `pkg/connect`: managed OAuth, API-key and MCP connectors, installations, project links, short-lived tokens and signed webhook triggers. |
 | [Workspace](https://www.goflowai.dev/docs/guide/workspace) | `pkg/workspace`: durable, filesystem-first agent sessions with markdown instructions, skills and principal-scoped memory slots. |
@@ -221,12 +222,12 @@ console.log(text, result.output);
 | --- | --- |
 | `pkg/agent` | Agent runtime: tool loop, hooks, memory, multi-agent patterns |
 | `pkg/tools` | Tool registry, toolkits, sandboxed filesystem and shell tools |
-| `pkg/llm/openai`, `pkg/llm/anthropic`, `pkg/llm/gemini` | Provider clients with native tool calling |
-| `pkg/llm` | Ollama, Bedrock Converse and OpenAI Responses adapters |
-| `pkg/eval`, `pkg/rag` | Model comparisons, regression thresholds and document retrieval with citations |
+| `pkg/llm/openai`, `pkg/llm/anthropic`, `pkg/llm/gemini` | Provider clients with native tool calling, streaming, embeddings, and OpenAI media APIs (transcription, TTS, images) |
+| `pkg/llm` | Ollama, Bedrock `ConverseStream`, OpenAI Responses (all with true streaming), Voyage AI embeddings, and presets (Groq, DeepSeek, xAI, Mistral, Together, Perplexity, Cohere) |
+| `pkg/eval`, `pkg/rag` | Model comparisons, regression thresholds, pluggable `VectorStore` (`MemoryStore`, `PGVectorStore`, `QdrantStore`), `FileLoader`, smart chunkers, rerankers, and RRF |
 | `pkg/postgres` | PostgreSQL state storage and schema migrations |
-| `pkg/core` | The `LLM` interface, messages and tool-call types every provider implements |
-| `pkg/ai` | `GenerateText`, `StreamText`, `GenerateObject`, embeddings, `ToolLoopAgent` |
+| `pkg/core` | The `LLM`, `ToolLLM`, `Embedder`, `Transcriber`, `SpeechSynthesizer`, `ImageGenerator`, and multimodal message interfaces |
+| `pkg/ai`, `pkg/ai/cassette` | `GenerateText`, `StreamText`, `GenerateObject`, embeddings, `ToolLoopAgent` (`DynamicContext`, `DynamicTools`, compaction, guardrails), and record/replay cassette testing |
 | `pkg/gateway` | `provider/model` routing, failover, BYOK and usage stats |
 | `pkg/connect` | Connectors, installations, scoped tokens and webhook triggers |
 | `pkg/workspace` | Filesystem-first durable agent sessions, skills and memory slots |

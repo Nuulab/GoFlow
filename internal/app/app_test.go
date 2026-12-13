@@ -37,8 +37,13 @@ func TestNewLLM(t *testing.T) {
 	if _, _, err := NewLLM(LLMConfig{APIKey: "k"}); err == nil {
 		t.Fatal("api key without provider accepted")
 	}
-	if _, _, err := NewLLM(LLMConfig{Provider: "mistral", APIKey: "k"}); !errors.Is(err, config.ErrUnknownProvider) {
+	if _, _, err := NewLLM(LLMConfig{Provider: "bogus-provider", APIKey: "k"}); !errors.Is(err, config.ErrUnknownProvider) {
 		t.Fatalf("unknown provider: %v", err)
+	}
+	for _, p := range []string{"groq", "deepseek", "mistral", "grok", "together", "perplexity", "cohere"} {
+		if _, _, err := NewLLM(LLMConfig{Provider: p, APIKey: "k"}); err != nil {
+			t.Fatalf("preset %s failed: %v", p, err)
+		}
 	}
 	if _, _, err := NewLLM(LLMConfig{Provider: "openai"}); err == nil {
 		t.Fatal("openai without key accepted")

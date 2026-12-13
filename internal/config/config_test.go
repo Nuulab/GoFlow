@@ -88,7 +88,7 @@ cron:
 		t.Fatalf("cron.jobs = %+v, %v", jobs, err)
 	}
 
-	bad := writeFile(t, dir, "bad.yaml", "llm:\n  provider: mistral\n")
+	bad := writeFile(t, dir, "bad.yaml", "llm:\n  provider: bogus-provider\n")
 	if _, err := Load(newViper(), bad); !errors.Is(err, ErrUnknownProvider) {
 		t.Fatalf("unknown provider err = %v", err)
 	}

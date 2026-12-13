@@ -6,11 +6,15 @@ icon: BrainCircuit
 
 Every model client in GoFlow implements `core.LLM`, so agents, workflows and the AI SDK work with any provider. The three built-in clients talk to the providers' REST APIs with `net/http`; no vendor SDK is pulled in.
 
-| Provider | Package | Constructor | Default model | API key variable |
+| Provider | Package | Constructor | Default model | API key / auth |
 | --- | --- | --- | --- | --- |
-| [OpenAI](/docs/guide/llms/openai) | `pkg/llm/openai` | `openai.New(key, opts...)` | `gpt-4o` | `OPENAI_API_KEY` |
+| [OpenAI](/docs/guide/llms/openai) | `pkg/llm/openai` | `openai.New(key, opts...)` | `gpt-6.2-sol` | `OPENAI_API_KEY` |
 | [Anthropic](/docs/guide/llms/anthropic) | `pkg/llm/anthropic` | `anthropic.New(key, opts...)` | `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
 | [Gemini](/docs/guide/llms/gemini) | `pkg/llm/gemini` | `gemini.New(key, opts...)` | `gemini-3-flash-preview` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
+| Ollama, Bedrock, OpenAI Responses | `pkg/llm` | `&llm.Native{Provider, Model, ...}` | model required | Local / AWS SDK chain / `OPENAI_API_KEY` |
+| Azure OpenAI, Vertex AI, OpenRouter | `pkg/llm/openai`, `pkg/llm/gemini` | `openai.WithAzure`, `gemini.WithVertex`, `openai.WithBaseURL` | model required | `AZURE_OPENAI_API_KEY` / `GOOGLE_OAUTH_ACCESS_TOKEN` / `OPENROUTER_API_KEY` |
+| Groq, DeepSeek, xAI (Grok), Mistral, Together, Perplexity, Cohere | `pkg/llm` | `llm.NewPreset` / `llm.NewGroq`, `NewDeepSeek`, `NewXAI`, `NewMistral`, `NewTogether`, `NewPerplexity`, `NewCohere` | per-preset default | `<PROVIDER>_API_KEY` |
+| Voyage AI (Embeddings) | `pkg/llm` | `llm.NewVoyageEmbedder(key, model)` | `voyage-3` | `VOYAGE_API_KEY` |
 | [Your own](/docs/guide/llms/custom) | any | implement `core.LLM` | | |
 
 Passing an empty key makes the constructor read the environment variable. Constructors never fail; a missing or invalid key surfaces as an API error on the first call.
@@ -65,12 +69,17 @@ reply, err := llm.GenerateChat(ctx, []core.Message{
 
 | Option | Effect |
 | --- | --- |
-| `core.WithTemperature(t)` | Sampling temperature |
+| `core.WithTemperature(t)` | Sampling temperature (including explicit `0` for deterministic output) |
 | `core.WithMaxTokens(n)` | Output token limit (Anthropic defaults to 16000 when unset) |
 | `core.WithTopP(p)` | Nucleus sampling |
 | `core.WithStopSequences(s...)` | Stop sequences |
+| `core.WithPresencePenalty(p)` | Presence penalty (OpenAI and compatible endpoints) |
+| `core.WithFrequencyPenalty(p)` | Frequency penalty (OpenAI and compatible endpoints) |
+| `core.WithReasoningEffort(v)` | Reasoning effort level (`"low"`, `"medium"`, `"high"`) where supported |
+| `core.WithThinkingBudget(n)` | Extended thinking token budget where supported |
+| `core.WithPromptCache(key)` | Prompt cache key / cache control where supported |
 
-Zero values are not sent, so `WithTemperature(0)` leaves the provider default in place. `CallOptions` also has `PresencePenalty` and `FrequencyPenalty` fields, but no option functions set them and no built-in provider sends them.
+`WithTemperature(0)` sets `CallOptions.TemperatureSet` so deterministic zero-temperature calls are always sent to providers. All built-in clients and `llm.Native` adapters (Ollama, AWS Bedrock `ConverseStream`, OpenAI Responses) support incremental streaming via `StreamWithTools` and `StreamChat`, emit structured `*core.ProviderError` values, and automatically retry transient HTTP `408`/`429`/`5xx` responses before streaming begins.
 
 ### Streaming
 
@@ -111,9 +120,15 @@ type ToolStreamer interface {
 
 The channel yields events with `TextDelta` as text arrives, then exactly one final event with either `Response` (the full `ModelResponse`, including tool calls and usage) or `Err`.
 
-### Embeddings
+### Embeddings and media models
 
-The OpenAI and Gemini clients implement `core.Embedder` and `core.UsageEmbedder` (defaults `text-embedding-3-small` and `gemini-embedding-001`, set with `WithEmbeddingModel`). Anthropic has no embeddings API. See [Embeddings](/docs/guide/ai-sdk#embeddings).
+The OpenAI, Gemini, and Voyage AI (`llm.NewVoyageEmbedder`) clients implement `core.Embedder` and `core.UsageEmbedder` (with optional `Dimensions` on `core.EmbeddingRequest`). Anthropic has no embeddings API. See [Embeddings](/docs/guide/ai-sdk#embeddings).
+
+For audio and image workflows, `pkg/core` defines three provider-agnostic media interfaces implemented on `pkg/llm/openai` (and OpenAI-compatible endpoints such as Groq Whisper):
+
+- `core.Transcriber` — speech-to-text via `POST /audio/transcriptions` (`POST /api/ai/transcribe`).
+- `core.SpeechSynthesizer` — text-to-speech via `POST /audio/speech` (`POST /api/ai/speech`).
+- `core.ImageGenerator` — text-to-image via `POST /images/generations` (`POST /api/ai/images`).
 
 The ReAct [agent](/docs/guide/agents) does not use native tool calling; it only needs `core.LLM`.
 

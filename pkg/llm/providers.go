@@ -22,8 +22,8 @@ import (
 
 type object = map[string]any
 
-// Native supports Ollama /api/chat, Bedrock Converse and OpenAI Responses.
-// StreamChat provides a single buffered completion for these adapters.
+// Native supports Ollama /api/chat, Bedrock Converse and OpenAI Responses,
+// including incremental streaming via StreamWithTools and StreamChat.
 type Native struct {
 	Provider, Model, BaseURL, APIKey string
 	AWS                              aws.Config
@@ -53,13 +53,26 @@ func (c *Native) Stream(ctx context.Context, prompt string, opts ...core.Option)
 	return c.StreamChat(ctx, []core.Message{{Role: core.RoleUser, Content: prompt}}, opts...)
 }
 func (c *Native) StreamChat(ctx context.Context, messages []core.Message, opts ...core.Option) (<-chan string, error) {
-	text, err := c.GenerateChat(ctx, messages, opts...)
+	var r core.ModelRequest
+	for _, opt := range opts {
+		opt(&r.Options)
+	}
+	for _, m := range messages {
+		r.Messages = append(r.Messages, core.ChatMessage{Role: m.Role, Content: m.Content, Parts: m.Parts})
+	}
+	events, err := c.StreamWithTools(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	out := make(chan string, 1)
-	out <- text
-	close(out)
+	out := make(chan string, 16)
+	go func() {
+		defer close(out)
+		for ev := range events {
+			if ev.TextDelta != "" {
+				out <- ev.TextDelta
+			}
+		}
+	}()
 	return out, nil
 }
 

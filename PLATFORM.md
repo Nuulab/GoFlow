@@ -44,8 +44,11 @@ Set `GOFLOW_LLM_PROVIDER` and `GOFLOW_LLM_MODEL` or the corresponding `llm.provi
 | `ollama` | Supply a local model name. The client appends `/api/chat` to the base URL. |
 | `bedrock` | Supply a model ID, AWS region and credentials through the AWS SDK configuration chain. Requests use signed Converse calls. |
 | `responses` | Set the model and `OPENAI_API_KEY` for the OpenAI Responses endpoint. |
+| `groq`, `deepseek`, `xai`, `mistral`, `together`, `perplexity`, `cohere` | OpenAI-compatible presets with provider defaults (`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `TOGETHER_API_KEY`, `PERPLEXITY_API_KEY`, `COHERE_API_KEY`). Use `llm.NewVoyageEmbedder` for Voyage AI embeddings. |
 
-Ollama, Bedrock and Responses return one buffered completion when streaming. The other adapters can emit incremental text, reasoning or tool argument deltas when supported by the provider. Replayable provider requests can retry twice on HTTP 408, 429 and 5xx before a stream begins. A Retry-After beyond 30 seconds returns control to the caller. Go callers can inspect `*core.ProviderError` with `errors.As`.
+All native adapters — including Ollama (`/api/chat` NDJSON), AWS Bedrock (`ConverseStream`), and OpenAI Responses (SSE) — support incremental streaming via `StreamWithTools` and `StreamChat`, emitting text, reasoning, and tool-argument deltas where supported by the provider. Replayable provider requests can retry twice on HTTP 408, 429 and 5xx before a stream begins. A Retry-After beyond 30 seconds returns control to the caller. Go callers can inspect `*core.ProviderError` with `errors.As`.
+
+Media generation and speech interfaces live in [pkg/core/media.go](pkg/core/media.go) (`core.Transcriber`, `core.SpeechSynthesizer`, `core.ImageGenerator`), implemented on `pkg/llm/openai` and exposed at `POST /api/ai/transcribe`, `POST /api/ai/speech`, and `POST /api/ai/images`.
 
 Use `messages` in place of a simple prompt for multimodal input. A user message can include ordered `parts` of type `text`, `image`, `audio` or `file`. Use a provider-supported URL or supply `mime` and base64 `data` without a data URI prefix. Model support varies.
 
@@ -63,7 +66,9 @@ Model-specific controls include `prompt_cache`, `thinking_budget` and `reasoning
 
 - [Guardrails](pkg/ai/guardrails.go) run on generation text. Set `GOFLOW_MASK_PII=1` for email and US SSN patterns or supply a Go regular expression in `GOFLOW_BLOCK_PATTERN`. Output checks buffer streamed text before release. Binary attachments and arbitrary application data require separate handling.
 - [Evaluations](pkg/eval/eval.go) compare a dataset against model variants using `eval.Exact`, `eval.Judge` or a custom grader. `eval.Compare` reports scores, latency and estimated token costs and returns an error below the requested mean score.
-- [Retrieval](pkg/rag/rag.go) uses an in-memory `rag.Index` with a `core.Embedder`. Ingest text with a chunk size and overlap in runes. Search accepts metadata filters and a reranking function. Cite a hit using its document ID and zero-based, end-exclusive rune offsets.
+- [Retrieval](pkg/rag/rag.go) uses a pluggable `rag.VectorStore` (in-memory default, [PGVectorStore](pkg/rag/pgvector.go), or HTTP [QdrantStore](pkg/rag/qdrant.go)) with `core.Embedder`. Load local files via [FileLoader](pkg/rag/loaders.go) (`LoadGlob` with `**`, Markdown, HTML, CSV), split with `RecursiveChunk` or `MarkdownChunk`, fuse lists with `ReciprocalRankFusion`, and rerank with `CohereReranker` or `VoyageReranker`.
+- [Dynamic agent primitives](pkg/ai/dynamic.go) add `DynamicContext` (auto-RAG via `rag.Index.AsContextRetriever`), `DynamicTools` (embedding-based top-K tool selection with pinned tools), and token-budgeted conversation `Compaction` to `ai.ToolLoopAgent`.
+- [Cassette testing](pkg/ai/cassette/cassette.go) records and replays LLM HTTP traffic (scrubbing secret headers) and `core.ToolLLM` turns offline for deterministic CI tests.
 - [MCP](pkg/mcp/client.go) exposes resources, prompts and tool notifications. Use `ConnectWithOptions` for roots, SDK sampling and elicitation callbacks, and an OAuth handler. HTTP notifications use the SDK's stream transport. A terminated stdio process requires a new connection.
 
 ## Share jobs and state with PostgreSQL

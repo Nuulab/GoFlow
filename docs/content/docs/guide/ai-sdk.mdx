@@ -329,9 +329,20 @@ for i, v := range docs.Embeddings {
 | --- | --- | --- |
 | `openai.New(key)` | `text-embedding-3-small` | `POST /v1/embeddings`, batches of 2048, reports usage. `openai.WithEmbeddingModel(...)` to change. |
 | `gemini.New(key)` | `gemini-embedding-001` | `embedContent` / `batchEmbedContents` (batches of 100). Queries use `RETRIEVAL_QUERY`, documents `RETRIEVAL_DOCUMENT`. `gemini.WithEmbeddingModel(...)` to change. |
+| `llm.NewVoyageEmbedder(key, model)` | `voyage-3` | `POST /v1/embeddings` on Voyage AI with `input_type` (`document`/`query`) and `output_dimension`. |
 | `gw.EmbeddingModel("openai/text-embedding-3-small")` | per provider | Failover across embedding-capable providers. `""` or `"default"` uses each provider's default. |
 
 Anthropic has no embeddings API, so `anthropic.Client` does not implement `core.Embedder`.
+
+## Dynamic context, semantic tools, RAG & compaction
+
+`ToolLoopAgent` supports three composable runtime primitives inspired by modular RAG/agent frameworks:
+
+- **Auto-RAG (`DynamicContext`):** Attach `DynamicContext: &ai.DynamicContextConfig{Retriever: idx.AsContextRetriever(nil, nil), TopK: 4}` to automatically retrieve relevant chunks for the latest user message and inject them into the system instructions.
+- **Semantic tool selection (`DynamicTools`):** Attach `DynamicTools: &ai.DynamicToolsConfig{Embedder: embedder, TopK: 5, Pinned: []string{"audit_log"}}` so large tool registries only send the top-K semantically relevant tool schemas per prompt.
+- **Conversation compaction (`Compaction`):** Attach `Compaction: &ai.CompactionConfig{MaxTokens: 12000, KeepRecent: 6, Summarizer: model}` to automatically summarize older turns before exceeding the context window while keeping leading system prompts and recent tool-call pairs intact.
+- **Production RAG (`pkg/rag`):** Use pluggable `rag.VectorStore` backends (`rag.NewMemoryStore()`, `rag.NewPGVectorStore(pool, table)`, or HTTP `rag.NewQdrantStore(cfg)`), load directories with `rag.FileLoader{Root: dir}.LoadGlob("**/*.md")` (plain text, Markdown, HTML, CSV), chunk cleanly with `rag.RecursiveChunk` or `rag.MarkdownChunk`, fuse lists with `rag.ReciprocalRankFusion`, and rerank with `rag.CohereReranker` or `rag.VoyageReranker`.
+- **Record-and-replay testing (`pkg/ai/cassette`):** Wrap an `http.RoundTripper` (`cassette.NewTransport`) or `core.ToolLLM` (`cassette.WrapModel`) in `ModeAuto`/`ModeRecord`/`ModeReplay` to record live interactions once (with secret headers scrubbed) and replay them offline in CI.
 
 ## Configuration
 
@@ -354,6 +365,9 @@ The GoFlow server exposes the same primitives:
 | `POST /api/ai/generate` | `ai.GenerateText` | `client.ai.generateText()`, `client.ai.generateObject()` |
 | `POST /api/ai/stream` (SSE) | `ai.StreamText` | `client.ai.streamText()` |
 | `POST /api/ai/embed` | `ai.Embed` / `ai.EmbedMany` | `client.ai.embed()`, `client.ai.embedMany()` |
+| `POST /api/ai/transcribe` | `core.Transcriber` | REST JSON (`audio` base64, `language`, `model`) |
+| `POST /api/ai/speech` | `core.SpeechSynthesizer` | REST JSON (`text`, `voice`, `format`, `model`) |
+| `POST /api/ai/images` | `core.ImageGenerator` | REST JSON (`prompt`, `size`, `quality`, `n`, `model`) |
 
 Requests use snake_case fields (`prompt`, `messages`, `tools`, `tool_choice`, `output`, `max_steps`, `model`, `gateway`). `tools` is a list of tool **names** resolved from the server's registry. When `model` or `gateway` routing is set the call goes through the [AI Gateway](/docs/guide/gateway); otherwise the server's default LLM is used. `/api/ai/embed` needs an embedding-capable model: the OpenAI and Gemini clients and gateway-routed models implement `core.Embedder`.
 

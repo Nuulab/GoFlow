@@ -1909,4 +1909,36 @@ export const apiEndpoints: ApiEndpoint[] = [
     stream: 'sse',
     response: { type: 'done', text: 'All tests passed.' },
   },
+  {
+    id: 'ai.transcribe',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/transcribe',
+    summary: 'Transcribe audio to text',
+    description:
+      'Speech-to-text transcription using a configured core.Transcriber provider (e.g. OpenAI Whisper or Groq Whisper). Accepts base64-encoded audio bytes.',
+    body: { audio: 'UklGRiQAAABXQVZF', filename: 'clip.wav', language: 'en', model: 'whisper-1' },
+    response: { text: 'Hello from GoFlow.', language: 'en', duration: 1.4, model: 'whisper-1', provider: 'openai' },
+  },
+  {
+    id: 'ai.speech',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/speech',
+    summary: 'Synthesize speech from text',
+    description:
+      'Text-to-speech synthesis using a configured core.SpeechSynthesizer provider. Returns base64-encoded audio bytes and MIME type.',
+    body: { text: 'Welcome to GoFlow.', voice: 'alloy', format: 'mp3', model: 'tts-1' },
+    response: { audio: 'SUQzAwAAAA==', mime: 'audio/mpeg', format: 'mp3', model: 'tts-1', provider: 'openai' },
+  },
+  {
+    id: 'ai.images',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/images',
+    summary: 'Generate images from text',
+    description: 'Text-to-image generation using a configured core.ImageGenerator provider (e.g. OpenAI gpt-image-1).',
+    body: { prompt: 'A minimalist gopher running through a workflow graph', size: '1024x1024', n: 1 },
+    response: { images: [{ data: 'iVBORw0KGgo=', mime: 'image/png' }], model: 'gpt-image-1', provider: 'openai' },
+  },
 ];
