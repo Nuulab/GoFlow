@@ -29,6 +29,7 @@ This release adds PostgreSQL-backed deployments, expands model support and intro
 
 ### Security
 
+- CI and release builds select the latest Go 1.26 patch so the vulnerability scan and published binaries use the same patched standard library.
 - The documentation site uses a fresh script nonce for each HTML response. The desktop connection screen loads embedded scripts and styles and blocks native form submissions.
 
 ### Breaking changes

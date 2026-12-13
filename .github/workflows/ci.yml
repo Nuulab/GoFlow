@@ -42,7 +42,8 @@ jobs:
           fi
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
       - name: gofmt
         run: |
           unformatted=$(gofmt -l $(git ls-files '*.go'))
@@ -178,7 +179,8 @@ jobs:
       - run: cargo test --locked
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
       - name: Exercise the Rust client against the Go server
         run: |
           go build -o "$RUNNER_TEMP/goflow" ../../cmd/goflow
@@ -200,7 +202,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
       - uses: pnpm/action-setup@v4
         with:
           version: 12.29.0
@@ -208,9 +211,14 @@ jobs:
         with:
           node-version: 26
       - run: pnpm --dir sdk/js install --frozen-lockfile
-      - run: make openapi && git diff --exit-code -- sdk/openapi.json sdk/js/src/openapi.ts
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-      - run: |
+      - name: Verify generated OpenAPI and TypeScript files
+        run: make openapi && git diff --exit-code -- sdk/openapi.json sdk/js/src/openapi.ts
+      - name: Scan Go code and dependencies
+        run: |
+          go version
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Audit JavaScript production dependencies
+        run: |
           for dir in ui docs sdk/js sdk/workflow-kit bench/vercel-ai; do
             pnpm --dir "$dir" audit --prod --audit-level high
           done
