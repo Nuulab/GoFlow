@@ -2,7 +2,7 @@
 
 All notable changes to `@nuulab/goflow` are documented here.
 
-## 0.5.0 - Unreleased
+## 0.5.0 - 2026-12-12
 
 ### Added
 

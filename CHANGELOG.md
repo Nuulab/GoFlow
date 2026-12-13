@@ -2,7 +2,7 @@
 
 All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, the Rust client, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-12
 
 This release adds PostgreSQL-backed deployments, expands model support and introduces Go and Rust HTTP clients. Read the [0.5 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-5) before upgrading applications that import GoFlow packages.
 
@@ -196,6 +196,7 @@ GoFlow's first public release, and the largest so far: an MCP platform, long-ter
 
 - First release: agents with OpenAI, Anthropic, Gemini and local models; code-first durable workflows with retries, pause/resume and signals; Redis/Dragonfly job queues with priorities and a dead-letter queue; a monitoring dashboard; the developer CLI; and the JavaScript SDK.
 
+[0.5.0]: https://github.com/Nuulab/GoFlow/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/nuulab/goflow/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nuulab/goflow/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nuulab/goflow/compare/v0.1.2...v0.2.0

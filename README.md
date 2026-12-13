@@ -267,7 +267,7 @@ The docs site source lives in [`docs/`](docs/README.md); run it locally with `cd
 
 ## Changelog and versioning
 
-See [CHANGELOG.md](CHANGELOG.md) for what changed in each release. Every part of GoFlow (the Go module, server, console, CLI and npm packages) shares one version number; the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning) explains what each kind of release may change, and the [0.3 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-3) covers recent releases.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release. The Go module, server, console, CLI and SDKs share one version number. The [versioning policy](https://www.goflowai.dev/docs/changelog/versioning) explains how releases are numbered. Check the [0.5 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-5) for breaking changes and migration steps.
 
 ## Contributing
 

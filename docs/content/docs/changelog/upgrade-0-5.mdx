@@ -4,7 +4,15 @@ description: Prepare a GoFlow 0.4 application for the 0.5 changes to public Go p
 icon: ArrowUpRight
 ---
 
-GoFlow 0.5.0 is in development. The latest published release is [0.4.0](https://github.com/nuulab/goflow/releases/tag/v0.4.0). To test this version before it is tagged, run `go install ./cmd/goflow` from a checkout of the 0.5 source.
+[GoFlow 0.5.0](https://github.com/Nuulab/GoFlow/releases/tag/v0.5.0) removes several public Go packages. Check the migration table below before updating dependencies.
+
+```sh
+go get github.com/nuulab/goflow@v0.5.0
+go mod tidy
+go test ./...
+go install github.com/nuulab/goflow/cmd/goflow@v0.5.0
+goflow --version
+```
 
 ## Check imports before upgrading
 
@@ -32,6 +40,14 @@ PostgreSQL is optional. Existing Redis deployments can keep their settings. To s
 If you enable Connect encryption, save the same base64-encoded 32-byte `GOFLOW_CONNECT_KEY` for every process. Back up existing Connect files before changing stores. The PostgreSQL snapshot starts independently of the file.
 
 ## Update clients and docs
+
+With GitHub Packages configured, upgrade both JavaScript packages together.
+
+```sh
+pnpm add @nuulab/goflow@0.5.0 @nuulab/workflow-kit@0.5.0
+```
+
+Go clients can import `github.com/nuulab/goflow/sdk/go` from the updated module. Rust users can add the local `sdk/rust` crate from a checkout of the `v0.5.0` tag.
 
 Handle the new `reasoning-delta` and `tool-delta` stream events in exhaustive TypeScript switches. Use the pnpm version pinned in each JavaScript package when developing from source.
 
