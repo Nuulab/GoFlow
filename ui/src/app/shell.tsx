@@ -1,5 +1,6 @@
 // The app shell: sidebar, 48px top bar, banner stack, content.
 // The page never scrolls as a whole; each column scrolls on its own.
+import { version as consoleVersion } from '../../package.json';
 import { onlineManager, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronsLeft,
@@ -152,7 +153,7 @@ function Sidebar() {
       <SidebarHeader collapsed={collapsed} />
       <SidebarNav collapsed={collapsed} />
       <div className={cn('flex h-10 shrink-0 items-center justify-between border-t border-sidebar-border px-3', collapsed && 'justify-center px-0')}>
-        {!collapsed && <span className="text-2xs text-subtle-foreground">Console 0.2.0</span>}
+        {!collapsed && <span className="text-2xs text-subtle-foreground">Console {consoleVersion}</span>}
         <Tooltip content={`${collapsed ? 'Expand' : 'Collapse'} sidebar (${modKey} \\)`} side="right">
           <Button variant="ghost" size="icon-sm" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setPrefs({ sidebarCollapsed: !collapsed })}>
             {collapsed ? <ChevronsRight /> : <ChevronsLeft />}

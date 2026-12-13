@@ -1,3 +1,4 @@
+import { version } from '../../package.json';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +12,7 @@ describe('console shell', () => {
     installFetch({ session: { mode: 'off', authenticated: true, password_configured: false } });
     renderApp('/');
     expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
+    expect(screen.getByText(`Console ${version}`)).toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: 'Main' });
     for (const name of ['Traces', 'Workflows', 'Queues', 'Automations', 'Agents', 'Tools', 'Gateway', 'Projects', 'Missions', 'Approvals', 'Settings']) {
       expect(within(nav).getByRole('link', { name: new RegExp(`^${name}`) })).toBeInTheDocument();

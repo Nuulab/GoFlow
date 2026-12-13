@@ -1,6 +1,6 @@
 import { appDescription, appName, githubUrl, siteUrl } from '@/lib/shared';
 import { docsLlms } from '@/lib/source';
-import { GOFLOW_VERSION } from '@/lib/version';
+import { BUILD_VERSION } from '@/lib/version';
 
 export const revalidate = false;
 
@@ -8,7 +8,7 @@ export async function GET() {
   const base = (await docsLlms.serve('/llms-full.txt'))!;
   const body = await base.text();
   const header = [
-    `# ${appName} — Complete Documentation (v${GOFLOW_VERSION})`,
+    `# ${appName} — Complete Documentation (v${BUILD_VERSION})`,
     '',
     `> ${appDescription}`,
     '',

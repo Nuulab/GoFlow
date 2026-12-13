@@ -10,13 +10,13 @@ icon: Download
 | --- | --- |
 | Go 1.26+ | Everything (minimum version in `go.mod`) |
 | LLM API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | Real model calls |
-| DragonflyDB or Redis | Durable and shared queues, dead-letter queue, workflow persistence, event log, distributed locks (without it the queue is in-memory) |
+| PostgreSQL, DragonflyDB or Redis | Durable shared queues and workflow persistence. PostgreSQL support in the server starts with 0.5. |
 | Docker | Container deployments |
 
 ## As a library
 
 ```bash
-go get github.com/nuulab/goflow@v0.4.0   # or @latest
+go get github.com/nuulab/goflow@latest
 ```
 
 Import only the packages you use, for example `github.com/nuulab/goflow/pkg/agent` and `github.com/nuulab/goflow/pkg/queue`. The module path is `github.com/nuulab/goflow`.
@@ -24,7 +24,7 @@ Import only the packages you use, for example `github.com/nuulab/goflow/pkg/agen
 ## The goflow CLI
 
 ```bash
-go install github.com/nuulab/goflow/cmd/goflow@v0.4.0   # or @latest
+go install github.com/nuulab/goflow/cmd/goflow@latest
 goflow --version
 ```
 

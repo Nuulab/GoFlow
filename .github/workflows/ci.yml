@@ -33,6 +33,13 @@ jobs:
       GOFLOW_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+      - name: Reject tracked macOS metadata
+        run: |
+          metadata=$(git ls-files -- ':(glob)**/._*' ':(glob)**/.DS_Store')
+          if [ -n "$metadata" ]; then
+            printf 'Remove these macOS metadata files from Git:\n%s\n' "$metadata"
+            exit 1
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

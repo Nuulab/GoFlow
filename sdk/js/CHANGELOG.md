@@ -2,6 +2,15 @@
 
 All notable changes to `@nuulab/goflow` are documented here.
 
+## 0.5.0 - Unreleased
+
+### Added
+
+- `ChatMessage.parts` accepts typed text, image, audio and file content through `ContentPart`.
+- Generation options include `prompt_cache`, `reasoning_effort` and `thinking_budget`. Embedding options include `dimensions`.
+- Usage reports optional cache read, cache write and reasoning token counts. Stream consumers can handle `reasoning-delta` and `tool-delta` events. Update exhaustive switches to cover both.
+- `ApiPaths`, `ApiComponents` and `ApiOperations` expose TypeScript types generated from GoFlow's OpenAPI document.
+
 ## 0.4.0
 
 ### Added

@@ -12,10 +12,13 @@ A release versions all of these together, so their numbers always match:
 
 | Part | Where it comes from | How to see its version |
 | --- | --- | --- |
-| Go module `github.com/nuulab/goflow` | `go get github.com/nuulab/goflow@v0.3.0` | `go list -m github.com/nuulab/goflow` |
+| Go module `github.com/nuulab/goflow` | `go get github.com/nuulab/goflow@latest` | `go list -m github.com/nuulab/goflow` |
 | Server and embedded console | `cmd/server`, Docker image | `GET /health` → `"version"` |
-| `goflow` CLI | `go install github.com/nuulab/goflow/cmd/goflow@v0.3.0` | `goflow --version` |
+| `goflow` CLI | `go install github.com/nuulab/goflow/cmd/goflow@latest` | `goflow --version` |
 | Factory binaries (`goflow-sandboxd`, `goflow-runner`, …) | `cmd/goflow-*` | built with the same version stamp |
+| Go HTTP client | `github.com/nuulab/goflow/sdk/go` | Same Go module version |
+| Rust HTTP client | Local `goflow-client` crate | `sdk/rust/Cargo.toml` |
+| OpenAPI contract | `GET /openapi.json` | `info.version` |
 | JS SDK `@nuulab/goflow` | npm (GitHub Packages) | `package.json` |
 | `@nuulab/workflow-kit` | npm (GitHub Packages) | `package.json` |
 
@@ -50,10 +53,10 @@ Packages under `pkg/` are public API and follow this policy. Packages under `int
 
 ## How a release is made
 
-1. The `[Unreleased]` changes in [`CHANGELOG.md`](https://github.com/nuulab/goflow/blob/main/CHANGELOG.md) get the new version and date.
-2. `pkg/version.Release`, `sdk/js`, `sdk/workflow-kit`, `ui` and `docs/lib/version.ts` are set to the new version. A test (`TestVersionsAgree` in `pkg/version`) fails if any of them disagree.
-3. The release is tagged `vX.Y.Z` and published on GitHub; publishing builds and pushes the npm packages.
-4. Binaries and images are built with `-ldflags "-X github.com/nuulab/goflow/pkg/version.Version=vX.Y.Z"` (the Dockerfiles take `--build-arg VERSION=vX.Y.Z`).
+1. Set the next version in `pkg/version.Release`, the JS SDK, Workflow Kit, console and Rust manifests, and `docs/lib/version.ts`. Set `GOFLOW_VERSION_RELEASED` to false and keep installation examples on the latest published version.
+2. Record changes under that version marked **Unreleased** in both changelogs. Document breaking changes and migration steps. Refresh the Rust lockfile, run `make openapi` and rebuild the console with `make ui`.
+3. Run `go test ./pkg/version` to check the versioned files. When cutting the release, date the changelogs, update the docs release flag and tag the reviewed commit as `vX.Y.Z`.
+4. Publish through the configured release workflows. Release binaries and images use the version stamp `-ldflags "-X github.com/nuulab/goflow/pkg/version.Version=vX.Y.Z"`.
 
 A build from a source checkout without a version stamp reports `vX.Y.Z-dev`, where `X.Y.Z` is the release being developed.
 
@@ -62,11 +65,11 @@ A build from a source checkout without a version stamp reports `vX.Y.Z-dev`, whe
 ```go title="version.go"
 import "github.com/nuulab/goflow/pkg/version"
 
-fmt.Println(version.String()) // "v0.3.0", or "v0.3.0-dev" for an unstamped build
+fmt.Println(version.String()) // "v0.4.0", or "v0.5.0-dev" for an unstamped build
 info := version.Get()         // Version, Release, GoVersion, Commit, Modified
 ```
 
 ```ts title="health.ts"
 const res = await fetch(`${GOFLOW_URL}/health`);
-const { version } = await res.json(); // "v0.3.0"
+const { version } = await res.json(); // "v0.4.0"
 ```

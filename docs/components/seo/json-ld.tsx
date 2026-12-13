@@ -8,7 +8,7 @@ import {
   organizationUrl,
   siteUrl,
 } from '@/lib/shared';
-import { GOFLOW_VERSION } from '@/lib/version';
+import { BUILD_VERSION, STABLE_VERSION } from '@/lib/version';
 
 export interface FaqItem {
   question: string;
@@ -50,7 +50,7 @@ export const HOME_FAQS: FaqItem[] = [
   {
     question: 'How is GoFlow licensed and how do I install it?',
     answer:
-      `GoFlow is open-source under the MIT License. Install the Go module with "go get github.com/nuulab/goflow@v${GOFLOW_VERSION}", install the CLI with "go install github.com/nuulab/goflow/cmd/goflow@v${GOFLOW_VERSION}", or scaffold a custom software factory with "goflow factory init".`,
+      `GoFlow is open-source under the MIT License. Install the Go module with "go get github.com/nuulab/goflow@v${STABLE_VERSION}", install the CLI with "go install github.com/nuulab/goflow/cmd/goflow@v${STABLE_VERSION}", or scaffold a custom software factory with "goflow factory init".`,
   },
 ];
 
@@ -100,9 +100,9 @@ export function HomeJsonLd() {
         description: appDescription,
         applicationCategory: 'DeveloperApplication',
         operatingSystem: 'Linux, macOS, Windows',
-        softwareVersion: GOFLOW_VERSION,
+        softwareVersion: STABLE_VERSION,
         url: `${siteUrl}/`,
-        downloadUrl: `${githubUrl}/releases/tag/v${GOFLOW_VERSION}`,
+        downloadUrl: `${githubUrl}/releases/tag/v${STABLE_VERSION}`,
         codeRepository: githubUrl,
         license: `${githubUrl}/blob/main/LICENSE`,
         programmingLanguage: ['Go', 'TypeScript'],
@@ -172,7 +172,7 @@ export function DocPageJsonLd({
         description: description ?? appDescription,
         url: fullUrl,
         image: fullImageUrl,
-        version: GOFLOW_VERSION,
+        version: BUILD_VERSION,
         inLanguage: 'en-US',
         author: {
           '@type': 'Organization',

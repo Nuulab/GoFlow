@@ -2,6 +2,7 @@
 // (pkg/api/server.go `Handler()` and pkg/api/mcp.go). Shapes mirror the Go
 // handlers and the JSON tags of the structs they serialize. Used by
 // <ApiPlayground />.
+import { BUILD_VERSION } from './version';
 import type { ApiEndpoint, ApiGroup } from './api-types';
 
 export const apiGroups: ApiGroup[] = [
@@ -1837,7 +1838,7 @@ export const apiEndpoints: ApiEndpoint[] = [
     path: '/ready',
     summary: 'Readiness probe',
     description: 'Returns 200 when the workflow engine and queue are initialized, or 503 if any core subsystem is unavailable.',
-    response: { status: 'ready', version: 'v0.4.0', checks: { engine: 'ok', queue: 'ok' } },
+    response: { status: 'ready', version: `v${BUILD_VERSION}`, checks: { engine: 'ok', queue: 'ok' } },
   },
   {
     id: 'memory.add',
