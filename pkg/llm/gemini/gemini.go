@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nuulab/goflow/pkg/core"
@@ -22,6 +23,7 @@ const DefaultEmbeddingModel = "gemini-embedding-001"
 // Client implements core.LLM, core.ToolLLM, core.ToolStreamer and
 // core.Embedder for Google Gemini.
 type Client struct {
+	vertex         bool
 	apiKey         string
 	baseURL        string
 	model          string
@@ -116,7 +118,7 @@ func (c *Client) EmbeddingModel() string { return c.embeddingModel }
 func toChatMessages(messages []core.Message) []core.ChatMessage {
 	out := make([]core.ChatMessage, 0, len(messages))
 	for _, m := range messages {
-		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content, Parts: m.Parts})
 	}
 	return out
 }
@@ -183,4 +185,17 @@ func (c *Client) StreamChat(ctx context.Context, messages []core.Message, opts .
 		}
 	}()
 	return ch, nil
+}
+
+func WithHTTPClient(h *http.Client) Option {
+	return func(c *Client) {
+		if h != nil {
+			c.httpClient = h
+		}
+	}
+}
+
+// WithVertex selects a Vertex publisher URL and OAuth bearer authentication.
+func WithVertex(baseURL string) Option {
+	return func(c *Client) { c.vertex = true; c.baseURL = strings.TrimRight(baseURL, "/") }
 }

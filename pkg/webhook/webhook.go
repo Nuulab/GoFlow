@@ -361,7 +361,8 @@ func (h *WebhookHandler) List() []*WebhookConfig {
 	defer h.mu.RUnlock()
 	result := make([]*WebhookConfig, 0, len(h.hooks))
 	for _, cfg := range h.hooks {
-		result = append(result, cfg)
+		copy := *cfg
+		result = append(result, &copy)
 	}
 	return result
 }

@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -67,6 +68,7 @@ type Histogram struct {
 	labels  map[string]string
 	count   uint64
 	sum     float64
+	counts  []uint64
 	buckets []float64
 }
 
@@ -190,6 +192,14 @@ func (h *Histogram) Observe(v float64) {
 	h.mu.Lock()
 	h.count++
 	h.sum += v
+	if h.counts == nil {
+		h.counts = make([]uint64, len(h.buckets))
+	}
+	for i, b := range h.buckets {
+		if v <= b {
+			h.counts[i]++
+		}
+	}
 	h.mu.Unlock()
 }
 
@@ -237,8 +247,8 @@ func (m *Metrics) Handler() http.Handler {
 		writeMetric(w, "goflow_queue_depth", m.QueueDepth.Value())
 
 		// Job duration histogram
-		writeMetric(w, "goflow_job_duration_seconds_count", float64(m.JobDuration.Count()))
-		writeMetric(w, "goflow_job_duration_seconds_sum", m.JobDuration.Sum())
+		m.JobDuration.write(w)
+		m.WorkflowDuration.write(w)
 
 		// Workers
 		writeMetric(w, "goflow_workers_active", m.WorkersActive.Value())
@@ -286,4 +296,20 @@ func ObserveJobDuration(start time.Time) {
 
 func SetQueueDepth(v float64) {
 	DefaultMetrics.QueueDepth.Set(v)
+}
+
+func (h *Histogram) write(w http.ResponseWriter) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	fmt.Fprintf(w, "# TYPE %s histogram\n", h.name)
+	for i, b := range h.buckets {
+		var n uint64
+		if h.counts != nil {
+			n = h.counts[i]
+		}
+		fmt.Fprintf(w, "%s_bucket{le=%q} %d\n", h.name, formatFloat(b), n)
+	}
+	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", h.name, h.count)
+	writeMetric(w, h.name+"_count", float64(h.count))
+	writeMetric(w, h.name+"_sum", h.sum)
 }

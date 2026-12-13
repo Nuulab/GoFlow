@@ -1,7 +1,7 @@
 // The console's screens, in sidebar order. Used by the sidebar,
 // the command palette, the `g` shortcuts and the breadcrumbs.
 import {
-  Bot,
+  Bot, Terminal, Brain, MessagesSquare, Plug,
   ChartGantt,
   CircleCheckBig,
   FolderKanban,
@@ -46,6 +46,14 @@ export const navGroups: NavGroup[] = [
       { id: 'tools', label: 'Tools', to: '/tools', icon: Wrench, goKey: 'l', description: 'Tool catalog, custom tools and MCP servers.' },
       { id: 'gateway', label: 'Gateway', to: '/gateway', icon: Waypoints, goKey: 'y', description: 'Model providers, latency and estimated cost.' },
       { id: 'workflow-kit', label: 'Workflow Kit', to: '/workflow-kit', icon: Workflow, goKey: 'k', description: "Your users' workflows and runs, by tenant." },
+    ],
+  },
+  {
+    id:'runtime', label:'Develop', items:[
+      { id:'harness', label:'Coding Harness', to:'/harness', icon:Terminal, description:'Open Coding Harness.' },
+      { id:'memory', label:'Memory', to:'/memory', icon:Brain, description:'Open Memory.' },
+      { id:'workspace', label:'Workspace', to:'/workspace', icon:MessagesSquare, description:'Open Workspace.' },
+      { id:'connect', label:'Connect', to:'/connect', icon:Plug, description:'Open Connect.' },
     ],
   },
   {

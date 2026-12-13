@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/nuulab/goflow/pkg/llm/internal/request"
+
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/llm/internal/sse"
 )
@@ -32,6 +34,7 @@ type systemContent struct {
 }
 
 type toolGenerateRequest struct {
+	Cache             string                `json:"cachedContent,omitempty"`
 	Contents          []toolContent         `json:"contents"`
 	SystemInstruction *systemContent        `json:"systemInstruction,omitempty"`
 	Tools             []any                 `json:"tools,omitempty"`
@@ -45,6 +48,8 @@ type toolContent struct {
 }
 
 type toolPart struct {
+	Inline           any                   `json:"inlineData,omitempty"`
+	File             any                   `json:"fileData,omitempty"`
 	Text             string                `json:"text,omitempty"`
 	Thought          bool                  `json:"thought,omitempty"`
 	ThoughtSignature string                `json:"thoughtSignature,omitempty"`
@@ -65,6 +70,7 @@ type geminiFunctionResult struct {
 }
 
 type toolGenerationConfig struct {
+	Thinking         any      `json:"thinkingConfig,omitempty"`
 	Temperature      *float64 `json:"temperature,omitempty"`
 	TopP             *float64 `json:"topP,omitempty"`
 	MaxOutputTokens  *int     `json:"maxOutputTokens,omitempty"`
@@ -74,6 +80,7 @@ type toolGenerationConfig struct {
 }
 
 type usageMetadata struct {
+	Cached               int `json:"cachedContentTokenCount"`
 	PromptTokenCount     int `json:"promptTokenCount"`
 	CandidatesTokenCount int `json:"candidatesTokenCount"`
 	ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
@@ -89,7 +96,7 @@ func (u *usageMetadata) core() core.Usage {
 	if total == 0 {
 		total = u.PromptTokenCount + out
 	}
-	return core.Usage{InputTokens: u.PromptTokenCount, OutputTokens: out, TotalTokens: total}
+	return core.Usage{CacheReadTokens: u.Cached, ReasoningTokens: u.ThoughtsTokenCount, InputTokens: u.PromptTokenCount, OutputTokens: out, TotalTokens: total}
 }
 
 type toolGenerateResponse struct {
@@ -180,6 +187,16 @@ func (c *Client) buildPayload(req core.ModelRequest) toolGenerateRequest {
 		if m.Content != "" {
 			parts = append(parts, toolPart{Text: m.Content})
 		}
+		for _, p := range m.Parts {
+			switch {
+			case p.Type == "text":
+				parts = append(parts, toolPart{Text: p.Text})
+			case p.URL != "":
+				parts = append(parts, toolPart{File: map[string]string{"mimeType": p.MIME, "fileUri": p.URL}})
+			default:
+				parts = append(parts, toolPart{Inline: map[string]string{"mimeType": p.MIME, "data": p.Data}})
+			}
+		}
 		for i, tc := range m.ToolCalls {
 			args := map[string]any{}
 			if len(tc.Arguments) > 0 {
@@ -242,9 +259,10 @@ func (c *Client) buildPayload(req core.ModelRequest) toolGenerateRequest {
 	}
 
 	o := req.Options
-	if o.Temperature > 0 || o.MaxTokens > 0 || o.TopP > 0 || len(o.StopSequences) > 0 || req.ResponseFormat != nil {
+	payload.Cache = o.PromptCache
+	if o.HasTemperature() || o.MaxTokens > 0 || o.TopP > 0 || len(o.StopSequences) > 0 || req.ResponseFormat != nil {
 		cfg := &toolGenerationConfig{}
-		if o.Temperature > 0 {
+		if o.HasTemperature() {
 			t := o.Temperature
 			cfg.Temperature = &t
 		}
@@ -267,6 +285,12 @@ func (c *Client) buildPayload(req core.ModelRequest) toolGenerateRequest {
 		}
 		payload.GenerationConfig = cfg
 	}
+	if o.ThinkingBudget != nil {
+		if payload.GenerationConfig == nil {
+			payload.GenerationConfig = &toolGenerationConfig{}
+		}
+		payload.GenerationConfig.Thinking = map[string]any{"thinkingBudget": *o.ThinkingBudget, "includeThoughts": true}
+	}
 	return payload
 }
 
@@ -282,18 +306,16 @@ func (c *Client) do(ctx context.Context, url string, payload any) (*http.Respons
 	httpReq.Header.Set("Content-Type", "application/json")
 	// The key goes in a header, not the query string, so it never appears
 	// in error messages or logs that include the URL.
-	httpReq.Header.Set("x-goog-api-key", c.apiKey)
+	if c.vertex {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	} else {
+		httpReq.Header.Set("x-goog-api-key", c.apiKey)
+	}
 
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, apiError(resp.StatusCode, respBody)
-	}
-	return resp, nil
+	return request.Do(c.httpClient, httpReq, func(resp *http.Response) error {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return apiError(resp.StatusCode, body)
+	})
 }
 
 func (c *Client) modelURL(model, method string) string {
@@ -333,6 +355,9 @@ func appendParts(out *core.ModelResponse, parts []toolPart) string {
 
 // GenerateWithTools executes a native function-calling or structured-output request against Gemini.
 func (c *Client) GenerateWithTools(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
+	if err := req.ValidateParts("gemini"); err != nil {
+		return nil, err
+	}
 	resp, err := c.do(ctx, c.modelURL(c.model, "generateContent"), c.buildPayload(req))
 	if err != nil {
 		return nil, err
@@ -373,6 +398,9 @@ func (c *Client) GenerateWithTools(ctx context.Context, req core.ModelRequest) (
 // emitting text as each chunk arrives. Function calls, finish reason and usage
 // are delivered in the final event.
 func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-chan core.ModelStreamEvent, error) {
+	if err := req.ValidateParts("gemini"); err != nil {
+		return nil, err
+	}
 	resp, err := c.do(ctx, c.modelURL(c.model, "streamGenerateContent")+"?alt=sse", c.buildPayload(req))
 	if err != nil {
 		return nil, err
@@ -423,7 +451,19 @@ func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-
 			if cand.FinishReason != "" {
 				out.FinishReason = cand.FinishReason
 			}
-			if delta := appendParts(out, cand.Content.Parts); delta != "" {
+			start := len(out.ToolCalls)
+			delta := appendParts(out, cand.Content.Parts)
+			for _, p := range cand.Content.Parts {
+				if p.Thought && p.Text != "" && !send(core.ModelStreamEvent{ReasoningDelta: p.Text}) {
+					return false
+				}
+			}
+			for i, call := range out.ToolCalls[start:] {
+				if !send(core.ModelStreamEvent{ToolDelta: &core.ToolDelta{Index: start + i, Name: call.Name, ID: call.ID, Arguments: string(call.Arguments)}}) {
+					return false
+				}
+			}
+			if delta != "" {
 				return send(core.ModelStreamEvent{TextDelta: delta})
 			}
 			return true

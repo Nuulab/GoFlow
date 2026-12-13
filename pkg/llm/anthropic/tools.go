@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nuulab/goflow/pkg/llm/internal/request"
+
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/llm/internal/sse"
 )
@@ -24,6 +26,8 @@ type providerState struct {
 }
 
 type messagesRequest struct {
+	Thinking      any            `json:"thinking,omitempty"`
+	Cache         any            `json:"cache_control,omitempty"`
 	Model         string         `json:"model"`
 	Messages      []anthropicMsg `json:"messages"`
 	System        string         `json:"system,omitempty"`
@@ -51,7 +55,7 @@ type anthropicUsage struct {
 
 func (u anthropicUsage) core() core.Usage {
 	in := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
-	return core.Usage{InputTokens: in, OutputTokens: u.OutputTokens, TotalTokens: in + u.OutputTokens}
+	return core.Usage{CacheReadTokens: u.CacheReadInputTokens, CacheWriteTokens: u.CacheCreationInputTokens, InputTokens: in, OutputTokens: u.OutputTokens, TotalTokens: in + u.OutputTokens}
 }
 
 type messagesResponse struct {
@@ -173,7 +177,30 @@ func (c *Client) buildRequest(req core.ModelRequest) builtRequest {
 			}
 		}
 
-		msgs = append(msgs, anthropicMsg{Role: string(m.Role), Content: m.Content})
+		var content any = m.Content
+		if len(m.Parts) > 0 {
+			var blocks []any
+			if m.Content != "" {
+				blocks = append(blocks, map[string]string{"type": "text", "text": m.Content})
+			}
+			for _, part := range m.Parts {
+				if part.Type == "text" {
+					blocks = append(blocks, map[string]string{"type": "text", "text": part.Text})
+					continue
+				}
+				typ := part.Type
+				if typ == "file" {
+					typ = "document"
+				}
+				src := map[string]string{"type": "base64", "media_type": part.MIME, "data": part.Data}
+				if part.URL != "" {
+					src = map[string]string{"type": "url", "url": part.URL}
+				}
+				blocks = append(blocks, map[string]any{"type": typ, "source": src})
+			}
+			content = blocks
+		}
+		msgs = append(msgs, anthropicMsg{Role: string(m.Role), Content: content})
 	}
 	flushResults()
 
@@ -188,6 +215,12 @@ func (c *Client) buildRequest(req core.ModelRequest) builtRequest {
 		MaxTokens: maxTokens,
 	}}
 	p := &out.payload
+	if req.Options.PromptCache != "" {
+		p.Cache = map[string]string{"type": "ephemeral"}
+	}
+	if v := req.Options.ThinkingBudget; v != nil && *v > 0 {
+		p.Thinking = map[string]any{"type": "enabled", "budget_tokens": *v}
+	}
 
 	for _, t := range req.Tools {
 		schema := t.Parameters
@@ -254,8 +287,8 @@ func (c *Client) buildRequest(req core.ModelRequest) builtRequest {
 
 	// Sampling: never send both temperature and top_p, and nothing at all to
 	// models that reject custom sampling.
-	if SupportsSampling(model) {
-		if req.Options.Temperature > 0 {
+	if SupportsSampling(model) && p.Thinking == nil {
+		if req.Options.HasTemperature() {
 			t := req.Options.Temperature
 			p.Temperature = &t
 		} else if req.Options.TopP > 0 {
@@ -375,20 +408,17 @@ func (c *Client) post(ctx context.Context, payload messagesRequest) (*http.Respo
 	httpReq.Header.Set("x-api-key", c.apiKey)
 	httpReq.Header.Set("anthropic-version", apiVersion)
 
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, apiError(resp.StatusCode, respBody)
-	}
-	return resp, nil
+	return request.Do(c.httpClient, httpReq, func(resp *http.Response) error {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return apiError(resp.StatusCode, body)
+	})
 }
 
 // GenerateWithTools executes a native tool-calling request against Anthropic Messages API.
 func (c *Client) GenerateWithTools(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
+	if err := req.ValidateParts("anthropic"); err != nil {
+		return nil, err
+	}
 	built := c.buildRequest(req)
 	resp, err := c.post(ctx, built.payload)
 	if err != nil {
@@ -479,6 +509,9 @@ func (b *streamBlock) finalize() json.RawMessage {
 // they arrive; tool calls (assembled from input_json_delta events), the stop
 // reason and usage are delivered in the final event.
 func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-chan core.ModelStreamEvent, error) {
+	if err := req.ValidateParts("anthropic"); err != nil {
+		return nil, err
+	}
 	built := c.buildRequest(req)
 	built.payload.Stream = true
 	resp, err := c.post(ctx, built.payload)
@@ -538,8 +571,16 @@ func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-
 					}
 				case "input_json_delta":
 					b.input.WriteString(e.Delta.PartialJSON)
+					id, _ := b.start["id"].(string)
+					name, _ := b.start["name"].(string)
+					if !send(core.ModelStreamEvent{ToolDelta: &core.ToolDelta{Index: e.Index, ID: id, Name: name, Arguments: e.Delta.PartialJSON}}) {
+						return false
+					}
 				case "thinking_delta":
 					b.thinking.WriteString(e.Delta.Thinking)
+					if !send(core.ModelStreamEvent{ReasoningDelta: e.Delta.Thinking}) {
+						return false
+					}
 				case "signature_delta":
 					b.signature.WriteString(e.Delta.Signature)
 				}

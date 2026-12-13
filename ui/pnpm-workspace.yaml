@@ -1,0 +1,7 @@
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true
+  sharp: true
+  unrs-resolver: true
+minimumReleaseAgeExclude:
+  - lucide-react@1.91.0

@@ -10,8 +10,9 @@ import (
 
 // EmbedRequest configures a single embedding call (AI SDK embed equivalent).
 type EmbedRequest struct {
-	Model core.Embedder
-	Value string
+	Dimensions int
+	Model      core.Embedder
+	Value      string
 }
 
 // EmbedResult holds a single embedding vector.
@@ -25,8 +26,9 @@ type EmbedResult struct {
 
 // EmbedManyRequest configures a batch embedding call (AI SDK embedMany equivalent).
 type EmbedManyRequest struct {
-	Model  core.Embedder
-	Values []string
+	Dimensions int
+	Model      core.Embedder
+	Values     []string
 }
 
 // EmbedManyResult holds batch embedding vectors.
@@ -52,7 +54,7 @@ func Embed(ctx context.Context, req EmbedRequest) (out *EmbedResult, err error) 
 		endEmbedSpan(span, core.Usage{}, "", "", err)
 	}()
 	if ue, ok := req.Model.(core.UsageEmbedder); ok {
-		res, err := ue.EmbedWithUsage(ctx, core.EmbeddingRequest{Texts: []string{req.Value}, Query: true})
+		res, err := ue.EmbedWithUsage(ctx, core.EmbeddingRequest{Dimensions: req.Dimensions, Texts: []string{req.Value}, Query: true})
 		if err != nil {
 			return nil, err
 		}
@@ -82,7 +84,7 @@ func EmbedMany(ctx context.Context, req EmbedManyRequest) (out *EmbedManyResult,
 		endEmbedSpan(span, core.Usage{}, "", "", err)
 	}()
 	if ue, ok := req.Model.(core.UsageEmbedder); ok {
-		res, err := ue.EmbedWithUsage(ctx, core.EmbeddingRequest{Texts: req.Values})
+		res, err := ue.EmbedWithUsage(ctx, core.EmbeddingRequest{Dimensions: req.Dimensions, Texts: req.Values})
 		if err != nil {
 			return nil, err
 		}

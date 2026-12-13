@@ -16,7 +16,7 @@ icon: Download
 ## As a library
 
 ```bash
-go get github.com/nuulab/goflow@v0.3.0   # or @latest
+go get github.com/nuulab/goflow@v0.4.0   # or @latest
 ```
 
 Import only the packages you use, for example `github.com/nuulab/goflow/pkg/agent` and `github.com/nuulab/goflow/pkg/queue`. The module path is `github.com/nuulab/goflow`.
@@ -24,7 +24,7 @@ Import only the packages you use, for example `github.com/nuulab/goflow/pkg/agen
 ## The goflow CLI
 
 ```bash
-go install github.com/nuulab/goflow/cmd/goflow@v0.3.0   # or @latest
+go install github.com/nuulab/goflow/cmd/goflow@v0.4.0   # or @latest
 goflow --version
 ```
 
@@ -42,10 +42,8 @@ go build -o bin/goflow-server ./cmd/server
 
 | Binary | Purpose |
 | --- | --- |
-| `cmd/goflow` | `goflow` CLI and server ([CLI reference](/docs/cli)) |
-| `cmd/server` | Standalone server configured by flags and env only; API, workers and cron in one process, roles picked with `-mode`. The Docker image's entrypoint (`goflow-server`) |
-| `cmd/worker` | Same as `cmd/server -mode worker` (needs Redis) |
-| `cmd/scheduler` | Same as `cmd/server -mode scheduler` |
+| `cmd/goflow` | `goflow` CLI and server (`goflow server`, `goflow worker`, `goflow scheduler`) ([CLI reference](/docs/cli)) |
+| `cmd/server` | Standalone server configured by flags and env only; API, workers and cron in one process, roles picked with `-mode all\|api\|worker\|scheduler`. The Docker image's entrypoint (`goflow-server`) |
 
 `goflow server` and `cmd/server` share one wiring (`internal/app`): the LLM and AI Gateway from the environment, the workspace agent, a file-locked Connect store (`.goflow/connect.json`, shared safely with the CLI), Redis or in-memory queue, workers attached to the API, the workflow engine and cron, the MCP endpoint and graceful shutdown on `SIGINT`/`SIGTERM`. The difference: `goflow server` also reads `goflow.yaml`, so it can load `cron.jobs` and other config keys.
 

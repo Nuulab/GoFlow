@@ -214,7 +214,13 @@ export interface WSEvent {
 
 // ===== AI SDK & AI Gateway Types =====
 
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | ({ type: 'image' | 'audio' | 'file'; filename?: string } &
+      ({ url: string; mime?: string } | { data: string; mime: string }));
+
 export interface ChatMessage {
+  parts?: ContentPart[];
   role: 'system' | 'user' | 'assistant' | 'tool';
   content?: string;
   tool_calls?: ToolCall[];
@@ -234,6 +240,9 @@ export interface ToolChoice {
 }
 
 export interface Usage {
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
@@ -256,6 +265,9 @@ export interface GatewayRoutingOptions {
 }
 
 export interface AIGenerateRequest {
+  reasoning_effort?: string;
+  thinking_budget?: number;
+  prompt_cache?: string;
   model?: string;
   system?: string;
   instructions?: string;
@@ -304,7 +316,10 @@ export interface AIGenerateObjectResult<T = any> {
 }
 
 export interface AIStreamPart {
+  tool_delta?: { index: number; id?: string; name?: string; arguments?: string };
   type:
+    | 'reasoning-delta'
+    | 'tool-delta'
     | 'text-delta'
     | 'object-delta'
     | 'tool-call'
@@ -332,6 +347,7 @@ export interface AIStreamPart {
 }
 
 export interface AIEmbedOptions {
+  dimensions?: number;
   /** Embedding model spec (`provider/model`, a bare name, or `default`). */
   model?: string;
   gateway?: GatewayRoutingOptions;
@@ -3769,3 +3785,5 @@ export class HarnessController {
 
 // Default export
 export default GoFlowClient;
+
+export type { paths as ApiPaths, components as ApiComponents, operations as ApiOperations } from "./openapi";

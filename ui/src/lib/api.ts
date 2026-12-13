@@ -1,11 +1,7 @@
 // HTTP access for the console. Reads go through `request`, which turns every
 // failure into an ApiError that says whether the endpoint is missing from
 // this server (so screens can explain what to enable) or failed.
-import { GoFlowClient } from '@nuulab/goflow';
 import { connection } from './connection';
-
-/** The GoFlow JS SDK, same origin. The console session cookie authenticates it. */
-export const sdk = new GoFlowClient({ baseUrl: '', autoConnect: false });
 
 export class ApiError extends Error {
   readonly status: number;

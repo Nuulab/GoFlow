@@ -21,12 +21,12 @@ import (
 // token minting, remote endpoints or the tenant list, and never on any other
 // API. The kit handler then confines the request to the token's tenant.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
-	if s.apiKey == "" {
+	if s.apiKey == "" && s.access == nil {
 		return next
 	}
 	want := []byte(s.apiKey)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodOptions || r.URL.Path == "/health" ||
+		if r.Method == http.MethodOptions || (r.Method == "POST" && canonical(r.URL.Path) && r.URL.RawPath == "" && strings.HasPrefix(r.URL.Path, "/webhooks/")) || r.URL.Path == "/health" || r.URL.Path == "/ready" ||
 			strings.HasPrefix(r.URL.Path, "/.well-known/workflow/v1/webhook/") ||
 			(s.workflowKit != nil && r.Method == http.MethodPost && canonical(r.URL.Path) &&
 				strings.HasPrefix(r.URL.Path, workflowkit.HandlerPrefix+"/hooks/")) ||
@@ -48,6 +48,9 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r.WithContext(workflowkit.WithClaims(r.Context(), claims)))
 				return
 			}
+		}
+		if got != "" && s.access != nil && s.access.serve(w, r, got, next) {
+			return
 		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
 			s.setCORSHeaders(w, r)

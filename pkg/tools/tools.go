@@ -18,6 +18,10 @@ type Tool struct {
 	Description string `json:"description"`
 	// Parameters defines the JSON schema for input parameters.
 	Parameters Schema `json:"parameters"`
+	// Category optionally groups related tools.
+	Category string `json:"category,omitempty"`
+	// Tags optionally label a tool for discovery.
+	Tags []string `json:"tags,omitempty"`
 	// Execute is the function that runs when the tool is invoked.
 	Execute func(ctx context.Context, jsonInput string) (string, error) `json:"-"`
 }
@@ -31,9 +35,21 @@ type Schema struct {
 
 // Property represents a property in a JSON schema.
 type Property struct {
-	Type        string   `json:"type"`
-	Description string   `json:"description,omitempty"`
-	Enum        []string `json:"enum,omitempty"`
+	Properties  map[string]Property `json:"properties,omitempty"`
+	Items       *Property           `json:"items,omitempty"`
+	Required    []string            `json:"required,omitempty"`
+	OneOf       []Property          `json:"oneOf,omitempty"`
+	AnyOf       []Property          `json:"anyOf,omitempty"`
+	Minimum     *float64            `json:"minimum,omitempty"`
+	Maximum     *float64            `json:"maximum,omitempty"`
+	MinLength   *int                `json:"minLength,omitempty"`
+	MaxLength   *int                `json:"maxLength,omitempty"`
+	Pattern     string              `json:"pattern,omitempty"`
+	Format      string              `json:"format,omitempty"`
+	Type        string              `json:"type,omitempty"`
+	Description string              `json:"description,omitempty"`
+	Enum        []string            `json:"enum,omitempty"`
+	Default     any                 `json:"default,omitempty"`
 }
 
 // Registry holds a collection of tools and provides lookup.

@@ -60,6 +60,10 @@ export const routes: RouteObject[] = [
           { path: 'agents', element: <AgentsPage /> },
           { path: 'agents/:agentId', element: <AgentDetailPage /> },
           { path: 'tools', element: <ToolsPage /> },
+          { path: 'harness', lazy: () => import('@/features/runtime/pages').then((m) => ({ Component: m.HarnessPage })) },
+          { path: 'memory', lazy: () => import('@/features/runtime/pages').then((m) => ({ Component: m.MemoryPage })) },
+          { path: 'workspace', lazy: () => import('@/features/runtime/pages').then((m) => ({ Component: m.WorkspacePage })) },
+          { path: 'connect', lazy: () => import('@/features/runtime/pages').then((m) => ({ Component: m.ConnectPage })) },
           { path: 'workflow-kit', lazy: () => import('@/features/workflow-kit/workflow-kit-page').then((m) => ({ Component: m.default })) },
           {
             path: 'gateway',

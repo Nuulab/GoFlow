@@ -1,48 +1,100 @@
 name: Publish npm packages
 
 on:
+  workflow_dispatch:
+    inputs:
+      publish_public:
+        description: Publish both SDKs to the public npm registry from a matching version tag
+        type: boolean
+        default: false
   release:
     types: [created]
 
 jobs:
   publish-gpr:
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '26'
           registry-url: 'https://npm.pkg.github.com'
           scope: '@nuulab'
-      
+
       - name: Install dependencies
         working-directory: sdk/js
-        run: npm ci
-        
-      - name: Build
+        run: pnpm install --frozen-lockfile
+
+      - name: Test and build @nuulab/goflow
         working-directory: sdk/js
-        run: npm run build
-        
-      - name: Publish
+        run: pnpm run typecheck && pnpm run test:run && pnpm run build
+
+      - name: Publish @nuulab/goflow
         working-directory: sdk/js
-        run: npm publish
+        run: pnpm publish --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # @nuulab/workflow-kit ships with every release at the same version.
       - name: Install Workflow Kit dependencies
         working-directory: sdk/workflow-kit
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
-      - name: Build Workflow Kit
+      - name: Test and build @nuulab/workflow-kit
         working-directory: sdk/workflow-kit
-        run: npm run build
+        run: pnpm run typecheck && pnpm run test:run && pnpm run build
 
-      - name: Publish Workflow Kit
+      - name: Publish @nuulab/workflow-kit
         working-directory: sdk/workflow-kit
-        run: npm publish
+        run: pnpm publish --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-public:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_public
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Verify release tag and prepare both packages
+        run: |
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          for dir in sdk/js sdk/workflow-kit; do
+            (
+              cd "$dir"
+              node <<'JS'
+          const fs = require('node:fs')
+          const pkg = require('./package.json')
+          if ('v' + pkg.version !== process.env.GITHUB_REF_NAME) throw Error('Package version does not match tag')
+          pkg.publishConfig = { registry: 'https://registry.npmjs.org', access: 'public' }
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2))
+          JS
+              pnpm install --frozen-lockfile
+              pnpm run typecheck
+              pnpm run test:run
+              pnpm run build
+            )
+          done
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN"
+          for dir in sdk/js sdk/workflow-kit; do
+            pnpm --dir "$dir" publish --access public --no-git-checks --ignore-scripts
+          done

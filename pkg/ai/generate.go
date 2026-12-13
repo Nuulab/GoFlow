@@ -122,6 +122,7 @@ const DefaultMaxStopWhenSteps = 20
 // contains at least one tool, and 1 otherwise. The loop also ends as soon as a
 // step produces no tool calls.
 type GenerateTextRequest struct {
+	Guardrails   *Guardrails
 	Model        core.LLM
 	System       string
 	Instructions string // Alias for System (AI SDK v6 convention)
@@ -158,7 +159,7 @@ func (req GenerateTextRequest) EffectiveMaxSteps() int {
 }
 
 func (req GenerateTextRequest) agent() *ToolLoopAgent {
-	return NewToolLoopAgent(ToolLoopConfig{
+	return NewToolLoopAgent(ToolLoopConfig{Guardrails: req.Guardrails,
 		Model:           req.Model,
 		Instructions:    firstNonEmpty(req.Instructions, req.System),
 		Tools:           req.Tools,

@@ -134,6 +134,8 @@ func (b *ToolBuilder) Create() *Tool {
 		Name:        b.name,
 		Description: b.buildDescription(),
 		Parameters:  schema,
+		Category:    b.category,
+		Tags:        append([]string(nil), b.tags...),
 		Execute:     b.createExecutor(),
 	}
 }
@@ -147,6 +149,7 @@ func (b *ToolBuilder) buildSchema() Schema {
 		prop := Property{
 			Type:        p.paramType,
 			Description: p.description,
+			Default:     p.defaultVal,
 		}
 		if len(p.enumValues) > 0 {
 			prop.Enum = p.enumValues

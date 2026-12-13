@@ -1,3 +1,4 @@
+import { headers } from 'next/headers';
 import {
   appDescription,
   appName,
@@ -53,9 +54,10 @@ export const HOME_FAQS: FaqItem[] = [
   },
 ];
 
-function JsonLdScript({ data }: { data: Record<string, unknown> }) {
+async function JsonLdScript({ data }: { data: Record<string, unknown> }) {
+  const nonce = (await headers()).get('x-nonce') ?? undefined;
   const json = JSON.stringify(data).replace(/</g, '\\u003c');
-  return <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: json }} />;
+  return <script nonce={nonce} type="application/ld+json" dangerouslySetInnerHTML={{ __html: json }} />;
 }
 
 export function HomeJsonLd() {

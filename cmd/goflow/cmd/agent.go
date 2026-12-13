@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nuulab/goflow/internal/app"
+	"github.com/nuulab/goflow/internal/config"
 	"github.com/nuulab/goflow/pkg/agent"
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/spf13/cobra"
@@ -27,7 +28,7 @@ func init() {
 	f.IntP("max-iterations", "m", 0, "maximum think/act iterations (agent.max_iterations, default 10)")
 	f.BoolP("interactive", "i", false, "interactive mode")
 	f.String("model", "", "LLM model (llm.model)")
-	f.String("provider", "", "LLM provider: openai, anthropic (claude), gemini (google) (llm.provider)")
+	f.String("provider", "", "LLM provider (llm.provider): "+strings.Join(config.ValidProviders, ", "))
 	f.String("system", "", "system prompt")
 	f.Duration("timeout", 0, "per-task timeout (agent.default_timeout, default 5m)")
 }

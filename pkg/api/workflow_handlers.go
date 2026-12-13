@@ -79,7 +79,7 @@ func (s *Server) handleWorkflows(w http.ResponseWriter, r *http.Request) {
 	for i := range recs {
 		recs[i] = s.withEngineState(r.Context(), recs[i])
 	}
-	writeJSON(w, http.StatusOK, recs)
+	writeJSON(w, http.StatusOK, page(r, recs, func(a WorkflowRecord) (string, string) { return a.Name + " " + a.ID, a.Status }))
 }
 
 // workflowError maps engine errors to HTTP statuses.
@@ -257,6 +257,22 @@ func (s *Server) handleWorkflowStart(w http.ResponseWriter, r *http.Request, nam
 	}
 
 	now := time.Now()
+	s.metrics.WorkflowsStarted.Inc()
+	go func() {
+		snap, err := handle.Wait(context.Background())
+		if err != nil || snap == nil {
+			return
+		}
+		switch snap.Status {
+		case workflow.StatusCompleted:
+			s.metrics.WorkflowsCompleted.Inc()
+		case workflow.StatusFailed:
+			s.metrics.WorkflowsFailed.Inc()
+		default:
+			return
+		}
+		s.metrics.WorkflowDuration.ObserveDuration(now)
+	}()
 	rec := &WorkflowRecord{
 		ID:           handle.ID,
 		Name:         name,

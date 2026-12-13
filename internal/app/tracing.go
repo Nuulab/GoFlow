@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nuulab/goflow/pkg/trace"
 )
@@ -43,6 +44,13 @@ func (a *App) setupTracing() (*trace.MemoryStore, func()) {
 		store = trace.NewMemoryStore(max)
 	}
 	recorders := trace.Multi{store}
+	if a.db != nil {
+		sink := dbTrace{a}
+		if err := sink.restore(store, max); err != nil {
+			a.log.Printf("restore traces: %v", err)
+		}
+		recorders = append(recorders, sink)
+	}
 	var closers []func()
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
@@ -57,7 +65,12 @@ func (a *App) setupTracing() (*trace.MemoryStore, func()) {
 		if exp, err := trace.NewOTLPExporter(cfg); err != nil {
 			a.log.Printf("⚠️  OTLP export disabled: %v", err)
 		} else {
-			recorders = append(recorders, exp)
+			var sink trace.Recorder = exp
+			if rate, err := strconv.ParseFloat(os.Getenv("GOFLOW_TRACE_SAMPLE_RATE"), 64); err == nil && rate >= 0 && rate <= 1 {
+				slow, _ := time.ParseDuration(os.Getenv("GOFLOW_TRACE_KEEP_SLOW"))
+				sink = &trace.Sampled{Next: exp, Rate: rate, KeepErrors: on(os.Getenv("GOFLOW_TRACE_KEEP_ERRORS")), Slow: slow}
+			}
+			recorders = append(recorders, sink)
 			closers = append(closers, func() { _ = exp.Shutdown(context.Background()) })
 			a.log.Printf("📡 Exporting traces to %s", cfg.Endpoint)
 		}

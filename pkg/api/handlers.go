@@ -40,6 +40,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return agents[i].ID < agents[j].ID
 	})
 
+	agents = page(r, agents, func(a *AgentInfo) (string, string) { return a.ID, string(a.Status) })
 	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
 }
 

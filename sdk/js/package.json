@@ -45,10 +45,10 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit -p .",
     "test": "vitest",
     "test:run": "vitest run",
-    "lint": "eslint src/**/*.ts",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "pnpm run build"
   },
   "keywords": [
     "goflow",
@@ -73,16 +73,18 @@
     "url": "https://github.com/nuulab/goflow/issues"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
-  "packageManager": "npm@10.0.0",
+  "packageManager": "pnpm@12.29.0",
   "devDependencies": {
-    "tsup": "^8.0.0",
-    "typescript": "^5.0.0",
-    "vitest": "^1.0.0"
+    "@types/node": "^26.6.12",
+    "openapi-typescript": "^7.13.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
   },
   "peerDependencies": {
-    "typescript": ">=4.7.0"
+    "typescript": ">=5.0.0"
   },
   "peerDependenciesMeta": {
     "typescript": {

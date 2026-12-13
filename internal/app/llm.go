@@ -6,6 +6,9 @@ import (
 	"os"
 	"strings"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/nuulab/goflow/pkg/llm"
+
 	"github.com/nuulab/goflow/internal/config"
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/llm/anthropic"
@@ -15,14 +18,14 @@ import (
 
 // LLMConfig selects a chat model. Every field is optional.
 type LLMConfig struct {
-	// Provider is openai, anthropic (claude) or gemini (google). Empty picks
-	// the first provider with an API key in the environment, in that order.
+	// Provider selects a name from config.ValidProviders. An empty value
+	// checks OpenAI, Anthropic and Gemini credentials in that order.
 	Provider string
 	// Model overrides the provider's default model.
 	Model string
 	// APIKey overrides the provider's environment variable.
 	APIKey string
-	// BaseURL points openai or anthropic at a compatible endpoint.
+	// BaseURL overrides the provider endpoint.
 	BaseURL string
 }
 
@@ -50,6 +53,44 @@ func NewLLM(cfg LLMConfig) (core.LLM, string, error) {
 
 	key := strings.TrimSpace(cfg.APIKey)
 	switch provider {
+	case "ollama", "responses", "bedrock":
+		if cfg.Model == "" {
+			return nil, provider, fmt.Errorf("%s needs llm.model", provider)
+		}
+		c := &llm.Native{Provider: provider, BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: key}
+		if provider == "bedrock" {
+			aws, err := awsconfig.LoadDefaultConfig(context.Background())
+			if err != nil {
+				return nil, provider, err
+			}
+			c.AWS = aws
+		}
+		if provider == "responses" {
+			c.APIKey = orDefault(key, os.Getenv("OPENAI_API_KEY"))
+			if c.APIKey == "" {
+				return nil, provider, fmt.Errorf("set OPENAI_API_KEY")
+			}
+		}
+		return c, provider, nil
+	case "azure":
+		key = orDefault(key, os.Getenv("AZURE_OPENAI_API_KEY"))
+		base := orDefault(cfg.BaseURL, os.Getenv("AZURE_OPENAI_ENDPOINT"))
+		if key == "" || base == "" || cfg.Model == "" {
+			return nil, provider, fmt.Errorf("Azure needs endpoint, deployment and API key")
+		}
+		return openai.New(key, openai.WithAzure(base, cfg.Model, os.Getenv("AZURE_OPENAI_API_VERSION"))), provider, nil
+	case "openrouter":
+		key = orDefault(key, os.Getenv("OPENROUTER_API_KEY"))
+		if key == "" || cfg.Model == "" {
+			return nil, provider, fmt.Errorf("OpenRouter needs model and API key")
+		}
+		return openai.New(key, openai.WithBaseURL(orDefault(cfg.BaseURL, "https://openrouter.ai/api/v1")), openai.WithModel(cfg.Model)), provider, nil
+	case "vertex":
+		key = orDefault(key, os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN"))
+		if key == "" || cfg.BaseURL == "" {
+			return nil, provider, fmt.Errorf("Vertex needs publisher base URL and OAuth access token")
+		}
+		return gemini.New(key, gemini.WithVertex(cfg.BaseURL), gemini.WithModel(cfg.Model)), provider, nil
 	case "openai":
 		if key == "" {
 			key = os.Getenv("OPENAI_API_KEY")
@@ -84,13 +125,13 @@ func NewLLM(cfg LLMConfig) (core.LLM, string, error) {
 		if key == "" {
 			return nil, provider, fmt.Errorf("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set")
 		}
-		opts := []gemini.Option{}
+		opts := []gemini.Option{gemini.WithBaseURL(cfg.BaseURL)}
 		if cfg.Model != "" {
 			opts = append(opts, gemini.WithModel(cfg.Model))
 		}
 		return gemini.New(key, opts...), provider, nil
 	default:
-		return nil, provider, fmt.Errorf("%w %q (use openai, anthropic/claude or gemini/google)", config.ErrUnknownProvider, cfg.Provider)
+		return nil, provider, fmt.Errorf("%w %q (use one of %s)", config.ErrUnknownProvider, cfg.Provider, strings.Join(config.ValidProviders, ", "))
 	}
 }
 

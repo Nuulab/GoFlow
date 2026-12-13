@@ -69,6 +69,7 @@ type PendingApproval struct {
 
 // ToolLoopConfig configures a ToolLoopAgent (AI SDK v6 ToolLoopAgent equivalent).
 type ToolLoopConfig struct {
+	Guardrails   *Guardrails
 	Model        core.LLM
 	Instructions string
 	Tools        *tools.Registry
@@ -567,8 +568,27 @@ func responseFormatFor(spec *OutputSpec) *core.ResponseFormat {
 // text deltas: natively via core.ToolStreamer, via StreamChat when the step has
 // no tools, and otherwise by emitting the complete text once.
 func (a *ToolLoopAgent) callModel(ctx context.Context, model core.LLM, req core.ModelRequest, emit func(StreamPart)) (resp *core.ModelResponse, err error) {
+	g := a.cfg.Guardrails
+	if g != nil {
+		if err := g.prepare(ctx, &req); err != nil {
+			return nil, err
+		}
+	}
 	ctx, span := startModelSpan(ctx, model, req, emit != nil)
 	defer func() { endModelSpan(span, resp, err) }()
+	if g != nil && g.Output != nil {
+		resp, err = a.callModelInner(ctx, model, req, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err = g.Output(ctx, resp); err != nil {
+			return nil, err
+		}
+		if emit != nil && resp.Text != "" {
+			emit(StreamPart{Type: StreamPartTextDelta, Text: resp.Text})
+		}
+		return resp, nil
+	}
 	return a.callModelInner(ctx, model, req, emit)
 }
 
@@ -592,6 +612,10 @@ func (a *ToolLoopAgent) callModelInner(ctx context.Context, model core.LLM, req 
 				streamErr = ev.Err
 			case ev.Response != nil:
 				final = ev.Response
+			case ev.ReasoningDelta != "":
+				emit(StreamPart{Type: StreamPartReasoningDelta, Text: ev.ReasoningDelta})
+			case ev.ToolDelta != nil:
+				emit(StreamPart{Type: StreamPartToolDelta, ToolDelta: ev.ToolDelta})
 			case ev.TextDelta != "":
 				emit(StreamPart{Type: StreamPartTextDelta, Text: ev.TextDelta})
 				partial.add(ev.TextDelta)
@@ -669,7 +693,7 @@ func toCoreMessages(req core.ModelRequest) []core.Message {
 		msgs = append(msgs, core.Message{Role: core.RoleSystem, Content: req.System})
 	}
 	for _, m := range req.Messages {
-		msgs = append(msgs, core.Message{Role: m.Role, Content: m.Content})
+		msgs = append(msgs, core.Message{Role: m.Role, Content: m.Content, Parts: m.Parts})
 	}
 	return msgs
 }

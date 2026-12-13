@@ -86,10 +86,6 @@ func (r *Result) JSON() json.RawMessage
 
 `RegisterTools` converts MCP input schemas to GoFlow's flat `tools.Schema`. The full schema is still enforced by the server.
 
-<Callout type="info" title="pkg/integrations/mcp">
-  The original client is now a deprecated compatibility wrapper over `pkg/mcp`. It does the initialize handshake, supports `http` and `stdio`, and has a new `RegisterTools(reg)`. The non-standard WebSocket transport was removed.
-</Callout>
-
 ## pkg/mcp/toolhub
 
 ```go

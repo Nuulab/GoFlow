@@ -6,6 +6,7 @@ package connect
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nuulab/goflow/pkg/postgres"
 )
 
 // AuthType describes how a Connector authenticates with a third-party provider.
@@ -186,6 +189,8 @@ type stateSnapshot struct {
 // Manager manages Connectors, Installations, ProjectLinks, Tokens, and Triggers.
 type Manager struct {
 	mu            sync.RWMutex
+	refreshMu     sync.Mutex
+	refreshLocks  map[string]*sync.Mutex
 	connectors    map[string]*Connector
 	installations map[string][]*Installation
 	links         map[string][]ProjectLink
@@ -193,6 +198,8 @@ type Manager struct {
 	refresher     TokenRefresher
 	triggerHook   TriggerHandler
 	storePath     string
+	database      *postgres.Store
+	aead          cipher.AEAD
 	loadedStamp   fileStamp
 	loadErr       error
 }
@@ -207,6 +214,7 @@ type Manager struct {
 // instead of overwriting it (see LoadError).
 func NewManager(storePath ...string) *Manager {
 	m := &Manager{
+		refreshLocks:  make(map[string]*sync.Mutex),
 		connectors:    make(map[string]*Connector),
 		installations: make(map[string][]*Installation),
 		links:         make(map[string][]ProjectLink),
@@ -563,22 +571,58 @@ func (m *Manager) GetToken(ctx context.Context, connectorRef string, req TokenRe
 		if refresher == nil {
 			return nil, fmt.Errorf("connect: token expired for %q and no refresher configured", key)
 		}
-		updated, err := refresher(ctx, &connCopy, &instCopy)
-		if err != nil {
-			return nil, fmt.Errorf("connect: token refresh failed: %w", err)
+		lockKey := key + ":" + instCopy.ID
+		lk := m.getRefreshLock(lockKey)
+		lk.Lock()
+		// Re-check under lock in case a concurrent caller already refreshed the token.
+		m.mu.RLock()
+		var current *Installation
+		for _, inst := range m.installations[key] {
+			if inst.ID == instCopy.ID {
+				cp := *inst
+				current = &cp
+				break
+			}
 		}
-		if err := m.Install(key, *updated); err != nil {
-			return nil, err
+		m.mu.RUnlock()
+		if current != nil && (current.ExpiresAt.IsZero() || !time.Now().After(current.ExpiresAt)) {
+			instCopy = *current
+			lk.Unlock()
+		} else {
+			if current != nil {
+				instCopy = *current
+			}
+			updated, err := refresher(ctx, &connCopy, &instCopy)
+			if err != nil {
+				lk.Unlock()
+				return nil, fmt.Errorf("connect: token refresh failed: %w", err)
+			}
+			if err := m.Install(key, *updated); err != nil {
+				lk.Unlock()
+				return nil, err
+			}
+			instCopy = *updated
+			lk.Unlock()
 		}
-		instCopy = *updated
 	}
 
+	granted := instCopy.Scopes
+	if len(granted) == 0 {
+		granted = connCopy.DefaultScopes
+	}
 	scopes := req.Scopes
 	if len(scopes) == 0 {
-		scopes = instCopy.Scopes
-	}
-	if len(scopes) == 0 {
-		scopes = connCopy.DefaultScopes
+		scopes = granted
+	} else if len(granted) > 0 {
+		allowed := make(map[string]struct{}, len(granted))
+		for _, s := range granted {
+			allowed[s] = struct{}{}
+		}
+		for _, want := range scopes {
+			if _, ok := allowed[want]; !ok {
+				return nil, fmt.Errorf("connect: requested scope %q is not granted for %q", want, key)
+			}
+		}
 	}
 	exp := instCopy.ExpiresAt
 	if exp.IsZero() {
@@ -596,6 +640,20 @@ func (m *Manager) GetToken(ctx context.Context, connectorRef string, req TokenRe
 		Scopes:    scopes,
 		Connector: key,
 	}, nil
+}
+
+func (m *Manager) getRefreshLock(lockKey string) *sync.Mutex {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	if m.refreshLocks == nil {
+		m.refreshLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := m.refreshLocks[lockKey]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.refreshLocks[lockKey] = lk
+	}
+	return lk
 }
 
 // TokenSource returns a dynamic function-form credential provider (e.g. for adapters/tools)

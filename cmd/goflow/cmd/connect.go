@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"text/tabwriter"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nuulab/goflow/pkg/postgres"
 
 	"github.com/nuulab/goflow/pkg/connect"
 	"github.com/spf13/cobra"
@@ -42,8 +46,29 @@ func init() {
 	_ = connectDetachCmd.MarkFlagRequired("project")
 }
 
-func localConnectManager() *connect.Manager {
-	return connect.NewManager(filepath.Join(".goflow", "connect.json"))
+func localConnectManager(ctx context.Context) (*connect.Manager, func(), error) {
+	path := filepath.Join(".goflow", "connect.json")
+	closeDB := func() {}
+	raw := os.Getenv("GOFLOW_CONNECT_KEY")
+	if raw == "" {
+		m := connect.NewManager(path)
+		return m, closeDB, m.LoadError()
+	}
+	key, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, closeDB, fmt.Errorf("invalid GOFLOW_CONNECT_KEY")
+	}
+	var store *postgres.Store
+	if dsn := os.Getenv("GOFLOW_DATABASE_URL"); dsn != "" {
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return nil, closeDB, err
+		}
+		closeDB = pool.Close
+		store = &postgres.Store{Pool: pool, Kind: "connect"}
+	}
+	m, err := connect.OpenEncrypted(path, store, key)
+	return m, closeDB, err
 }
 
 var connectCmd = &cobra.Command{
@@ -60,7 +85,7 @@ var connectDiscoverCmd = &cobra.Command{
 		if len(args) > 0 {
 			query = args[0]
 		}
-		entries := localConnectManager().Discover(query)
+		entries := connect.NewManager().Discover(query)
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "PROVIDER\tNAME\tCATEGORY\tAUTH")
 		for _, e := range entries {
@@ -80,16 +105,22 @@ var connectCreateCmd = &cobra.Command{
 		authStr, _ := cmd.Flags().GetString("auth")
 		tok, _ := cmd.Flags().GetString("token")
 
-		mgr := localConnectManager()
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
 		conn, err := mgr.CreateConnector(args[0], name, connect.AuthType(authStr))
 		if err != nil {
 			return err
 		}
 		if tok != "" {
-			_ = mgr.Install(conn.Ref(), connect.Installation{
+			if err := mgr.Install(conn.Ref(), connect.Installation{
 				Subject:     connect.Subject{Type: "app"},
 				AccessToken: tok,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 		success(fmt.Sprintf("Created connector %s (%s)", cyan(conn.Ref()), conn.ID))
 		return nil
@@ -100,7 +131,12 @@ var connectListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List configured connectors",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		conns := localConnectManager().ListConnectors()
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+		conns := mgr.ListConnectors()
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "REF\tID\tPROVIDER\tAUTH")
 		for _, c := range conns {
@@ -121,7 +157,12 @@ var connectTokenCmd = &cobra.Command{
 		proj, _ := cmd.Flags().GetString("project")
 		env, _ := cmd.Flags().GetString("env")
 
-		resp, err := localConnectManager().GetToken(context.Background(), args[0], connect.TokenRequest{
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+		resp, err := mgr.GetToken(context.Background(), args[0], connect.TokenRequest{
 			Subject:     connect.Subject{Type: subType, ID: subID},
 			ProjectID:   proj,
 			Environment: env,
@@ -142,7 +183,12 @@ var connectAttachCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		proj, _ := cmd.Flags().GetString("project")
 		env, _ := cmd.Flags().GetString("env")
-		if err := localConnectManager().Attach(args[0], proj, env); err != nil {
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+		if err := mgr.Attach(args[0], proj, env); err != nil {
 			return err
 		}
 		success(fmt.Sprintf("Attached %s to %s (%s)", cyan(args[0]), proj, env))
@@ -157,7 +203,12 @@ var connectDetachCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		proj, _ := cmd.Flags().GetString("project")
 		env, _ := cmd.Flags().GetString("env")
-		if err := localConnectManager().Detach(args[0], proj, env); err != nil {
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+		if err := mgr.Detach(args[0], proj, env); err != nil {
 			return err
 		}
 		success(fmt.Sprintf("Detached %s from %s", cyan(args[0]), proj))
@@ -170,7 +221,12 @@ var connectDeleteCmd = &cobra.Command{
 	Short: "Delete a connector",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := localConnectManager().DeleteConnector(args[0]); err != nil {
+		mgr, cleanup, err := localConnectManager(cmd.Context())
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+		if err := mgr.DeleteConnector(args[0]); err != nil {
 			return err
 		}
 		success(fmt.Sprintf("Deleted connector %s", cyan(args[0])))
