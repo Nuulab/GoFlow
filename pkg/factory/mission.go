@@ -695,8 +695,12 @@ func (f *Factory) actMerge(ctx context.Context, st *workflow.State) (any, error)
 	}
 	span.SetAttr("merge_sha", mergeSHA)
 	span.End(nil)
+	// Clean up the workspace and record comprehension debt before publishing
+	// MissionMerged so observers waiting on the terminal status see final state.
+	f.cleanupWorkspace(m)
+	f.recordDarkMerge(ctx, rc.project, m)
 	targetBranch := firstNonEmpty(m.TargetBranch, rc.project.Repo.DefaultBranch)
-	merged, err := f.moveMissionTo(ctx, m.ID, MissionMerged, "", func(mm *Mission) {
+	_, err = f.moveMissionTo(ctx, m.ID, MissionMerged, "", func(mm *Mission) {
 		mm.MergeSHA = mergeSHA
 		if s := mm.Stage(StageMerge); s != nil {
 			s.Status, s.FinishedAt = StagePassed, &end
@@ -706,8 +710,6 @@ func (f *Factory) actMerge(ctx context.Context, st *workflow.State) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	f.recordDarkMerge(ctx, rc.project, merged)
-	f.cleanupWorkspace(merged)
 	return mergeSHA, nil
 }
 
