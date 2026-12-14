@@ -277,6 +277,7 @@ func (rm *RoutedModel) executeWithFailover(ctx context.Context, op string, input
 		return fmt.Errorf("gateway: no eligible provider registered for %s %q", kind, rm.modelSpec)
 	}
 
+	var last error
 	var errs []string
 	var activeTargets, coolingTargets []target
 	now := time.Now()
@@ -306,6 +307,7 @@ func (rm *RoutedModel) executeWithFailover(ctx context.Context, op string, input
 		actx, span := rm.startAttempt(ctx, op, input, tgt, i+1, i >= len(activeTargets))
 		start := time.Now()
 		usage, deferUsage, err := fn(actx, tgt, pc)
+		last = err
 		if errors.Is(err, errUnsupported) {
 			span.SetAttr("skipped", true)
 			span.EndStatus(trace.StatusCancelled, err.Error())
@@ -316,6 +318,14 @@ func (rm *RoutedModel) executeWithFailover(ctx context.Context, op string, input
 		tokens := usage.TotalTokens
 		if deferUsage {
 			tokens = 0
+		}
+		var pe *core.ProviderError
+		if ctx.Err() != nil || (errors.As(err, &pe) && !pe.Temporary()) {
+			rm.finishAttempt(span, tgt, pc, err, usage, deferUsage, elapsedMs)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
 		rm.gateway.recordStat(tgt.provider, err, elapsedMs, tokens)
 		if err != nil && i+1 < len(orderedTargets) {
@@ -328,6 +338,9 @@ func (rm *RoutedModel) executeWithFailover(ctx context.Context, op string, input
 		errs = append(errs, fmt.Sprintf("%s/%s: %v", tgt.provider, tgt.model, err))
 	}
 
+	if last != nil {
+		return &routeError{fmt.Sprintf("gateway: all providers failed for %q: %s", rm.modelSpec, strings.Join(errs, "; ")), last}
+	}
 	return fmt.Errorf("gateway: all providers failed for %q: %s", rm.modelSpec, strings.Join(errs, "; "))
 }
 
@@ -353,7 +366,7 @@ func applyOptions(opts []core.Option) core.CallOptions {
 func toChatMessages(messages []core.Message) []core.ChatMessage {
 	out := make([]core.ChatMessage, 0, len(messages))
 	for _, m := range messages {
-		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content, Parts: m.Parts})
 	}
 	return out
 }
@@ -688,3 +701,11 @@ func (rm *RoutedModel) EmbedQuery(ctx context.Context, query string) ([]float32,
 	}
 	return res.Embeddings[0], nil
 }
+
+type routeError struct {
+	message string
+	cause   error
+}
+
+func (e *routeError) Error() string { return e.message }
+func (e *routeError) Unwrap() error { return e.cause }

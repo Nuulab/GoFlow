@@ -11,6 +11,7 @@ import (
 )
 
 type embeddingsRequest struct {
+	Dimensions     int      `json:"dimensions,omitempty"`
 	Model          string   `json:"model"`
 	Input          []string `json:"input"`
 	EncodingFormat string   `json:"encoding_format,omitempty"`
@@ -59,8 +60,8 @@ func (c *Client) EmbedWithUsage(ctx context.Context, req core.EmbeddingRequest) 
 		end := min(start+maxEmbeddingBatch, len(req.Texts))
 		batch := req.Texts[start:end]
 		resp, err := c.post(ctx, "/embeddings", embeddingsRequest{
-			Model:          c.embeddingModel,
-			Input:          batch,
+			Model: c.embeddingModel,
+			Input: batch, Dimensions: req.Dimensions,
 			EncodingFormat: "float",
 		})
 		if err != nil {

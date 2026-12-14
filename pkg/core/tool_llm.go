@@ -19,11 +19,12 @@ type ToolCall struct {
 // ChatMessage extends Message with tool call and tool result metadata
 // for native tool-calling loops across OpenAI, Anthropic, and Gemini.
 type ChatMessage struct {
-	Role       Role       `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolName   string     `json:"tool_name,omitempty"`
+	Parts      []ContentPart `json:"parts,omitempty"`
+	Role       Role          `json:"role"`
+	Content    string        `json:"content,omitempty"`
+	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+	ToolName   string        `json:"tool_name,omitempty"`
 	// ProviderMetadata carries opaque, provider-specific state for an assistant
 	// turn that must be sent back verbatim on later requests (for example
 	// Anthropic thinking blocks). Copy it from ModelResponse.ProviderMetadata.
@@ -63,14 +64,18 @@ type ResponseFormat struct {
 
 // Usage captures token accounting for a model response.
 type Usage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 // Add returns the element-wise sum of two Usage values.
 func (u Usage) Add(o Usage) Usage {
 	return Usage{
+		CacheReadTokens: u.CacheReadTokens + o.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens + o.CacheWriteTokens, ReasoningTokens: u.ReasoningTokens + o.ReasoningTokens,
 		InputTokens:  u.InputTokens + o.InputTokens,
 		OutputTokens: u.OutputTokens + o.OutputTokens,
 		TotalTokens:  u.TotalTokens + o.TotalTokens,
@@ -114,9 +119,11 @@ type ToolLLM interface {
 // one terminal event: either Response (the complete aggregated response with
 // tool calls, finish reason and usage) or Err.
 type ModelStreamEvent struct {
-	TextDelta string         `json:"text_delta,omitempty"`
-	Response  *ModelResponse `json:"response,omitempty"`
-	Err       error          `json:"-"`
+	ReasoningDelta string         `json:"reasoning_delta,omitempty"`
+	ToolDelta      *ToolDelta     `json:"tool_delta,omitempty"`
+	TextDelta      string         `json:"text_delta,omitempty"`
+	Response       *ModelResponse `json:"response,omitempty"`
+	Err            error          `json:"-"`
 }
 
 // ToolStreamer is implemented by providers that can stream a native
@@ -128,7 +135,8 @@ type ToolStreamer interface {
 
 // EmbeddingRequest configures an EmbedWithUsage call.
 type EmbeddingRequest struct {
-	Texts []string `json:"texts"`
+	Dimensions int      `json:"dimensions,omitempty"`
+	Texts      []string `json:"texts"`
 	// Query marks the inputs as search queries rather than documents. Providers
 	// with task-specific embeddings (Gemini) use it to pick the task type.
 	Query bool `json:"query,omitempty"`

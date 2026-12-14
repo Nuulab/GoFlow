@@ -58,8 +58,8 @@ func ParseFlags(fs *flag.FlagSet, args []string, getenv func(string) string, fix
 		Verbose:     *verbose,
 		APIKey:      strings.TrimSpace(*apiKey),
 		LLM: LLMConfig{
-			Provider: getenv("GOFLOW_LLM_PROVIDER"),
-			Model:    getenv("GOFLOW_LLM_MODEL"),
+			Provider: getenv("GOFLOW_LLM_PROVIDER"), BaseURL: getenv("GOFLOW_LLM_BASE_URL"), APIKey: getenv("GOFLOW_LLM_API_KEY"),
+			Model: getenv("GOFLOW_LLM_MODEL"),
 		},
 		MCP: MCPOptions{
 			Disabled:            *noMCP,

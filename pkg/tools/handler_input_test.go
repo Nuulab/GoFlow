@@ -118,7 +118,7 @@ func TestWebToolkit_HTTPPost(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := toolByName(t, WebToolkit(), "http_post")
+	tool := toolByName(t, WebToolkitWithOptions(WebOptions{AllowPrivateNetwork: true}), "http_post")
 	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
 		"url": srv.URL, "body": `{"k":1}`, "content_type": "application/x-test",
 	}))
@@ -140,7 +140,7 @@ func TestWebToolkit_JSONAPI(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := toolByName(t, WebToolkit(), "json_api")
+	tool := toolByName(t, WebToolkitWithOptions(WebOptions{AllowPrivateNetwork: true}), "json_api")
 	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
 		"method": "PUT", "url": srv.URL, "data": map[string]any{"x": "y"},
 	}))
@@ -149,6 +149,21 @@ func TestWebToolkit_JSONAPI(t *testing.T) {
 	}
 	if gotMethod != "PUT" || gotData["x"] != "y" || !strings.Contains(out, `"ok": true`) {
 		t.Fatalf("method=%q data=%v out=%q", gotMethod, gotData, out)
+	}
+}
+
+func TestWebToolkit_SSRFBlockedByDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("secret"))
+	}))
+	defer srv.Close()
+
+	tool := toolByName(t, WebToolkit(), "http_get")
+	if _, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"url": srv.URL})); err == nil {
+		t.Fatal("expected SSRF protection to block loopback URL by default")
+	}
+	if _, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"url": "file:///etc/passwd"})); err == nil {
+		t.Fatal("expected SSRF protection to block non-http scheme")
 	}
 }
 

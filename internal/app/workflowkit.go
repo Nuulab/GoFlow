@@ -34,7 +34,16 @@ func (a *App) openWorkflowKit() (*workflowkit.Kit, error) {
 	if dir == "" {
 		dir = filepath.Join(".goflow", "workflow-kit")
 	}
-	store, err := workflowkit.NewFileStore(dir)
+	var store workflowkit.Store
+	var err error
+	if a.db != nil {
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		store, err = workflowkit.NewPostgresStore(context.Background(), *a.db)
+	} else {
+		store, err = workflowkit.NewFileStore(dir)
+	}
 	if err != nil {
 		return nil, err
 	}

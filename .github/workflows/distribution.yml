@@ -1,0 +1,47 @@
+name: Distribute GoFlow
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the selected version tag to GitHub Releases, GHCR and the configured tap
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - name: Require a version tag for publishing
+        if: inputs.publish
+        run: '[[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - run: go test ./...
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: v2.20.6
+          args: ${{ inputs.publish && 'release --clean' || 'release --snapshot --clean --skip=publish' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ inputs.publish }}
+          tags: ghcr.io/nuulab/goflow:${{ inputs.publish && github.ref_name || 'snapshot' }}
+          build-args: VERSION=${{ inputs.publish && github.ref_name || 'dev' }}

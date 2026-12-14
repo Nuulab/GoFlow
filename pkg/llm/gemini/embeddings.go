@@ -14,9 +14,10 @@ import (
 const maxEmbeddingBatch = 100
 
 type embedContentRequest struct {
-	Model    string        `json:"model"`
-	Content  systemContent `json:"content"`
-	TaskType string        `json:"taskType,omitempty"`
+	Dimensions int           `json:"outputDimensionality,omitempty"`
+	Model      string        `json:"model"`
+	Content    systemContent `json:"content"`
+	TaskType   string        `json:"taskType,omitempty"`
 }
 
 type embedValues struct {
@@ -56,7 +57,7 @@ func (c *Client) EmbedWithUsage(ctx context.Context, req core.EmbeddingRequest) 
 	}
 	newReq := func(text string) embedContentRequest {
 		return embedContentRequest{
-			Model:    "models/" + model,
+			Model: "models/" + model, Dimensions: req.Dimensions,
 			Content:  systemContent{Parts: []textPart{{Text: text}}},
 			TaskType: task,
 		}

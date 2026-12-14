@@ -18,7 +18,7 @@ type View = 'editor' | 'runs' | 'list';
 // Loaded outside the bundler: the kit is plain ESM in /public.
 let kit: Promise<any> | undefined;
 function loadKit(): Promise<any> {
-  kit ??= new Function('u', 'return import(u)')(BUNDLE) as Promise<any>;
+  kit ??= import(/* webpackIgnore: true */ BUNDLE);
   return kit;
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nuulab/goflow/pkg/queue"
+	"github.com/nuulab/goflow/pkg/queue/pgqueue"
 )
 
 // maxJobRecords caps how many job records the server keeps in memory; the
@@ -252,6 +253,19 @@ func (s *Server) RecordJobStatus(ev queue.StatusEvent) {
 	}
 	switch ev.Status {
 	case queue.JobStatusRunning:
+		s.metrics.JobsDequeued.Inc()
+	case queue.JobStatusCompleted:
+		s.metrics.JobsCompleted.Inc()
+		s.metrics.JobDuration.Observe(float64(dur) / 1000)
+	case queue.JobStatusFailed:
+		s.metrics.JobsFailed.Inc()
+	case queue.JobStatusPending:
+		if ev.Retrying {
+			s.metrics.JobsRetried.Inc()
+		}
+	}
+	switch ev.Status {
+	case queue.JobStatusRunning:
 		rec.StartedAt = ts
 		rec.CompletedAt = time.Time{}
 	case queue.JobStatusCompleted:
@@ -381,6 +395,14 @@ func (s *Server) handleQueueStats(w http.ResponseWriter, r *http.Request) {
 		retried = agg.Retried
 	}
 
+	if pg, ok := s.queue.(*pgqueue.Queue); ok {
+		stats, err := pg.Stats(r.Context())
+		if err != nil {
+			writeError(w, 502, "queue stats unavailable")
+			return
+		}
+		pending, scheduled, running, completed, failed, dlqSize = stats.Queued, stats.Scheduled, stats.Leased, stats.Succeeded, stats.Dead, stats.Dead
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pending":        pending,
 		"scheduled":      scheduled,
@@ -492,6 +514,7 @@ func (s *Server) handleQueueEnqueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	s.metrics.JobsEnqueued.Inc()
 	if !qJob.RunAt.IsZero() && rec.Status == jobScheduled {
 		rec.RunAt = qJob.RunAt
 	}
@@ -524,6 +547,19 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if pg, ok := s.queue.(*pgqueue.Queue); ok {
+			rows, err := pg.Recent(r.Context(), "", statusFilter, limit)
+			if err != nil {
+				writeError(w, 502, "queue unavailable")
+				return
+			}
+			result := make([]*JobRecord, 0, len(rows))
+			for _, row := range rows {
+				result = append(result, postgresJob(row))
+			}
+			writeJSON(w, 200, result)
+			return
+		}
 		s.mu.RLock()
 		result := make([]JobRecord, 0, len(s.jobOrder))
 		for i := len(s.jobOrder) - 1; i >= 0; i-- {
@@ -571,6 +607,19 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if pg, ok := s.queue.(*pgqueue.Queue); ok {
+			rows, err := pg.Recent(r.Context(), jobID, "", 1)
+			if err != nil {
+				writeError(w, 502, "queue unavailable")
+				return
+			}
+			if len(rows) == 0 {
+				writeError(w, 404, "job not found")
+				return
+			}
+			writeJSON(w, 200, postgresJob(rows[0]))
+			return
+		}
 		s.mu.RLock()
 		j, ok := s.jobs[jobID]
 		var out JobRecord
@@ -602,6 +651,14 @@ var (
 )
 
 func (s *Server) writeRetry(w http.ResponseWriter, ctx context.Context, id, notFoundMsg string) {
+	if pg, ok := s.queue.(*pgqueue.Queue); ok {
+		if err := pg.RetryDead(ctx, id); err != nil {
+			writeError(w, 409, "job is not available for retry")
+			return
+		}
+		writeJSON(w, 200, map[string]string{"id": id, "status": "retried"})
+		return
+	}
 	rec, err := s.retryJob(ctx, id)
 	switch {
 	case errors.Is(err, errRetryNotFound):
@@ -776,6 +833,24 @@ func (s *Server) handleDLQ(w http.ResponseWriter, r *http.Request) {
 				limit = l
 			}
 		}
+		if pg, ok := s.queue.(*pgqueue.Queue); ok {
+			entries, err := pg.DeadJobs(r.Context(), min(limit, maxJobRecords))
+			if err != nil {
+				writeError(w, 502, "dead letters unavailable")
+				return
+			}
+			result := make([]DLQRecord, 0, len(entries))
+			for _, d := range entries {
+				record := DLQRecord{ID: d.ID, Name: d.Type, FailedAt: d.FailedAt, Attempts: d.Attempts, Error: d.Reason, WorkerID: d.Worker}
+				var job queue.Job
+				if json.Unmarshal(d.Job, &job) == nil {
+					record.Job = jobRecordFromJob(&job, jobFailed)
+				}
+				result = append(result, record)
+			}
+			writeJSON(w, 200, result)
+			return
+		}
 		if s.dlq != nil {
 			entries, err := s.dlq.Get(r.Context(), 0, int64(limit-1))
 			if err != nil {
@@ -851,6 +926,9 @@ func (s *Server) handleDLQAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) purgeDLQ(ctx context.Context) error {
+	if pg, ok := s.queue.(*pgqueue.Queue); ok {
+		return pg.PurgeDead(ctx)
+	}
 	var err error
 	if s.dlq != nil {
 		err = s.dlq.Purge(ctx)
@@ -862,6 +940,18 @@ func (s *Server) purgeDLQ(ctx context.Context) error {
 }
 
 func (s *Server) retryAllDLQ(ctx context.Context) (int, error) {
+	if pg, ok := s.queue.(*pgqueue.Queue); ok {
+		rows, err := pg.DeadJobs(ctx, maxJobRecords)
+		if err != nil {
+			return 0, err
+		}
+		for i, row := range rows {
+			if err := pg.RetryDead(ctx, row.ID); err != nil {
+				return i, err
+			}
+		}
+		return len(rows), nil
+	}
 	count := 0
 	if s.dlq != nil {
 		entries, err := s.dlq.Get(ctx, 0, -1)
@@ -993,4 +1083,11 @@ func (s *Server) handleQueueScheduled(w http.ResponseWriter, r *http.Request) {
 		out = []*JobRecord{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+func postgresJob(info pgqueue.JobInfo) *JobRecord {
+	record := jobRecordFromJob(info.Job, info.Status)
+	record.Error = info.LastError
+	record.WorkerID = info.LeasedBy
+	return record
 }

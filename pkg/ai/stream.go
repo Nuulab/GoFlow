@@ -14,6 +14,8 @@ import (
 type StreamPartType string
 
 const (
+	StreamPartReasoningDelta      StreamPartType = "reasoning-delta"
+	StreamPartToolDelta           StreamPartType = "tool-delta"
 	StreamPartTextDelta           StreamPartType = "text-delta"
 	StreamPartPartialObject       StreamPartType = "object-delta"
 	StreamPartToolCall            StreamPartType = "tool-call"
@@ -36,6 +38,7 @@ const (
 //   - finish: FinishReason, StoppedBy, Usage (total)
 //   - error: Error
 type StreamPart struct {
+	ToolDelta    *core.ToolDelta   `json:"tool_delta,omitempty"`
 	Type         StreamPartType    `json:"type"`
 	Text         string            `json:"text,omitempty"`
 	Object       json.RawMessage   `json:"object,omitempty"`

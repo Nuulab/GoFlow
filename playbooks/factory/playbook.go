@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -294,6 +295,13 @@ var validFeatures = map[string]bool{
 	"skip-review-stages": true,
 }
 
+func quoteGoModPath(p string) string {
+	if strings.ContainsAny(p, " \t\n\"'") {
+		return strconv.Quote(p)
+	}
+	return p
+}
+
 func parseFeatures(raw []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, entry := range raw {
@@ -341,7 +349,7 @@ func newScaffoldData(abs string, opts Options, comps []Component, features map[s
 	d := scaffoldData{
 		Module:        opts.Module,
 		GoFlowVersion: opts.GoFlowVersion,
-		Replace:       filepath.ToSlash(opts.Replace),
+		Replace:       quoteGoModPath(filepath.ToSlash(opts.Replace)),
 		ProjectName:   opts.ProjectName,
 		ProjectKey:    opts.ProjectKey,
 		RepoPath:      opts.RepoPath,

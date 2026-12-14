@@ -35,6 +35,7 @@ export default defineConfig({
   base: '/console/',
   plugins: [react(), tailwindcss(), noAppleDouble(), ...(useMocks ? [consoleMockPlugin()] : [])],
   resolve: {
+    dedupe: ['react','react-dom'],
     alias: {
       '@': path.resolve(__dirname, './src'),
       '@nuulab/goflow': path.resolve(__dirname, '../sdk/js/src/index.ts'),

@@ -48,6 +48,7 @@ interface KitRun {
   duration_ms?: number;
 }
 
+const Editor = React.lazy(() => import('../../../../sdk/workflow-kit/dist/react.js').then(m => ({default:m.WorkflowEditor})));
 const BASE = '/api/workflow-kit';
 const unavailable = {
   what: 'The Workflow Kit',
@@ -68,6 +69,7 @@ function duration(ms?: number): string {
 }
 
 export default function WorkflowKitPage() {
+  const [editing,edit]=React.useState<{id?:string;tenant:string}>();
   const [params, setParams] = useSearchParams();
   const tenant = params.get('tenant') ?? '';
   const view = params.get('view') === 'workflows' ? 'workflows' : 'runs';
@@ -91,10 +93,18 @@ export default function WorkflowKitPage() {
   });
   const names = React.useMemo(() => new Map((workflows.data ?? []).map((w) => [w.id, w.name])), [workflows.data]);
 
+  if(editing) return <Page>
+    <PageHeader title="Workflow editor" subtitle={editing.tenant} actions={<Button variant="outline" onClick={()=>edit(undefined)}>Back to workflows</Button>} />
+    <React.Suspense fallback={<p className="p-4">Loading editor…</p>}>
+      <Editor baseUrl={window.location.origin} tenantId={editing.tenant} workflowId={editing.id} autosave={false} style={{flex:1,minHeight:0}}
+        onSave={()=>{void workflows.refetch();void tenants.refetch();}} />
+    </React.Suspense>
+  </Page>;
   return (
     <Page>
       <PageHeader
         title="Workflow Kit"
+        actions={tenant ? <Button onClick={()=>edit({tenant})}>New workflow</Button> : undefined}
         subtitle="Workflows your users build in their accounts, and every run."
         toolbar={
           <Segmented
@@ -163,7 +173,7 @@ export default function WorkflowKitPage() {
                       {list.map((w) => (
                         <TableRow key={w.id}>
                           <TableCell>
-                            <div className="font-medium">{w.name}</div>
+                            <button className="font-medium hover:underline" onClick={()=>edit({id:w.id,tenant:w.tenant_id})}>{w.name}</button>
                             <div className="font-mono text-xs text-subtle-foreground">
                               {w.id} · v{w.version}
                             </div>

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,21 +30,103 @@ func (tk *Toolkit) RegisterTo(registry *Registry) error {
 	return nil
 }
 
-// WebToolkit returns tools for web interactions.
+// WebOptions configures security settings for WebToolkit HTTP requests.
+type WebOptions struct {
+	// AllowPrivateNetwork permits requests to loopback, private, and link-local
+	// IP addresses (disabled by default to protect against SSRF).
+	AllowPrivateNetwork bool
+}
+
+// WebToolkit returns tools for web interactions with SSRF protection enabled
+// by default (only public http/https targets are permitted).
 func WebToolkit() *Toolkit {
+	return WebToolkitWithOptions(WebOptions{})
+}
+
+// WebToolkitWithOptions returns web tools configured with opts.
+func WebToolkitWithOptions(opts WebOptions) *Toolkit {
+	client := webHTTPClient(opts.AllowPrivateNetwork)
 	return &Toolkit{
 		Name:        "web",
 		Description: "Tools for web interactions: HTTP requests, APIs, and web content",
 		Tools: []*Tool{
-			httpGetTool(),
-			httpPostTool(),
-			jsonAPITool(),
+			httpGetTool(client),
+			httpPostTool(client),
+			jsonAPITool(client),
 			urlEncodeTool(),
 		},
 	}
 }
 
-func httpGetTool() *Tool {
+func webHTTPClient(allowPrivate bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid address %q: %w", addr, err)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("resolve %q: %w", host, err)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses found for %q", host)
+			}
+			for _, ip := range ips {
+				if isBlockedIP(ip.IP) {
+					return nil, fmt.Errorf("blocked private/internal address %s (%s)", host, ip.IP)
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateWebURL(req.URL.String())
+		},
+	}
+}
+
+func validateWebURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q (only http and https are allowed)", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("URL host is required")
+	}
+	return nil
+}
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// Block CGNAT (100.64.0.0/10) as well.
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+func httpGetTool(client *http.Client) *Tool {
 	return Build("http_get").
 		Description("Fetch content from a URL using HTTP GET").
 		Param("url", "string", "The URL to fetch").
@@ -56,6 +139,9 @@ func httpGetTool() *Tool {
 			if err := json.Unmarshal([]byte(input), &params); err != nil {
 				params.URL = input
 			}
+			if err := validateWebURL(params.URL); err != nil {
+				return "", err
+			}
 
 			req, err := http.NewRequestWithContext(ctx, "GET", params.URL, nil)
 			if err != nil {
@@ -66,7 +152,6 @@ func httpGetTool() *Tool {
 				req.Header.Set(k, v)
 			}
 
-			client := &http.Client{Timeout: 30 * time.Second}
 			resp, err := client.Do(req)
 			if err != nil {
 				return "", fmt.Errorf("request failed: %w", err)
@@ -83,7 +168,7 @@ func httpGetTool() *Tool {
 		Create()
 }
 
-func httpPostTool() *Tool {
+func httpPostTool(client *http.Client) *Tool {
 	return Build("http_post").
 		Description("Send data to a URL using HTTP POST").
 		Param("url", "string", "The URL to post to").
@@ -98,6 +183,9 @@ func httpPostTool() *Tool {
 			if err := json.Unmarshal([]byte(input), &params); err != nil {
 				return "", fmt.Errorf("invalid input: %w", err)
 			}
+			if err := validateWebURL(params.URL); err != nil {
+				return "", err
+			}
 
 			if params.ContentType == "" {
 				params.ContentType = "application/json"
@@ -109,7 +197,6 @@ func httpPostTool() *Tool {
 			}
 			req.Header.Set("Content-Type", params.ContentType)
 
-			client := &http.Client{Timeout: 30 * time.Second}
 			resp, err := client.Do(req)
 			if err != nil {
 				return "", fmt.Errorf("request failed: %w", err)
@@ -126,7 +213,7 @@ func httpPostTool() *Tool {
 		Create()
 }
 
-func jsonAPITool() *Tool {
+func jsonAPITool(client *http.Client) *Tool {
 	return Build("json_api").
 		Description("Make a JSON API request and parse the response").
 		EnumParam("method", "HTTP method", "GET", "POST", "PUT", "DELETE").
@@ -140,6 +227,9 @@ func jsonAPITool() *Tool {
 			}
 			if err := json.Unmarshal([]byte(input), &params); err != nil {
 				return "", fmt.Errorf("invalid input: %w", err)
+			}
+			if err := validateWebURL(params.URL); err != nil {
+				return "", err
 			}
 
 			var body io.Reader
@@ -155,7 +245,6 @@ func jsonAPITool() *Tool {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json")
 
-			client := &http.Client{Timeout: 30 * time.Second}
 			resp, err := client.Do(req)
 			if err != nil {
 				return "", err

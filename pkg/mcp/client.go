@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nuulab/goflow/pkg/version"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/nuulab/goflow/pkg/version"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -117,12 +119,26 @@ type Client struct {
 	cfg     ServerConfig
 	session *sdk.ClientSession
 
-	mu    sync.Mutex
-	tools []*sdk.Tool
+	mu         sync.Mutex
+	tools      []*sdk.Tool
+	generation uint64
 }
 
 // Connect starts or dials the server and completes the MCP initialize handshake.
 func Connect(ctx context.Context, cfg ServerConfig) (*Client, error) {
+	return ConnectWithOptions(ctx, cfg, ClientOptions{})
+}
+
+// ClientOptions exposes the negotiated SDK features, including sampling and
+// elicitation handlers. No local roots or callbacks are granted by default.
+type ClientOptions struct {
+	SDK                  sdk.ClientOptions
+	Roots                []*sdk.Root
+	OAuth                auth.OAuthHandler
+	DisableNotifications bool
+}
+
+func ConnectWithOptions(ctx context.Context, cfg ServerConfig, options ClientOptions) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -133,31 +149,69 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	if cfg.Command != "" {
 		cmd := exec.Command(cfg.Command, cfg.Args...)
 		cmd.Dir = cfg.Dir
-		cmd.Env = os.Environ()
-		for k, v := range cfg.Env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
+		cmd.Env = filteredSubprocessEnv(cfg.Env)
 		cmd.Stderr = os.Stderr
 		transport = &sdk.CommandTransport{Command: cmd}
 	} else {
 		transport = &sdk.StreamableClientTransport{
 			Endpoint:             cfg.URL,
 			HTTPClient:           &http.Client{Transport: headerTransport{headers: cfg.Headers, base: http.DefaultTransport}},
-			DisableStandaloneSSE: true,
+			DisableStandaloneSSE: options.DisableNotifications, OAuthHandler: options.OAuth,
 		}
 	}
 	connectCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
-	client := sdk.NewClient(&sdk.Implementation{Name: "goflow", Version: Version}, nil)
+	result := &Client{cfg: cfg}
+	previous := options.SDK.ToolListChangedHandler
+	options.SDK.ToolListChangedHandler = func(ctx context.Context, req *sdk.ToolListChangedRequest) {
+		result.mu.Lock()
+		result.tools = nil
+		result.generation++
+		result.mu.Unlock()
+		if previous != nil {
+			previous(ctx, req)
+		}
+	}
+	client := sdk.NewClient(&sdk.Implementation{Name: "goflow", Version: Version}, &options.SDK)
+	if len(options.Roots) > 0 {
+		client.AddRoots(options.Roots...)
+	}
 	session, err := client.Connect(connectCtx, transport, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connect %q: %w", cfg.Name, err)
 	}
-	return &Client{cfg: cfg, session: session}, nil
+	result.session = session
+	return result, nil
 }
 
 // Version is reported to servers during the handshake.
 var Version = version.Release
+
+// defaultMCPSubprocessEnvAllow lists baseline non-secret host env vars passed
+// to stdio MCP server subprocesses so host API keys and DB secrets are not leaked.
+var defaultMCPSubprocessEnvAllow = []string{
+	"PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
+	"LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "TZ",
+	"SSL_CERT_FILE", "SSL_CERT_DIR",
+	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+	"http_proxy", "https_proxy", "no_proxy",
+}
+
+func filteredSubprocessEnv(extra map[string]string) []string {
+	env := make([]string, 0, len(defaultMCPSubprocessEnvAllow)+len(extra))
+	for _, k := range defaultMCPSubprocessEnvAllow {
+		if _, overridden := extra[k]; overridden {
+			continue
+		}
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	for k, v := range extra {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
 
 type headerTransport struct {
 	headers map[string]string
@@ -192,9 +246,10 @@ func (c *Client) ServerInfo() *sdk.Implementation {
 // cached; pass refresh to reload.
 func (c *Client) ListTools(ctx context.Context, refresh bool) ([]*sdk.Tool, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tools != nil && !refresh {
-		return c.tools, nil
+	cached, generation := c.tools, c.generation
+	c.mu.Unlock()
+	if cached != nil && !refresh {
+		return cached, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
@@ -206,7 +261,11 @@ func (c *Client) ListTools(ctx context.Context, refresh bool) ([]*sdk.Tool, erro
 		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	c.tools = out
+	c.mu.Lock()
+	if generation == c.generation {
+		c.tools = out
+	}
+	c.mu.Unlock()
 	return out, nil
 }
 
@@ -332,11 +391,17 @@ func (c *Client) RegisterTools(ctx context.Context, reg *tools.Registry, prefix 
 	return nil
 }
 
-// goflowSchema maps an MCP JSON schema onto GoFlow's flat tool schema. Nested
-// types collapse to their top-level type, which is all GoFlow tools describe.
+// goflowSchema preserves nested schemas and falls back for union-typed legacy properties.
 func goflowSchema(schema any) tools.Schema {
 	out := tools.Schema{Type: "object", Properties: map[string]tools.Property{}}
 	b, _ := json.Marshal(schema)
+	var nested tools.Schema
+	if json.Unmarshal(b, &nested) == nil && nested.Properties != nil {
+		if nested.Type == "" {
+			nested.Type = "object"
+		}
+		return nested
+	}
 	var s struct {
 		Properties map[string]struct {
 			Type        any    `json:"type"`
@@ -371,4 +436,39 @@ func goflowSchema(schema any) tools.Schema {
 	}
 	out.Required = s.Required
 	return out
+}
+
+func (c *Client) ListResources(ctx context.Context) ([]*sdk.Resource, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	var out []*sdk.Resource
+	for res, err := range c.session.Resources(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+func (c *Client) ReadResource(ctx context.Context, uri string) (*sdk.ReadResourceResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	return c.session.ReadResource(ctx, &sdk.ReadResourceParams{URI: uri})
+}
+func (c *Client) ListPrompts(ctx context.Context) ([]*sdk.Prompt, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	var out []*sdk.Prompt
+	for p, err := range c.session.Prompts(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (*sdk.GetPromptResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	return c.session.GetPrompt(ctx, &sdk.GetPromptParams{Name: name, Arguments: args})
 }

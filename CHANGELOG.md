@@ -1,6 +1,44 @@
 # Changelog
 
-All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
+All notable changes to GoFlow are recorded here. Every part of a release (the Go module, the server and its console, the `goflow` CLI, the factory binaries, the Rust client, `@nuulab/goflow` and `@nuulab/workflow-kit`) shares one version number. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as described in the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning).
+
+## [0.5.0] - 2026-12-13
+
+This release adds PostgreSQL-backed deployments, expands model support and introduces Go and Rust HTTP clients. Read the [0.5 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-5) before upgrading applications that import GoFlow packages.
+
+### Added
+
+- User messages accept text, images, audio and files on supported models. Media interfaces (`core.Transcriber`, `core.SpeechSynthesizer`, `core.ImageGenerator`) add speech-to-text, text-to-speech, and image generation via OpenAI and `/api/ai/{transcribe,speech,images}`. Model options include prompt caching, reasoning effort, thinking budgets and embedding dimensions. Streams can carry reasoning and tool argument deltas.
+- New adapters for Ollama, Azure OpenAI, AWS Bedrock Converse/ConverseStream, Vertex AI, OpenRouter, OpenAI Responses, and built-in presets for Groq, DeepSeek, xAI (Grok), Mistral, Together, Perplexity, Cohere, and Voyage AI embeddings. All native adapters support incremental streaming.
+- Model comparisons and regression thresholds in `pkg/eval`, pluggable RAG (`rag.VectorStore` with in-memory, `pgvector` and Qdrant stores, `FileLoader`, `RecursiveChunk`/`MarkdownChunk`, Cohere/Voyage rerankers, and RRF) in `pkg/rag`, `DynamicContext`/`DynamicTools`/conversation compaction and `pkg/ai/cassette` record-and-replay testing in `pkg/ai`, and input/output guardrails.
+- PostgreSQL queues, workflow snapshots, Workflow Kit storage and trace persistence via `GOFLOW_DATABASE_URL`. The CLI includes `goflow db migrate`, `status` and `rollback`.
+- Scoped keys, OIDC subject grants, per-process rate and budget limits, optional Connect encryption, signed webhooks, Prometheus metrics and sampled OTLP/gRPC exports with OpenTelemetry `gen_ai.*` semantic conventions.
+- MCP resource and prompt operations, configurable roots, sampling, elicitation and OAuth handlers, tool list notifications and nested tool schemas.
+- Go and async Rust HTTP clients, an OpenAPI 3.1 document covering 23 operations and generated TypeScript types.
+- Console views for coding sessions, long-term memory and workspaces, connector registration and the embedded Workflow Kit editor.
+
+### Changed
+
+- Providers report structured errors and retry eligible transient responses. The gateway excludes permanent client errors from circuit breaker failures.
+- JavaScript development now uses pnpm with frozen lockfiles. CI checks the API contract, client compatibility, dependency advisories and the docs security policy. Release workflows support binaries, GHCR, Homebrew and an optional public npm publish.
+
+### Fixed
+
+- PostgreSQL job views reflect completions from separate workers. Model calls preserve an explicit zero temperature, and tool builders preserve tags, categories and parameter defaults.
+- The console displays its package version. Version checks now include the Rust crate, OpenAPI document and JavaScript SDK changelog.
+
+### Security
+
+- CI and release builds select the latest Go 1.26 patch so the vulnerability scan and published binaries use the same patched standard library.
+- The documentation site uses a fresh script nonce for each HTML response. The desktop connection screen loads embedded scripts and styles and blocks native form submissions.
+
+### Breaking changes
+
+- Removed legacy agent loop types, the queue workflow helpers, `core.StreamEvent`, and several standalone and Factory packages. See the [migration table](https://www.goflowai.dev/docs/changelog/upgrade-0-5) for the affected import paths and replacements.
+- `factory.ParseGitHubDeliveryToSystemEvent` now accepts `*factory.GitHubDelivery`. Pass a verified event, repository and raw body.
+- `tools.WebToolkit()` now blocks private network targets by default. Use the explicit opt-in only for trusted deployments.
+- Replace builds of `cmd/worker` and `cmd/scheduler` with `goflow worker` and `goflow scheduler`. The standalone `cmd/example` was removed.
+- Docs HTML now requires a Next.js server. Exclude HTML from shared caching and use HTTPS for remote playground servers.
 
 ## [0.4.0] - 2026-12-11
 
@@ -159,6 +197,8 @@ GoFlow's first public release, and the largest so far: an MCP platform, long-ter
 
 - First release: agents with OpenAI, Anthropic, Gemini and local models; code-first durable workflows with retries, pause/resume and signals; Redis/Dragonfly job queues with priorities and a dead-letter queue; a monitoring dashboard; the developer CLI; and the JavaScript SDK.
 
+[0.5.0]: https://github.com/Nuulab/GoFlow/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/nuulab/goflow/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nuulab/goflow/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nuulab/goflow/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/nuulab/goflow/compare/v0.1.1...v0.1.2

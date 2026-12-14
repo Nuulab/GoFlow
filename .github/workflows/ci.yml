@@ -33,12 +33,20 @@ jobs:
       GOFLOW_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+      - name: Reject tracked macOS metadata
+        run: |
+          metadata=$(git ls-files -- ':(glob)**/._*' ':(glob)**/.DS_Store')
+          if [ -n "$metadata" ]; then
+            printf 'Remove these macOS metadata files from Git:\n%s\n' "$metadata"
+            exit 1
+          fi
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
       - name: gofmt
         run: |
-          unformatted=$(gofmt -l $(git ls-files '*.go' | grep -v '^desktop/'))
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
           if [ -n "$unformatted" ]; then echo "Run gofmt -w on:"; echo "$unformatted"; exit 1; fi
       - name: go mod tidy
         run: go mod tidy -diff
@@ -48,6 +56,9 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race -count=1 -timeout 20m ./...
+      - name: Desktop tests
+        working-directory: desktop
+        run: go test -race -count=1 ./...
 
   console:
     name: Console
@@ -58,16 +69,22 @@ jobs:
         working-directory: ui
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: npm ci
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Build the embedded workflow editor
+        working-directory: sdk/workflow-kit
+        run: pnpm install --frozen-lockfile && pnpm run build
       - name: Typecheck and build
-        run: npm run build
+        run: pnpm run build
       - name: Test
-        run: npm test
+        run: pnpm test
 
   js-sdk:
     name: JS SDK
@@ -78,18 +95,21 @@ jobs:
         working-directory: sdk/js
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: sdk/js/package-lock.json
-      - run: npm ci
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: sdk/js/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
       - name: Typecheck
-        run: npx tsc --noEmit -p .
+        run: pnpm run typecheck
       - name: Test
-        run: npx vitest run
+        run: pnpm run test:run
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
   workflow-kit:
     name: Workflow Kit
@@ -100,18 +120,21 @@ jobs:
         working-directory: sdk/workflow-kit
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: sdk/workflow-kit/package-lock.json
-      - run: npm ci
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: sdk/workflow-kit/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
       - name: Test
-        run: npx vitest run
+        run: pnpm run test:run
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
   docs:
     name: Docs
@@ -122,15 +145,80 @@ jobs:
         working-directory: docs
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
-      - run: npm ci
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: docs/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
       - name: Generate the changelog page
         run: node scripts/sync-changelog.mjs
       - name: Check pages
-        run: npm run check
+        run: pnpm run check
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
+      - name: Build
+        run: pnpm run build
+      - name: Verify production CSP and Markdown negotiation
+        run: pnpm run check:csp
+
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - name: Exercise the Rust client against the Go server
+        run: |
+          go build -o "$RUNNER_TEMP/goflow" ../../cmd/goflow
+          export GOFLOW_TEST_PORT=18499
+          GOFLOW_TEST_KEY=$(openssl rand -hex 24)
+          export GOFLOW_TEST_KEY
+          work=$(mktemp -d)
+          (cd "$work" && exec env -i HOME="$work" PATH="$PATH" GOFLOW_HARNESS=1 \
+            GOFLOW_API_KEY="$GOFLOW_TEST_KEY" GOFLOW_CONSOLE_PASSWORD="$(openssl rand -hex 32)" \
+            "$RUNNER_TEMP/goflow" server --no-mcp --port "$GOFLOW_TEST_PORT") &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          curl --fail --silent --retry 5 --retry-connrefused "http://127.0.0.1:$GOFLOW_TEST_PORT/ready"
+          cargo test --locked --test server -- --ignored
+
+  contract-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: pnpm --dir sdk/js install --frozen-lockfile
+      - name: Verify generated OpenAPI and TypeScript files
+        run: make openapi && git diff --exit-code -- sdk/openapi.json sdk/js/src/openapi.ts
+      - name: Scan Go code and dependencies
+        run: |
+          go version
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Audit JavaScript production dependencies
+        run: |
+          for dir in ui docs sdk/js sdk/workflow-kit bench/vercel-ai; do
+            pnpm --dir "$dir" audit --prod --audit-level high
+          done

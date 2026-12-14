@@ -50,17 +50,13 @@ func (m *MemoryStore) put(s SpanData) {
 	}
 	t.spans[s.SpanID] = s
 	t.updated = time.Now()
-	subs := make([]chan SpanData, 0, len(m.subs))
 	for c := range m.subs {
-		subs = append(subs, c)
-	}
-	m.mu.Unlock()
-	for _, c := range subs {
 		select {
 		case c <- s:
 		default: // slow subscriber: drop rather than block instrumented code
 		}
 	}
+	m.mu.Unlock()
 }
 
 // Subscribe streams every span update until cancel is called.
@@ -77,8 +73,8 @@ func (m *MemoryStore) Subscribe(buffer int) (<-chan SpanData, func()) {
 		once.Do(func() {
 			m.mu.Lock()
 			delete(m.subs, c)
-			m.mu.Unlock()
 			close(c)
+			m.mu.Unlock()
 		})
 	}
 }

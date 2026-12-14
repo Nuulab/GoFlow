@@ -13,3 +13,7 @@ coverage/
 
 # Locally built CLI binary (go build ./cmd/goflow)
 /goflow
+
+# Local filesystem metadata and Rust build outputs
+._*
+/sdk/rust/target/

@@ -42,6 +42,7 @@ const maxEmbeddingBatch = 2048
 // Client implements core.LLM, core.ToolLLM, core.ToolStreamer and
 // core.Embedder for OpenAI.
 type Client struct {
+	azureVersion   string
 	apiKey         string
 	baseURL        string
 	model          string
@@ -191,7 +192,7 @@ func readAPIError(resp *http.Response) error {
 func toChatMessages(messages []core.Message) []core.ChatMessage {
 	out := make([]core.ChatMessage, 0, len(messages))
 	for _, m := range messages {
-		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content})
+		out = append(out, core.ChatMessage{Role: m.Role, Content: m.Content, Parts: m.Parts})
 	}
 	return out
 }
@@ -262,4 +263,16 @@ func textOnly(ctx context.Context, events <-chan core.ModelStreamEvent) <-chan s
 		}
 	}()
 	return ch
+}
+
+// WithAzure uses the deployment-based Azure OpenAI API.
+func WithAzure(endpoint, deployment, version string) Option {
+	return func(c *Client) {
+		if version == "" {
+			version = "2024-10-21"
+		}
+		c.azureVersion = version
+		c.model = deployment
+		c.baseURL = strings.TrimRight(endpoint, "/") + "/openai/deployments/" + url.PathEscape(deployment)
+	}
 }

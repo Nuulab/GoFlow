@@ -2,12 +2,16 @@
   "name": "goflow-bench-vercel-ai",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "description": "Framework-overhead benchmark for the Vercel AI SDK (mock model, no network).",
   "scripts": {
     "bench": "node bench.mjs"
   },
   "dependencies": {
-    "ai": "7.0.179",
+    "ai": "7.1.5",
     "zod": "4.6.7"
   }
 }

@@ -26,6 +26,8 @@ Use it two ways:
 - **As a library.** Import only the packages you need (`pkg/agent`, `pkg/workflow`, `pkg/queue`, ...) into your own service.
 - **As a server.** Run `goflow server` and drive agents, workflows, jobs and tools over REST, WebSocket, MCP, the `goflow` CLI or the JavaScript SDK, and operate it all from the built-in console.
 
+See the [platform setup guide](PLATFORM.md) for model configuration, PostgreSQL, signed webhooks, access controls, metrics and SDK examples.
+
 ## Features
 
 ### AI platform
@@ -34,7 +36,8 @@ Use it two ways:
 | --- | --- |
 | [Agents](https://www.goflowai.dev/docs/guide/agents) | ReAct-style agents that call tools from a registry, with lifecycle hooks, memory, streaming steps and plan-and-execute. |
 | [Tools](https://www.goflowai.dev/docs/guide/tools) | Typed Go tools and ready-made toolkits (web, data, math, file, shell, git), with a filesystem toolkit confined to allowed directories and a shell toolkit that runs commands with an allow-listed environment. |
-| [AI SDK](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/ai`: `GenerateText`, `StreamText`, `GenerateObject`, embeddings and tool loops that run independent tool calls concurrently. |
+| [AI SDK](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/ai`: `GenerateText`, `StreamText`, `GenerateObject`, embeddings, media (`Transcriber`/`SpeechSynthesizer`/`ImageGenerator`), `ToolLoopAgent` with `DynamicContext` (auto-RAG), `DynamicTools`, conversation compaction, guardrails, and `pkg/ai/cassette` record/replay testing. |
+| [RAG & Evals](https://www.goflowai.dev/docs/guide/ai-sdk) | `pkg/rag` (pluggable `VectorStore` with in-memory, `pgvector` and Qdrant stores, `FileLoader`, `RecursiveChunk`/`MarkdownChunk`, Cohere/Voyage rerankers, RRF) and `pkg/eval` (dataset comparisons, exact & LLM-judge graders, cost/latency gates). |
 | [Model gateway](https://www.goflowai.dev/docs/guide/gateway) | `pkg/gateway`: one API over OpenAI, Anthropic, Gemini and the Vercel AI Gateway, with `provider/model` routing, ordered failover, bring-your-own-key and per-provider health, token and cost stats. |
 | [Connect](https://www.goflowai.dev/docs/guide/connect) | `pkg/connect`: managed OAuth, API-key and MCP connectors, installations, project links, short-lived tokens and signed webhook triggers. |
 | [Workspace](https://www.goflowai.dev/docs/guide/workspace) | `pkg/workspace`: durable, filesystem-first agent sessions with markdown instructions, skills and principal-scoped memory slots. |
@@ -84,6 +87,8 @@ Use it two ways:
 | --- | --- |
 | [`goflow` CLI](https://www.goflowai.dev/docs/cli) | Run the server, workers and scheduler; run agents locally; manage jobs, queues, the DLQ, workflows, tools, MCP servers, Connect, workspaces and the factory. |
 | [JavaScript SDK](https://www.goflowai.dev/docs/sdk) | `@nuulab/goflow`: a zero-dependency TypeScript client for the REST, SSE and WebSocket APIs, with reactive stores for chat UIs and dashboards. |
+| [Rust SDK](sdk/rust/README.md) | Async JSON client for model calls, jobs, coding sessions, memory and workspaces. |
+| [Go SDK](sdk/go/client.go) | Typed Go HTTP client with a generic JSON request method. |
 
 ## Architecture
 
@@ -95,8 +100,8 @@ Use it two ways:
 
 One binary runs every role. `goflow server` (mode `all`) serves the REST and WebSocket API, the MCP endpoint, the AI gateway, Connect, the workspace agent and the console, and also runs queue workers and the cron scheduler in the same process. To split roles, run `goflow server --mode api`, `goflow worker` and `goflow scheduler` as separate processes, or use `cmd/server` with `-mode all|api|worker|scheduler`.
 
-- **Queue.** API calls, webhooks and the CLI enqueue jobs; workers dequeue them. Built-in job types are `agent_task`, `ai_generate` and `workflow_start`. Without Redis the queue is in-memory; separate worker processes need Redis or DragonflyDB.
-- **Workflows.** The workflow engine runs multi-step runs started by the API, by jobs or by cron. With Redis configured, run state is saved before every step so a run can resume after a restart.
+- **Queue.** API calls, webhooks and the CLI enqueue jobs; workers dequeue them. Built-in job types are `agent_task`, `ai_generate` and `workflow_start`. Separate workers share a PostgreSQL, Redis or DragonflyDB queue. The default queue runs in memory.
+- **Workflows.** The workflow engine runs multi-step runs started by the API, by jobs or by cron. With PostgreSQL or Redis configured, run state is saved before every step so a run can resume after a restart.
 - **Gateway.** The gateway registers every provider with an API key in the environment, routes each `provider/model` name and fails over to the next candidate on error. A gateway-routed model works anywhere a model does (agents, the AI SDK, workflows), and the server exposes it at `/api/gateway/*`.
 - **MCP hub.** `/mcp` puts the tool hub behind gateway mode. The hub combines GoFlow's own tools, custom HTTP and script tools, and every attached upstream MCP server into one searchable tool API, which `/api/tools` and the CLI use too.
 - **Traces.** Every request, job, workflow step, agent iteration, tool call and LLM attempt lands in one span tree. The server keeps recent traces in memory (served at `/api/traces`), writes them to JSONL under `.goflow/traces/`, exports them over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and shows them in the console. Set `GOFLOW_TRACING=off` to turn tracing off.
@@ -123,7 +128,7 @@ export GOFLOW_CONSOLE_PASSWORD=$(openssl rand -base64 24)
 goflow server                                 # API, MCP, console, workers and cron on :8080
 ```
 
-Open the console at `http://localhost:8080/console/` and sign in with the password. Without `--redis` the queue is in-memory; for a durable queue, run Redis or DragonflyDB and pass `--redis localhost:6379`. Or run the stack with Docker Compose, which starts DragonflyDB alongside the server:
+Open the console at `http://localhost:8080/console/` and sign in with the password. For a durable queue, set `GOFLOW_DATABASE_URL` for PostgreSQL or pass `--redis localhost:6379` for Redis or DragonflyDB. Or run the stack with Docker Compose, which starts DragonflyDB alongside the server:
 
 ```bash
 export GOFLOW_API_KEY=$(openssl rand -hex 24)
@@ -217,12 +222,16 @@ console.log(text, result.output);
 | --- | --- |
 | `pkg/agent` | Agent runtime: tool loop, hooks, memory, multi-agent patterns |
 | `pkg/tools` | Tool registry, toolkits, sandboxed filesystem and shell tools |
-| `pkg/llm/openai`, `pkg/llm/anthropic`, `pkg/llm/gemini` | Provider clients with native tool calling |
-| `pkg/core` | The `LLM` interface, messages and tool-call types every provider implements |
-| `pkg/ai` | `GenerateText`, `StreamText`, `GenerateObject`, embeddings, `ToolLoopAgent` |
+| `pkg/llm/openai`, `pkg/llm/anthropic`, `pkg/llm/gemini` | Provider clients with native tool calling, streaming, embeddings, and OpenAI media APIs (transcription, TTS, images) |
+| `pkg/llm` | Ollama, Bedrock `ConverseStream`, OpenAI Responses (all with true streaming), Voyage AI embeddings, and presets (Groq, DeepSeek, xAI, Mistral, Together, Perplexity, Cohere) |
+| `pkg/eval`, `pkg/rag` | Model comparisons, regression thresholds, pluggable `VectorStore` (`MemoryStore`, `PGVectorStore`, `QdrantStore`), `FileLoader`, smart chunkers, rerankers, and RRF |
+| `pkg/postgres` | PostgreSQL state storage and schema migrations |
+| `pkg/core` | The `LLM`, `ToolLLM`, `Embedder`, `Transcriber`, `SpeechSynthesizer`, `ImageGenerator`, and multimodal message interfaces |
+| `pkg/ai`, `pkg/ai/cassette` | `GenerateText`, `StreamText`, `GenerateObject`, embeddings, `ToolLoopAgent` (`DynamicContext`, `DynamicTools`, compaction, guardrails), and record/replay cassette testing |
 | `pkg/gateway` | `provider/model` routing, failover, BYOK and usage stats |
 | `pkg/connect` | Connectors, installations, scoped tokens and webhook triggers |
 | `pkg/workspace` | Filesystem-first durable agent sessions, skills and memory slots |
+| `pkg/harness` | Coding agent harness: 4 core tools, JSONL session trees, JS extensions, RPC & SSE |
 | `pkg/mcp` | MCP servers and clients, gateway mode |
 | `pkg/mcp/toolhub`, `pkg/mcp/codemode`, `pkg/mcp/customtools` | Tool hub, sandboxed code mode, runtime custom tools |
 | `pkg/memory` | Long-term memory engine, stores and REST handler |
@@ -235,17 +244,18 @@ console.log(text, result.output);
 | `pkg/api` | HTTP and WebSocket server |
 | `pkg/factory` | GoFlow Factory: missions, receipts, policy, sandbox and integrations |
 | `pkg/version` | The running version, reported by `/health` and `goflow --version` |
-| `cmd/goflow` | The `goflow` CLI and server |
-| `cmd/server`, `cmd/worker`, `cmd/scheduler` | Standalone server binaries configured by flags and env; `cmd/server` is the Docker entrypoint |
+| `cmd/goflow` | The `goflow` CLI and server (`goflow server`, `goflow worker`, `goflow scheduler`) |
+| `cmd/server` | Standalone server configured by flags and env (`-mode all\|api\|worker\|scheduler`); the Docker entrypoint |
 | `cmd/goflow-sandboxd`, `cmd/goflow-runner`, `cmd/goflow-agent-host`, `cmd/goflow-egress`, `cmd/goflow-modelgw`, `cmd/goflow-laya`, `cmd/goflow-sentinel` | Factory binaries |
 | `playbooks/factory` | The factory playbook: stages, templates, deploy files, examples and scaffolder |
+| `sdk/go`, `sdk/rust` | Go and async Rust HTTP clients |
 | `sdk/js` | `@nuulab/goflow`, the TypeScript/JavaScript client |
 | `sdk/workflow-kit` | `@nuulab/workflow-kit`, the embeddable Workflow Kit editor |
 | `desktop` | Desktop shell (Wails) that wraps the console |
 
 ## Documentation
 
-The docs site source lives in [`docs/`](docs/README.md); run it locally with `cd docs && npm install && npm run dev`. The pages render on GitHub too:
+The docs site source lives in [`docs/`](docs/README.md); run it locally with `cd docs && pnpm install && pnpm dev`. The pages render on GitHub too:
 
 - **Start:** [What is GoFlow](https://www.goflowai.dev/docs/guide/what-is-goflow) · [Getting started](https://www.goflowai.dev/docs/guide/getting-started) · [Installation](https://www.goflowai.dev/docs/guide/installation)
 - **AI platform:** [Agents](https://www.goflowai.dev/docs/guide/agents) · [Tools](https://www.goflowai.dev/docs/guide/tools) · [AI SDK](https://www.goflowai.dev/docs/guide/ai-sdk) · [Gateway](https://www.goflowai.dev/docs/guide/gateway) · [Connect](https://www.goflowai.dev/docs/guide/connect) · [Workspace](https://www.goflowai.dev/docs/guide/workspace) · [Memory](https://www.goflowai.dev/docs/guide/memory)
@@ -258,7 +268,7 @@ The docs site source lives in [`docs/`](docs/README.md); run it locally with `cd
 
 ## Changelog and versioning
 
-See [CHANGELOG.md](CHANGELOG.md) for what changed in each release. Every part of GoFlow (the Go module, server, console, CLI and npm packages) shares one version number; the [versioning policy](https://www.goflowai.dev/docs/changelog/versioning) explains what each kind of release may change, and the [0.2 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-2) covers moving from 0.1.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release. The Go module, server, console, CLI and SDKs share one version number. The [versioning policy](https://www.goflowai.dev/docs/changelog/versioning) explains how releases are numbered. Check the [0.5 upgrade guide](https://www.goflowai.dev/docs/changelog/upgrade-0-5) for breaking changes and migration steps.
 
 ## Contributing
 

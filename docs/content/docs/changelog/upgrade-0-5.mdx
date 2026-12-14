@@ -1,0 +1,54 @@
+---
+title: Upgrade to 0.5
+description: Prepare a GoFlow 0.4 application for the 0.5 changes to public Go packages, worker commands, storage and client types.
+icon: ArrowUpRight
+---
+
+[GoFlow 0.5.0](https://github.com/Nuulab/GoFlow/releases/tag/v0.5.0) removes several public Go packages. Check the migration table below before updating dependencies.
+
+```sh
+go get github.com/nuulab/goflow@v0.5.0
+go mod tidy
+go test ./...
+go install github.com/nuulab/goflow/cmd/goflow@v0.5.0
+goflow --version
+```
+
+## Check imports before upgrading
+
+Search for the following imports and identifiers, then run `go test ./...` in your application. If you depend on a removed package without a direct replacement, keep the application on 0.4 until you have migrated that dependency.
+
+| Removed API | Migration |
+| --- | --- |
+| `pkg/agent` loop helpers including `NewReActLoop`, `NewPlanExecuteLoop` and `NewStreamingLoop` | Use `Agent.Run` or `Agent.Stream`. Model explicit planning steps as workflows. |
+| `pkg/queue` workflow and DAG helpers, `pkg/engine` pipelines | Move orchestration to `pkg/workflow` or your own Go functions. Keep job submission in `pkg/queue`. |
+| `pkg/core.StreamEvent` | Use `core.ModelStreamEvent` for native tool streams or `ai.StreamText` for the higher-level API. |
+| `pkg/agent/prompt`, `pkg/prompt`, `pkg/schema` | Render text with Go's `text/template` and use `ai.GenerateObject` for structured output. |
+| `pkg/cache` | Provide a cache in your application. Existing queue backends remain available. |
+| `pkg/integrations/mcp` | Connect upstreams through `pkg/mcp`. |
+| `pkg/factory/integrations/{github,jira,linear,notify,tracker}` | Move provider adapters into your application. Pass verified GitHub events to `factory.ParseGitHubDeliveryToSystemEvent` as `&factory.GitHubDelivery{Event: event, Repository: repo, Body: body}`. |
+| `pkg/factory/{ca,deploy,extract,gatekeeper,identity,preview,previewproxy,recorder,secrets}` | These packages have no direct replacements. Migrate each integration separately before upgrading. |
+
+Use keyed literals when constructing expanded structs such as `core.Message` and `core.CallOptions`. The built-in web toolkit now restricts requests to public destinations. For trusted internal tools that require private addresses, configure `tools.WebToolkitWithOptions(tools.WebOptions{AllowPrivateNetwork: true})` explicitly.
+
+## Update deployment commands
+
+Replace the old worker and scheduler binaries with `goflow worker` and `goflow scheduler`. You can also use `goflow-server -mode worker` or `-mode scheduler`. Replace uses of `cmd/example` with the [getting started guide](/docs/guide/getting-started).
+
+PostgreSQL is optional. Existing Redis deployments can keep their settings. To switch, drain outstanding jobs, back up state, set `GOFLOW_DATABASE_URL` for every process and run `goflow db migrate`. The PostgreSQL setting takes precedence over Redis. The migration command initializes schemas and leaves existing Redis data in place.
+
+If you enable Connect encryption, save the same base64-encoded 32-byte `GOFLOW_CONNECT_KEY` for every process. Back up existing Connect files before changing stores. The PostgreSQL snapshot starts independently of the file.
+
+## Update clients and docs
+
+With GitHub Packages configured, upgrade both JavaScript packages together.
+
+```sh
+pnpm add @nuulab/goflow@0.5.0 @nuulab/workflow-kit@0.5.0
+```
+
+Go clients can import `github.com/nuulab/goflow/sdk/go` from the updated module. Rust users can add the local `sdk/rust` crate from a checkout of the `v0.5.0` tag.
+
+Handle the new `reasoning-delta` and `tool-delta` stream events in exhaustive TypeScript switches. Use the pnpm version pinned in each JavaScript package when developing from source.
+
+If you host the docs, serve HTML through Next.js and preserve its Content Security Policy header. Avoid shared HTML caching because script nonces change per request. Use HTTPS for remote playground endpoints. Local HTTP development works on `localhost` and `127.0.0.1`.

@@ -69,14 +69,18 @@ type PendingApproval struct {
 
 // ToolLoopConfig configures a ToolLoopAgent (AI SDK v6 ToolLoopAgent equivalent).
 type ToolLoopConfig struct {
-	Model        core.LLM
-	Instructions string
-	Tools        *tools.Registry
-	ToolChoice   *core.ToolChoice
-	Output       *OutputSpec
-	StopWhen     []StopCondition
-	PrepareStep  PrepareStepFunc
-	OnStepFinish func(StepResult)
+	Guardrails     *Guardrails
+	Model          core.LLM
+	Instructions   string
+	Tools          *tools.Registry
+	ToolChoice     *core.ToolChoice
+	Output         *OutputSpec
+	StopWhen       []StopCondition
+	PrepareStep    PrepareStepFunc
+	OnStepFinish   func(StepResult)
+	DynamicContext *DynamicContextConfig
+	DynamicTools   *DynamicToolsConfig
+	Compaction     *CompactionConfig
 	// NeedsApproval gates tools behind human approval. When a step contains
 	// gated calls, the other calls of that step still run immediately; the
 	// run stops with StoppedBy "approval" and ApproveAndResume answers the
@@ -373,6 +377,46 @@ func (a *ToolLoopAgent) loop(ctx context.Context, history []core.ChatMessage, pr
 		toolChoice := a.cfg.ToolChoice
 		var activeTools map[string]bool
 
+		if a.cfg.Compaction != nil {
+			if compacted, ok := CompactMessages(sctx, res.Messages, *a.cfg.Compaction); ok {
+				res.Messages = compacted
+			}
+		}
+
+		query := latestUserQuery(res.Messages)
+		if dc := a.cfg.DynamicContext; dc != nil && dc.Retriever != nil && query != "" && (stepNum == 0 || dc.EveryStep) {
+			topK := dc.TopK
+			if topK <= 0 {
+				topK = 4
+			}
+			chunks, rerr := dc.Retriever.Retrieve(sctx, query, topK)
+			if rerr != nil {
+				stepSpan.End(rerr)
+				return res, fmt.Errorf("ai: dynamic context retrieval: %w", rerr)
+			}
+			if ctxBlock := formatDynamicContext(dc.Header, chunks); ctxBlock != "" {
+				if instructions != "" {
+					instructions += "\n\n" + ctxBlock
+				} else {
+					instructions = ctxBlock
+				}
+			}
+		}
+
+		if a.cfg.DynamicTools != nil && a.cfg.Tools != nil && query != "" {
+			selected, terr := a.cfg.DynamicTools.selectTools(sctx, a.cfg.Tools, query)
+			if terr != nil {
+				stepSpan.End(terr)
+				return res, fmt.Errorf("ai: dynamic tools selection: %w", terr)
+			}
+			if len(selected) > 0 {
+				activeTools = make(map[string]bool, len(selected))
+				for _, name := range selected {
+					activeTools[name] = true
+				}
+			}
+		}
+
 		if a.cfg.PrepareStep != nil {
 			override := a.cfg.PrepareStep(ctx, PrepareStepContext{
 				StepNumber: stepNum,
@@ -567,8 +611,27 @@ func responseFormatFor(spec *OutputSpec) *core.ResponseFormat {
 // text deltas: natively via core.ToolStreamer, via StreamChat when the step has
 // no tools, and otherwise by emitting the complete text once.
 func (a *ToolLoopAgent) callModel(ctx context.Context, model core.LLM, req core.ModelRequest, emit func(StreamPart)) (resp *core.ModelResponse, err error) {
+	g := a.cfg.Guardrails
+	if g != nil {
+		if err := g.prepare(ctx, &req); err != nil {
+			return nil, err
+		}
+	}
 	ctx, span := startModelSpan(ctx, model, req, emit != nil)
 	defer func() { endModelSpan(span, resp, err) }()
+	if g != nil && g.Output != nil {
+		resp, err = a.callModelInner(ctx, model, req, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err = g.Output(ctx, resp); err != nil {
+			return nil, err
+		}
+		if emit != nil && resp.Text != "" {
+			emit(StreamPart{Type: StreamPartTextDelta, Text: resp.Text})
+		}
+		return resp, nil
+	}
 	return a.callModelInner(ctx, model, req, emit)
 }
 
@@ -592,6 +655,10 @@ func (a *ToolLoopAgent) callModelInner(ctx context.Context, model core.LLM, req 
 				streamErr = ev.Err
 			case ev.Response != nil:
 				final = ev.Response
+			case ev.ReasoningDelta != "":
+				emit(StreamPart{Type: StreamPartReasoningDelta, Text: ev.ReasoningDelta})
+			case ev.ToolDelta != nil:
+				emit(StreamPart{Type: StreamPartToolDelta, ToolDelta: ev.ToolDelta})
 			case ev.TextDelta != "":
 				emit(StreamPart{Type: StreamPartTextDelta, Text: ev.TextDelta})
 				partial.add(ev.TextDelta)
@@ -669,7 +736,7 @@ func toCoreMessages(req core.ModelRequest) []core.Message {
 		msgs = append(msgs, core.Message{Role: core.RoleSystem, Content: req.System})
 	}
 	for _, m := range req.Messages {
-		msgs = append(msgs, core.Message{Role: m.Role, Content: m.Content})
+		msgs = append(msgs, core.Message{Role: m.Role, Content: m.Content, Parts: m.Parts})
 	}
 	return msgs
 }

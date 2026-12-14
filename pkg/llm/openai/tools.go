@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
+	"strings"
+
+	"github.com/nuulab/goflow/pkg/llm/internal/request"
 
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/llm/internal/sse"
 )
 
 type toolChatRequest struct {
+	Reasoning      string            `json:"reasoning_effort,omitempty"`
+	Cache          string            `json:"prompt_cache_key,omitempty"`
 	Model          string            `json:"model"`
 	Messages       []toolChatMessage `json:"messages"`
 	Tools          []any             `json:"tools,omitempty"`
@@ -25,13 +31,15 @@ type toolChatRequest struct {
 	MaxCompletionTokens *int           `json:"max_completion_tokens,omitempty"`
 	TopP                *float64       `json:"top_p,omitempty"`
 	Stop                []string       `json:"stop,omitempty"`
+	PresencePenalty     *float64       `json:"presence_penalty,omitempty"`
+	FrequencyPenalty    *float64       `json:"frequency_penalty,omitempty"`
 	Stream              bool           `json:"stream,omitempty"`
 	StreamOptions       map[string]any `json:"stream_options,omitempty"`
 }
 
 type toolChatMessage struct {
 	Role       string         `json:"role"`
-	Content    *string        `json:"content"`
+	Content    any            `json:"content"`
 	ToolCalls  []openToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 }
@@ -46,6 +54,12 @@ type openToolCall struct {
 }
 
 type openUsage struct {
+	Prompt struct {
+		Cached int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	Completion struct {
+		Reasoning int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
@@ -59,7 +73,7 @@ func (u *openUsage) core() core.Usage {
 	if total == 0 {
 		total = u.PromptTokens + u.CompletionTokens
 	}
-	return core.Usage{InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, TotalTokens: total}
+	return core.Usage{CacheReadTokens: u.Prompt.Cached, ReasoningTokens: u.Completion.Reasoning, InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, TotalTokens: total}
 }
 
 type toolChatResponse struct {
@@ -89,6 +103,7 @@ type toolStreamChunk struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Delta struct {
+			Reasoning string                `json:"reasoning_content"`
 			Content   string                `json:"content"`
 			ToolCalls []streamToolCallDelta `json:"tool_calls"`
 		} `json:"delta"`
@@ -118,6 +133,29 @@ func (c *Client) buildPayload(req core.ModelRequest) toolChatRequest {
 		if m.Content != "" || m.Role != core.RoleAssistant || len(m.ToolCalls) == 0 {
 			cm.Content = strPtr(m.Content)
 		}
+		if len(m.Parts) > 0 {
+			var parts []any
+			if m.Content != "" {
+				parts = append(parts, map[string]string{"type": "text", "text": m.Content})
+			}
+			for _, p := range m.Parts {
+				switch p.Type {
+				case "text":
+					parts = append(parts, map[string]string{"type": "text", "text": p.Text})
+				case "image":
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": p.URI()}})
+				case "audio":
+					format := strings.TrimPrefix(p.MIME, "audio/")
+					if format == "mpeg" {
+						format = "mp3"
+					}
+					parts = append(parts, map[string]any{"type": "input_audio", "input_audio": map[string]string{"data": p.Data, "format": format}})
+				case "file":
+					parts = append(parts, map[string]any{"type": "file", "file": map[string]string{"filename": p.Filename, "file_data": p.URI()}})
+				}
+			}
+			cm.Content = parts
+		}
 		for _, tc := range m.ToolCalls {
 			args := string(tc.Arguments)
 			if args == "" {
@@ -134,7 +172,7 @@ func (c *Client) buildPayload(req core.ModelRequest) toolChatRequest {
 	}
 
 	payload := toolChatRequest{
-		Model:    c.model,
+		Model: c.model, Reasoning: req.Options.ReasoningEffort, Cache: req.Options.PromptCache,
 		Messages: msgs,
 	}
 
@@ -187,8 +225,9 @@ func (c *Client) buildPayload(req core.ModelRequest) toolChatRequest {
 		}
 	}
 
-	if req.Options.Temperature > 0 {
-		payload.Temperature = &req.Options.Temperature
+	if req.Options.HasTemperature() {
+		t := req.Options.Temperature
+		payload.Temperature = &t
 	}
 	if req.Options.MaxTokens > 0 {
 		n := req.Options.MaxTokens
@@ -204,6 +243,14 @@ func (c *Client) buildPayload(req core.ModelRequest) toolChatRequest {
 	if len(req.Options.StopSequences) > 0 {
 		payload.Stop = req.Options.StopSequences
 	}
+	if req.Options.PresencePenalty != 0 {
+		p := req.Options.PresencePenalty
+		payload.PresencePenalty = &p
+	}
+	if req.Options.FrequencyPenalty != 0 {
+		p := req.Options.FrequencyPenalty
+		payload.FrequencyPenalty = &p
+	}
 	return payload
 }
 
@@ -217,20 +264,20 @@ func (c *Client) post(ctx context.Context, path string, payload any) (*http.Resp
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
+	if c.azureVersion != "" {
+		httpReq.Header.Set("api-key", c.apiKey)
+		httpReq.URL.RawQuery = "api-version=" + url.QueryEscape(c.azureVersion)
+	} else {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		return nil, readAPIError(resp)
-	}
-	return resp, nil
+	return request.Do(c.httpClient, httpReq, readAPIError)
 }
 
 // GenerateWithTools executes a native tool-calling or structured-output request against OpenAI.
 func (c *Client) GenerateWithTools(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
+	if err := req.ValidateParts("openai"); err != nil {
+		return nil, err
+	}
 	resp, err := c.post(ctx, "/chat/completions", c.buildPayload(req))
 	if err != nil {
 		return nil, err
@@ -280,6 +327,9 @@ func (c *Client) GenerateWithTools(ctx context.Context, req core.ModelRequest) (
 // incremental deltas; tool calls, finish reason and usage arrive in the final
 // event's Response.
 func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-chan core.ModelStreamEvent, error) {
+	if err := req.ValidateParts("openai"); err != nil {
+		return nil, err
+	}
 	payload := c.buildPayload(req)
 	payload.Stream = true
 	payload.StreamOptions = map[string]any{"include_usage": true}
@@ -337,7 +387,13 @@ func (c *Client) StreamWithTools(ctx context.Context, req core.ModelRequest) (<-
 						return false
 					}
 				}
+				if v := choice.Delta.Reasoning; v != "" && !send(core.ModelStreamEvent{ReasoningDelta: v}) {
+					return false
+				}
 				for _, d := range choice.Delta.ToolCalls {
+					if !send(core.ModelStreamEvent{ToolDelta: &core.ToolDelta{Index: d.Index, ID: d.ID, Name: d.Function.Name, Arguments: d.Function.Arguments}}) {
+						return false
+					}
 					p := calls[d.Index]
 					if p == nil {
 						p = &partial{}

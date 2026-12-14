@@ -6,6 +6,7 @@ import { listTraces, searchSpans, toOtlp } from '../../mock/traces';
 export interface MockOptions {
   session?: { mode: 'password' | 'off'; authenticated: boolean; password_configured: boolean };
   tracesMounted?: boolean;
+  harnessMounted?: boolean;
   factoryMounted?: boolean;
 }
 
@@ -27,6 +28,12 @@ export function installFetch(opts: MockOptions = {}, world: World = createWorld(
       }
       return res(200, session);
     }
+    if (p === '/api/harness/sessions' && opts.harnessMounted === false) return res(404, 'Not found', false);
+    if (p === '/api/harness/sessions') return method === 'POST' ? res(201, {session_id:'code-1'}) : res(200,{sessions:[]});
+    if (p === '/api/harness/sessions/code-1/prompt') return res(200,{text:'Project summary'});
+    if (p === '/api/memory/memories') return res(200,{results:[]});
+    if (p === '/api/workspace/sessions') return res(200,{sessions:['workspace-1']});
+    if (p === '/api/workspace/sessions/workspace-1') return res(200,{turns:[{user_message:'Question',assistant:'Saved reply'}]});
     if (p === '/health') return res(200, { status: 'ok' });
     if (p === '/api/queue/stats') return res(200, queueStats(world));
     if (p === '/api/jobs') return res(200, world.jobs);

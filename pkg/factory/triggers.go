@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nuulab/goflow/pkg/factory/integrations/github"
 	"github.com/nuulab/goflow/pkg/factory/sentinel"
 )
 
@@ -344,10 +343,17 @@ func missionIDOf(m *Mission) string {
 	return m.ID
 }
 
+// GitHubDelivery carries a verified GitHub webhook payload for trigger ingestion.
+type GitHubDelivery struct {
+	Event      string
+	Repository string
+	Body       []byte
+}
+
 // ParseGitHubDeliveryToSystemEvent converts a verified GitHub webhook delivery
 // (workflow_run failure, check_suite failure, code_scanning_alert, dependabot_alert)
 // into a SystemEvent ready for IngestEvent. Returns (ev, true) when actionable.
-func ParseGitHubDeliveryToSystemEvent(d *github.Delivery) (SystemEvent, bool) {
+func ParseGitHubDeliveryToSystemEvent(d *GitHubDelivery) (SystemEvent, bool) {
 	if d == nil {
 		return SystemEvent{}, false
 	}

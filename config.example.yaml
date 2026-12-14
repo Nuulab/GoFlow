@@ -25,8 +25,8 @@ server:
     allowed_origins:
       - "*"
 
-# Queue backend for goflow server/worker/scheduler. Leave redis empty for an
-# in-memory queue (single process, jobs lost on restart).
+# GOFLOW_DATABASE_URL selects PostgreSQL and takes precedence over Redis.
+# With neither configured, jobs stay in memory and are lost on restart.
 queue:
   redis: ""                       # e.g. "localhost:6379"; --redis, GOFLOW_REDIS
   password: ""                    # GOFLOW_REDIS_PASSWORD
@@ -38,11 +38,11 @@ worker:
 
 # Default chat model for goflow agent and goflow server.
 llm:
-  provider: ""                    # openai | anthropic (or claude) | gemini (or google).
+  provider: ""                    # openai | anthropic | gemini | ollama | azure | bedrock | openrouter | responses | vertex
                                   # Empty: the first of OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY that is set.
   api_key: ""                     # e.g. "${OPENAI_API_KEY}"; empty: the provider's environment variable
-  model: ""                       # empty: the provider default (OpenAI: gpt-6.2-sol)
-  base_url: ""                    # OpenAI- or Anthropic-compatible endpoint (also OPENAI_BASE_URL)
+  model: ""                       # Set a model or Azure deployment. See PLATFORM.md for provider details.
+  base_url: ""                    # Provider endpoint override or Vertex publisher URL
 
 # Agent defaults (goflow agent, API agents, agent_task jobs).
 agent:
@@ -50,7 +50,7 @@ agent:
   default_timeout: "5m"
   verbose: false
 
-# Workflow runs persist to Redis when queue.redis is set.
+# Workflow runs persist to PostgreSQL or Redis when configured.
 workflow:
   persistence: true
 

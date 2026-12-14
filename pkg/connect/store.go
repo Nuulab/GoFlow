@@ -1,7 +1,6 @@
 package connect
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +28,17 @@ func statStamp(path string) (fileStamp, error) {
 func (m *Manager) mutate(fn func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.database != nil {
+		return m.database.Update("snapshot", func(data []byte) ([]byte, error) {
+			if err := m.decode(data); err != nil {
+				return nil, err
+			}
+			if err := fn(); err != nil {
+				return nil, err
+			}
+			return m.encode()
+		})
+	}
 	if m.storePath == "" {
 		return fn()
 	}
@@ -55,6 +65,10 @@ func (m *Manager) mutate(fn func() error) error {
 // refresh reloads the store file if it changed since it was last read.
 // Errors keep the current in-memory state.
 func (m *Manager) refresh() {
+	if m.database != nil {
+		m.refreshDB()
+		return
+	}
 	if m.storePath == "" {
 		return
 	}
@@ -91,16 +105,9 @@ func (m *Manager) reloadLocked() error {
 	if err != nil {
 		return err
 	}
-	var snap stateSnapshot
-	if len(data) > 0 {
-		if err := json.Unmarshal(data, &snap); err != nil {
-			return fmt.Errorf("parse %s: %w", m.storePath, err)
-		}
+	if err := m.decode(data); err != nil {
+		return fmt.Errorf("parse %s: %w", m.storePath, err)
 	}
-	m.connectors = orEmpty(snap.Connectors)
-	m.installations = orEmpty(snap.Installations)
-	m.links = orEmpty(snap.Links)
-	m.triggers = orEmpty(snap.Triggers)
 	m.loadedStamp = stamp
 	m.loadErr = nil
 	return nil
@@ -123,13 +130,7 @@ func (m *Manager) saveLocked() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	snap := stateSnapshot{
-		Connectors:    m.connectors,
-		Installations: m.installations,
-		Links:         m.links,
-		Triggers:      m.triggers,
-	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := m.encode()
 	if err != nil {
 		return err
 	}

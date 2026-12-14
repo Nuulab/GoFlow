@@ -12,7 +12,7 @@ import (
 	"github.com/nuulab/goflow/pkg/console"
 )
 
-//go:embed static/connect.html
+//go:embed static/connect.html static/connect.js static/connect.css
 var static embed.FS
 
 // Handler serves everything the desktop web view loads. The web view talks
@@ -33,14 +33,23 @@ func Handler(s *Session) http.Handler {
 	mux.Handle("/console/", ui.Handler())
 	mux.Handle("/console", ui.Handler())
 
-	mux.Handle("/api/", apiProxy(s))
+	proxy := apiProxy(s)
+	mux.Handle("/api/", proxy)
+	mux.Handle("/health", proxy)
+	mux.Handle("/ready", proxy)
+	mux.Handle("/ws", proxy)
 
 	mux.HandleFunc("GET /desktop/{$}", func(w http.ResponseWriter, r *http.Request) {
-		page, _ := static.ReadFile("static/connect.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'")
-		_, _ = w.Write(page)
+		// The form uses fetch. Block native submissions even if the script fails to load.
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		http.ServeFileFS(w, r, static, "static/connect.html")
 	})
+	for _, asset := range []string{"connect.js", "connect.css"} {
+		mux.HandleFunc("GET /desktop/"+asset, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeFileFS(w, r, static, "static/"+asset)
+		})
+	}
 	mux.HandleFunc("GET /desktop/api/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"connected": s.Connected(), "server": s.Server()})
 	})

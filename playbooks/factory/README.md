@@ -59,14 +59,8 @@ in the docs describes each one.
 | `sqlstore` | [`pkg/factory/sqlstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/sqlstore) | – | Driver-agnostic database/sql Store & ExtendedStore for SQLite, MySQL/MariaDB, PostgreSQL, CockroachDB, and Turso/libSQL. | 3 | built |
 | `redisstore` | [`pkg/factory/redisstore`](https://github.com/nuulab/goflow/tree/main/pkg/factory/redisstore) | – | The factory Store & ExtendedStore on Redis, DragonflyDB, or Valkey via go-redis/v9. | 3 | built |
 | `pgqueue` | [`pkg/queue/pgqueue`](https://github.com/nuulab/goflow/tree/main/pkg/queue/pgqueue) | – | A pkg/queue backend on PostgreSQL with SKIP LOCKED leases. | 3 | built |
-| `identity` | [`pkg/factory/identity`](https://github.com/nuulab/goflow/tree/main/pkg/factory/identity) | – | Sessions, personal access tokens and short-lived run tokens. | 3 | built |
-| `secrets` | [`pkg/factory/secrets`](https://github.com/nuulab/goflow/tree/main/pkg/factory/secrets) | – | env, encrypted file, Vault KV v2 and exec-helper backends behind one interface. | 3 | built |
-| `ca` | [`pkg/factory/ca`](https://github.com/nuulab/goflow/tree/main/pkg/factory/ca) | – | Issues and renews runner and service certificates with crypto/x509. | 3 | built |
 | `blob` | [`pkg/factory/blob`](https://github.com/nuulab/goflow/tree/main/pkg/factory/blob) | – | Logs, evidence and uploads on the filesystem or S3-compatible storage. | 3 | built |
-| `integrations` | [`pkg/factory/integrations`](https://github.com/nuulab/goflow/tree/main/pkg/factory/integrations) | – | Tracker and notification adapters on pkg/connect. GitHub pull requests and statuses already work in pkg/factory. | 4 | built |
-| `gatekeeper` | [`pkg/factory/gatekeeper`](https://github.com/nuulab/goflow/tree/main/pkg/factory/gatekeeper) | – | An MCP server on pkg/mcp that grants agents tools per hire and audits every call. | 4 | built |
 | `modelgw` | [`pkg/factory/modelgw`](https://github.com/nuulab/goflow/tree/main/pkg/factory/modelgw) | `goflow-modelgw` | Holds provider keys outside every sandbox, checks run tokens, meters weighted tokens against budgets. | 4 | built |
-| `deploy` | [`pkg/factory/deploy`](https://github.com/nuulab/goflow/tree/main/pkg/factory/deploy) | – | Deploy status and the served revision for each target. | 7 | built |
 | `sentinel` | [`pkg/factory/sentinel`](https://github.com/nuulab/goflow/tree/main/pkg/factory/sentinel) | `goflow-sentinel` | Watches the factory from outside: health, stuck missions, key and certificate expiry. | 7 | built |
 | `sandbox` | [`pkg/factory/sandbox`](https://github.com/nuulab/goflow/tree/main/pkg/factory/sandbox) | `goflow-sandboxd` | Hardened Docker sandboxes over the Engine API in pure Go, spec validation, post-create verification; E2B and in-memory providers. | 5 | built |
 | `runner` | [`pkg/factory/runner`](https://github.com/nuulab/goflow/tree/main/pkg/factory/runner) | `goflow-runner` | Claims jobs, builds sandbox specs, runs the agent host, gates pushes. | 5 | built |
@@ -75,10 +69,6 @@ in the docs describes each one.
 | `egress` | [`pkg/factory/egress`](https://github.com/nuulab/goflow/tree/main/pkg/factory/egress) | `goflow-egress` | A net/http CONNECT proxy with SNI allow-lists per sandbox and a report mode. | 5 | built |
 | `gate` | [`pkg/factory/gate`](https://github.com/nuulab/goflow/tree/main/pkg/factory/gate) | – | Runs the check catalogue's stages per toolchain profile. Today pkg/factory runs project checks with sh -c. | 6 | built |
 | `laya` | [`pkg/factory/laya`](https://github.com/nuulab/goflow/tree/main/pkg/factory/laya) | `goflow-laya` | The same REST API (/v1/decide, /v1/catalogue) on rules plus a gateway-backed model. | 6 | built |
-| `extract` | [`pkg/factory/extract`](https://github.com/nuulab/goflow/tree/main/pkg/factory/extract) | – | Pure-Go text extraction with limits on size, pages and time. | 6 | built |
-| `recorder` | [`pkg/factory/recorder`](https://github.com/nuulab/goflow/tree/main/pkg/factory/recorder) | – | Browser evidence (screenshots, traces) with chromedp. | 6 | built |
-| `preview` | [`pkg/factory/preview`](https://github.com/nuulab/goflow/tree/main/pkg/factory/preview) | – | A Compose stack per mission on demand, with a TTL. | 6 | built |
-| `previewproxy` | [`pkg/factory/previewproxy`](https://github.com/nuulab/goflow/tree/main/pkg/factory/previewproxy) | – | httputil.ReverseProxy that trades a one-time ticket for a preview cookie. | 6 | built |
 | `console` | [`pkg/console`](https://github.com/nuulab/goflow/tree/main/pkg/console) | – | The embedded React UI (built from ui/) for the factory and operations, with password sessions and CSP. | 1 | built |
 | `desktop` | [`desktop`](https://github.com/nuulab/goflow/tree/main/desktop) | – | A Wails v2 shell around the console UI: token in the OS keychain, API proxied in Go, native notifications. A separate Go module; build it with the Wails CLI. | 8 | built |
 <!-- catalogue:end -->

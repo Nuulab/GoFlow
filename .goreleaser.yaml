@@ -1,0 +1,39 @@
+version: 2
+project_name: goflow
+builds:
+  - id: cli
+    main: ./cmd/goflow
+    binary: goflow
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X github.com/nuulab/goflow/pkg/version.Version={{ .Tag }}
+  - id: server
+    main: ./cmd/server
+    binary: goflow-server
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X github.com/nuulab/goflow/pkg/version.Version={{ .Tag }}
+archives:
+  - id: goflow
+    ids: [cli, server]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+checksum:
+  name_template: checksums.txt
+homebrew_casks:
+  - name: goflow
+    ids: [goflow]
+    binaries: [goflow, goflow-server]
+    homepage: https://www.goflowai.dev
+    description: GoFlow AI orchestration CLI and server
+    repository:
+      owner: nuulab
+      name: homebrew-tap
+      token: '{{ .Env.HOMEBREW_TAP_TOKEN }}'
+    skip_upload: '{{ if .Env.HOMEBREW_TAP_TOKEN }}false{{ else }}true{{ end }}'

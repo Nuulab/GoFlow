@@ -29,6 +29,9 @@ type gatewayRoutingRequest struct {
 }
 
 type aiGenerateAPIRequest struct {
+	Reasoning    string                 `json:"reasoning_effort,omitempty"`
+	Thinking     *int                   `json:"thinking_budget,omitempty"`
+	Cache        string                 `json:"prompt_cache,omitempty"`
 	Model        string                 `json:"model,omitempty"`
 	System       string                 `json:"system,omitempty"`
 	Instructions string                 `json:"instructions,omitempty"`
@@ -172,7 +175,7 @@ func (s *Server) handleAIGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := ai.GenerateText(r.Context(), s.textRequest(&req, model))
+	res, err := ai.GenerateText(r.Context(), s.textRequest(r, &req, model))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -181,8 +184,15 @@ func (s *Server) handleAIGenerate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, aiResultBody(res, label))
 }
 
-func (s *Server) textRequest(req *aiGenerateAPIRequest, model core.LLM) ai.GenerateTextRequest {
-	return ai.GenerateTextRequest{
+func (s *Server) textRequest(r *http.Request, req *aiGenerateAPIRequest, model core.LLM) ai.GenerateTextRequest {
+	return ai.GenerateTextRequest{Guardrails: s.guardrails,
+		OnStepFinish: func(step ai.StepResult) { charge(r, step.Usage) },
+		StopWhen:     budgetStop(r, req),
+		Options: []core.Option{func(o *core.CallOptions) {
+			o.ReasoningEffort = req.Reasoning
+			o.ThinkingBudget = req.Thinking
+			o.PromptCache = req.Cache
+		}},
 		Model:        model,
 		System:       req.System,
 		Instructions: req.Instructions,
@@ -249,7 +259,7 @@ func (s *Server) handleAIStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	streamRes, err := ai.StreamText(r.Context(), s.textRequest(&req, model))
+	streamRes, err := ai.StreamText(r.Context(), s.textRequest(r, &req, model))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -286,14 +296,19 @@ func (s *Server) handleAIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Model   string                 `json:"model,omitempty"`
-		Value   string                 `json:"value,omitempty"`
-		Values  []string               `json:"values,omitempty"`
-		Gateway *gatewayRoutingRequest `json:"gateway,omitempty"`
-		Routing *gatewayRoutingRequest `json:"routing,omitempty"`
+		Model      string                 `json:"model,omitempty"`
+		Dimensions int                    `json:"dimensions,omitempty"`
+		Value      string                 `json:"value,omitempty"`
+		Values     []string               `json:"values,omitempty"`
+		Gateway    *gatewayRoutingRequest `json:"gateway,omitempty"`
+		Routing    *gatewayRoutingRequest `json:"routing,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Dimensions < 0 {
+		writeError(w, 400, "invalid dimensions")
 		return
 	}
 	if len(req.Values) == 0 && req.Value == "" {
@@ -322,20 +337,22 @@ func (s *Server) handleAIEmbed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(req.Values) > 0 {
-		res, err := ai.EmbedMany(r.Context(), ai.EmbedManyRequest{Model: embedder, Values: req.Values})
+		res, err := ai.EmbedMany(r.Context(), ai.EmbedManyRequest{Dimensions: req.Dimensions, Model: embedder, Values: req.Values})
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+		charge(r, res.Usage)
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
-	res, err := ai.Embed(r.Context(), ai.EmbedRequest{Model: embedder, Value: req.Value})
+	res, err := ai.Embed(r.Context(), ai.EmbedRequest{Dimensions: req.Dimensions, Model: embedder, Value: req.Value})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	charge(r, res.Usage)
 	writeJSON(w, http.StatusOK, res)
 }
 

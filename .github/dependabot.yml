@@ -1,13 +1,13 @@
 version: 2
 updates:
   - package-ecosystem: gomod
-    directory: /
+    directories: [/, /desktop]
     schedule: { interval: weekly }
     groups:
       go-minor-and-patch: { update-types: [minor, patch] }
     open-pull-requests-limit: 5
   - package-ecosystem: npm
-    directories: [/docs, /ui, /sdk/js, /sdk/workflow-kit]
+    directories: [/docs, /ui, /sdk/js, /sdk/workflow-kit, /bench/vercel-ai]
     schedule: { interval: weekly }
     groups:
       npm-minor-and-patch: { update-types: [minor, patch] }

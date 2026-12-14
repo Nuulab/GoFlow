@@ -1,6 +1,6 @@
 import { appDescription, appName, githubUrl, siteUrl } from '@/lib/shared';
 import { source } from '@/lib/source';
-import { GOFLOW_VERSION } from '@/lib/version';
+import { BUILD_VERSION, STABLE_VERSION } from '@/lib/version';
 
 export const revalidate = false;
 
@@ -32,16 +32,16 @@ export async function GET() {
     '',
     `> ${appDescription}`,
     '',
-    `- Version: v${GOFLOW_VERSION}`,
+    `- Version: v${BUILD_VERSION}`,
     `- License: MIT`,
     `- Homepage: ${siteUrl}/`,
     `- Documentation: ${siteUrl}/docs`,
     `- Full LLM Context (all docs in one Markdown file): ${siteUrl}/llms-full.txt`,
     `- XML Sitemap: ${siteUrl}/sitemap.xml`,
     `- GitHub Repository: ${githubUrl}`,
-    `- Go Module: \`go get github.com/nuulab/goflow@v${GOFLOW_VERSION}\``,
-    `- CLI Install: \`go install github.com/nuulab/goflow/cmd/goflow@v${GOFLOW_VERSION}\``,
-    `- JS/TS Packages: \`@nuulab/goflow@${GOFLOW_VERSION}\`, \`@nuulab/workflow-kit@${GOFLOW_VERSION}\``,
+    `- Go Module: \`go get github.com/nuulab/goflow@v${STABLE_VERSION}\``,
+    `- CLI Install: \`go install github.com/nuulab/goflow/cmd/goflow@v${STABLE_VERSION}\``,
+    `- JS/TS Packages: \`@nuulab/goflow@${STABLE_VERSION}\`, \`@nuulab/workflow-kit@${STABLE_VERSION}\``,
     '',
     '## Key Capabilities',
     '',

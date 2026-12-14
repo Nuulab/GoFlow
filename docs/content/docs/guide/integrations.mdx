@@ -17,36 +17,31 @@ For OAuth-backed SaaS connectors with scoped tokens, see [Connect](/docs/guide/c
 ## MCP servers
 
 ```go
-import "github.com/nuulab/goflow/pkg/integrations/mcp"
+import "github.com/nuulab/goflow/pkg/mcp"
 
-client, err := mcp.New(mcp.Config{
-    Name: "neon",
-    Transport: mcp.TransportConfig{
-        Type:    "http", // "ws", "sse" or "http"
-        URL:     "https://mcp.example.com/mcp",
-        Headers: map[string]string{"Authorization": "Bearer " + token},
-        Timeout: 30 * time.Second,
-    },
+client, err := mcp.Connect(ctx, mcp.ServerConfig{
+    Name:    "neon",
+    URL:     "https://mcp.example.com/mcp",
+    Headers: map[string]string{"Authorization": "Bearer " + token},
+    Timeout: 30 * time.Second,
 })
 if err != nil {
-    log.Fatal(err) // unknown transport type
+    log.Fatal(err)
 }
 defer client.Close()
 
-if err := client.Connect(ctx); err != nil { // connects and calls tools/list
+mcpTools, err := client.ListTools(ctx)
+if err != nil {
     log.Fatal(err)
 }
-
-for _, t := range client.Tools() {
-    fmt.Println(t.Name, "-", t.Description) // t.Parameters is the raw inputSchema
+for _, t := range mcpTools {
+    fmt.Println(t.Name, "-", t.Description)
 }
 
-out, err := client.Call(ctx, "create_database", map[string]any{"name": "mydb"})
+out, err := client.CallTool(ctx, "create_database", map[string]any{"name": "mydb"})
 ```
 
-<Callout type="warn">
-  `Connect` sends `tools/list` directly without the MCP `initialize` handshake. Servers that enforce the handshake reject the request; test against your server before relying on it.
-</Callout>
+See the [MCP guide](/docs/guide/mcp) for stdio transports, gateway mode, and registering MCP tools into a `tools.Registry`.
 
 ## E2B code sandboxes
 

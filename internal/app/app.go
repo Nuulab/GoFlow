@@ -1,5 +1,5 @@
 // Package app wires a GoFlow server process: LLM and AI Gateway from the
-// environment, Connect, the workspace agent, the queue (Redis/DragonflyDB or
+// environment, Connect, the workspace agent, the queue (PostgreSQL, Redis/DragonflyDB or
 // in-memory), workers, the workflow engine and cron scheduler, the REST/MCP
 // API with API-key auth, and graceful shutdown.
 //
@@ -9,24 +9,31 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nuulab/goflow/pkg/console"
-	"github.com/nuulab/goflow/pkg/factory"
-	"github.com/nuulab/goflow/pkg/harness"
-	"github.com/nuulab/goflow/pkg/memory"
-	"github.com/nuulab/goflow/pkg/trace"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nuulab/goflow/pkg/ai"
+	"github.com/nuulab/goflow/pkg/console"
+	"github.com/nuulab/goflow/pkg/factory"
+	"github.com/nuulab/goflow/pkg/harness"
+	"github.com/nuulab/goflow/pkg/memory"
+	"github.com/nuulab/goflow/pkg/postgres"
+	"github.com/nuulab/goflow/pkg/queue/pgqueue"
+	"github.com/nuulab/goflow/pkg/trace"
+	"github.com/nuulab/goflow/pkg/webhook"
+
 	"github.com/nuulab/goflow/pkg/api"
-	"github.com/nuulab/goflow/pkg/cache"
 	"github.com/nuulab/goflow/pkg/connect"
 	"github.com/nuulab/goflow/pkg/core"
 	"github.com/nuulab/goflow/pkg/gateway"
@@ -37,13 +44,14 @@ import (
 	"github.com/nuulab/goflow/pkg/workflow"
 	"github.com/nuulab/goflow/pkg/workflowkit"
 	"github.com/nuulab/goflow/pkg/workspace"
+	"github.com/redis/go-redis/v9"
 )
 
 // Process modes.
 const (
 	ModeAll       = "all"       // API + worker + scheduler
 	ModeAPI       = "api"       // REST/WebSocket/MCP API only
-	ModeWorker    = "worker"    // queue worker only (needs Redis)
+	ModeWorker    = "worker"    // queue worker only (needs a shared queue)
 	ModeScheduler = "scheduler" // cron scheduler only
 )
 
@@ -55,7 +63,7 @@ type Config struct {
 	Port int
 	// Listener, when set, is used instead of listening on Port (tests).
 	Listener net.Listener
-	// Redis configures Redis/DragonflyDB. An empty Address uses an in-memory
+	// Redis configures Redis/DragonflyDB. Without GOFLOW_DATABASE_URL or Address we use an in-memory
 	// queue (jobs are lost on restart and workers must run in this process).
 	Redis RedisConfig
 	// Concurrency is the number of worker goroutines. Default 5.
@@ -76,7 +84,7 @@ type Config struct {
 	WorkspaceDir string
 	// ConnectStore persists Connect connectors. Default ".goflow/connect.json".
 	ConnectStore string
-	// DisablePersistence skips Redis-backed workflow persistence.
+	// DisablePersistence skips workflow persistence in Redis and PostgreSQL.
 	DisablePersistence bool
 	// DisableCron skips the cron scheduler even in ModeAll/ModeScheduler.
 	DisableCron bool
@@ -150,9 +158,10 @@ func (o MCPOptions) APIConfig() (*api.MCPConfig, error) {
 // App is a wired GoFlow process. Build it with New, optionally add workflows
 // and job handlers, then call Run.
 type App struct {
+	db          *postgres.Store
 	Config      Config
 	LLM         core.LLM
-	LLMProvider string // "openai", "anthropic", "gemini" or "stub"
+	LLMProvider string // normalized provider name or "stub"
 	Gateway     *gateway.Gateway
 	Connect     *connect.Manager
 	Workspace   *workspace.Agent // nil when not serving the API or on init failure
@@ -174,7 +183,7 @@ type App struct {
 	// Harness serves coding-agent sessions at /api/harness when GOFLOW_HARNESS=1.
 	Harness *harness.Manager
 
-	cache      cache.Cache
+	redis      *redis.Client
 	log        *log.Logger
 	mu         sync.Mutex
 	runCtx     context.Context
@@ -255,6 +264,25 @@ func New(cfg Config) (*App, error) {
 	}
 
 	// Tracing first, so every component below is traced from its first span.
+	success := false
+	defer func() {
+		if !success {
+			a.Close()
+		}
+	}()
+	if dsn := os.Getenv("GOFLOW_DATABASE_URL"); dsn != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		q, err := pgqueue.Open(ctx, dsn, pgqueue.Config{WorkerID: cfg.WorkerID})
+		if err != nil {
+			return nil, err
+		}
+		a.Queue = q
+		a.db = &postgres.Store{Pool: q.Pool(), Kind: "workflow"}
+		if err := a.db.Migrate(ctx); err != nil {
+			return nil, err
+		}
+	}
 	a.Traces, a.traceClose = a.setupTracing()
 
 	// LLM and AI Gateway.
@@ -269,36 +297,74 @@ func New(cfg Config) (*App, error) {
 	a.LLM, a.LLMProvider = llm, provider
 	a.log.Printf("🧠 LLM provider: %s", provider)
 	a.Gateway = gateway.NewFromEnv()
+	switch provider {
+	case "ollama", "azure", "bedrock", "responses", "openrouter", "vertex":
+		a.Gateway.RegisterProvider(gateway.ProviderConfig{Name: provider, DefaultModels: map[string]string{"default": cfg.LLM.Model}, Factory: func(model, key string) core.LLM {
+			config := cfg.LLM
+			if model != "" {
+				config.Model = model
+			}
+			if key != "" {
+				config.APIKey = key
+			}
+			client, _, _ := NewLLM(config)
+			return client
+		}})
+	}
 	if n := len(a.Gateway.Providers()); n > 0 {
 		a.log.Printf("🌐 AI Gateway: %d provider(s)", n)
 	}
 
 	// Connect (file-locked, shared with the CLI) and tools.
-	a.Connect = connect.NewManager(cfg.ConnectStore)
+	if key := os.Getenv("GOFLOW_CONNECT_KEY"); key != "" {
+		raw, err := base64.StdEncoding.DecodeString(key)
+		if err != nil {
+			return nil, errors.New("invalid GOFLOW_CONNECT_KEY")
+		}
+		var db *postgres.Store
+		if a.db != nil {
+			bucket := a.db.Bucket("connect")
+			db = &bucket
+		}
+		a.Connect, err = connect.OpenEncrypted(cfg.ConnectStore, db, raw)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		a.Connect = connect.NewManager(cfg.ConnectStore)
+	}
 	if err := a.Connect.LoadError(); err != nil {
 		a.log.Printf("⚠️  Connect store %s unreadable (changes will fail until fixed): %v", cfg.ConnectStore, err)
 	}
 	a.Registry = ServerRegistry()
 
-	// Redis-backed components, falling back to in-memory.
+	// Use PostgreSQL when configured, then Redis or an in-process queue.
 	var persistence *workflow.Persistence
-	if addr := cfg.Redis.Address; addr != "" {
-		dc, err := cache.NewDragonflyCache(cache.Config{Address: addr, Password: cfg.Redis.Password, Database: cfg.Redis.Database, Prefix: "goflow"})
+	if a.db != nil {
+		if !cfg.DisablePersistence {
+			persistence = workflow.NewPersistenceWithStore(*a.db)
+		}
+	} else if addr := cfg.Redis.Address; addr != "" {
+		rc := redis.NewClient(&redis.Options{Addr: addr, Password: cfg.Redis.Password, DB: cfg.Redis.Database})
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := rc.Ping(pingCtx).Err()
+		pingCancel()
 		if err != nil {
+			_ = rc.Close()
 			if cfg.Mode == ModeWorker {
 				return nil, fmt.Errorf("redis %s: %w", addr, err)
 			}
 			a.log.Printf("⚠️  Redis unavailable at %s (%v); using in-memory queue", addr, err)
 		} else {
-			a.cache = dc
+			a.redis = rc
 			if !cfg.DisablePersistence {
-				persistence = workflow.NewPersistence(dc.Client())
+				persistence = workflow.NewPersistence(rc)
 			}
-			a.DLQ = queue.NewDLQ(dc.Client(), "jobs")
-			a.EventStore = queue.NewEventStore(dc.Client())
+			a.DLQ = queue.NewDLQ(rc, "jobs")
+			a.EventStore = queue.NewEventStore(rc)
 			dq, err := queue.NewDragonflyQueue(queue.Config{Address: addr, Password: cfg.Redis.Password, Database: cfg.Redis.Database, QueueName: "goflow:jobs", MaxRetries: 3})
 			if err != nil {
-				_ = dc.Close()
+				_ = rc.Close()
 				return nil, fmt.Errorf("redis queue %s: %w", addr, err)
 			}
 			a.Queue = dq
@@ -307,11 +373,11 @@ func New(cfg Config) (*App, error) {
 	}
 	if a.Queue == nil {
 		if cfg.Mode == ModeWorker {
-			return nil, errors.New("worker mode needs Redis/DragonflyDB (--redis or GOFLOW_REDIS): an in-memory queue can't be shared between processes")
+			return nil, errors.New("worker mode needs Redis/DragonflyDB (--redis or GOFLOW_REDIS) or PostgreSQL (GOFLOW_DATABASE_URL): an in-memory queue can't be shared between processes")
 		}
 		a.Queue = queue.NewMemoryQueue(queue.Config{MaxRetries: 3})
 		a.MemoryQueue = true
-		a.log.Printf("📥 Using in-memory queue (set --redis for durable, shared queues)")
+		a.log.Printf("📥 Using in-memory queue (set GOFLOW_DATABASE_URL or --redis for durable, shared queues)")
 	}
 
 	a.Engine = workflow.NewEngine(persistence)
@@ -320,6 +386,9 @@ func New(cfg Config) (*App, error) {
 	// process, so an API-only process runs its own workers too.
 	if runsWorker(cfg.Mode) || (a.MemoryQueue && cfg.Mode == ModeAPI) {
 		a.Worker = queue.NewWorker(a.Queue).WithWorkerID(cfg.WorkerID)
+		if pg, ok := a.Queue.(*pgqueue.Queue); ok {
+			a.Worker.OnStatus(pg.StatusListener())
+		}
 		if a.DLQ != nil {
 			a.Worker.WithDLQ(a.DLQ, cfg.WorkerID)
 		}
@@ -391,7 +460,56 @@ func New(cfg Config) (*App, error) {
 		default:
 			a.log.Printf("🖥  Console: /console (password protected)")
 		}
-		a.Server = api.NewServer(api.Config{
+		hooks := webhook.NewWebhookHandler(a.Queue, a.Engine)
+		if raw := os.Getenv("GOFLOW_WEBHOOKS"); raw != "" {
+			var list []webhook.WebhookConfig
+			if json.Unmarshal([]byte(raw), &list) != nil {
+				return nil, errors.New("invalid GOFLOW_WEBHOOKS")
+			}
+			for _, h := range list {
+				if h.Secret == "" || !strings.HasPrefix(h.Path, "/") || h.Path == "/" || (h.Action != webhook.ActionEnqueueJob && h.Action != webhook.ActionStartWorkflow) {
+					return nil, errors.New("webhook needs a secret, path and supported action")
+				}
+				hooks.Register(&h)
+			}
+		}
+		var access *api.Access
+		if raw := os.Getenv("GOFLOW_API_KEYS"); raw != "" {
+			var keys map[string]api.Grant
+			if json.Unmarshal([]byte(raw), &keys) != nil {
+				return nil, errors.New("invalid GOFLOW_API_KEYS")
+			}
+			access = api.NewAccess(nil)
+			access.ReplaceKeys(keys)
+		}
+		if issuer := os.Getenv("GOFLOW_OIDC_ISSUER"); issuer != "" {
+			if access == nil {
+				access = api.NewAccess(nil)
+			}
+			var subjects map[string]api.Grant
+			if json.Unmarshal([]byte(os.Getenv("GOFLOW_OIDC_SUBJECTS")), &subjects) != nil {
+				return nil, errors.New("invalid GOFLOW_OIDC_SUBJECTS")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := access.ConfigureOIDC(ctx, issuer, os.Getenv("GOFLOW_OIDC_AUDIENCE"), subjects); err != nil {
+				return nil, err
+			}
+		}
+		var guards *ai.Guardrails
+		mask := on(os.Getenv("GOFLOW_MASK_PII"))
+		if pattern := os.Getenv("GOFLOW_BLOCK_PATTERN"); pattern != "" || mask {
+			var block *regexp.Regexp
+			if pattern != "" {
+				var err error
+				block, err = regexp.Compile(pattern)
+				if err != nil {
+					return nil, err
+				}
+			}
+			guards = ai.TextPolicy(block, mask)
+		}
+		a.Server = api.NewServer(api.Config{Guardrails: guards, Access: access, Webhooks: hooks,
 			Console:     con,
 			Cron:        a.Cron,
 			Port:        cfg.Port,
@@ -436,6 +554,7 @@ func New(cfg Config) (*App, error) {
 			}
 		}
 	}
+	success = true
 	return a, nil
 }
 
@@ -529,6 +648,22 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.Worker != nil {
 		a.Worker.Start(ctx, cfg.Concurrency)
+		if pg, ok := a.Queue.(*pgqueue.Queue); ok {
+			go func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						if _, _, err := pg.Reap(ctx); err != nil && ctx.Err() == nil {
+							a.log.Printf("queue reap: %v", err)
+						}
+					}
+				}
+			}()
+		}
 		a.log.Printf("🔧 Worker %s started (%d goroutines; jobs: %s)", cfg.WorkerID, cfg.Concurrency, strings.Join(a.JobTypes(), ", "))
 	}
 
@@ -598,11 +733,9 @@ func (a *App) Close() {
 		if a.Harness != nil {
 			a.Harness.CloseAll()
 		}
-		if a.Queue != nil {
-			_ = a.Queue.Close()
-		}
-		if a.cache != nil {
-			_ = a.cache.Close()
+
+		if a.redis != nil {
+			_ = a.redis.Close()
 		}
 		if a.memClose != nil {
 			_ = a.memClose()
@@ -615,6 +748,9 @@ func (a *App) Close() {
 		}
 		if a.traceClose != nil {
 			a.traceClose()
+		}
+		if a.Queue != nil {
+			_ = a.Queue.Close()
 		}
 	})
 }

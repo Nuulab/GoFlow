@@ -99,7 +99,9 @@ func TestFactoryInitBuilds(t *testing.T) {
 				t.Errorf("init over an existing project: %v", err)
 			}
 			gomod, _ := os.ReadFile(filepath.Join(dir, "go.mod"))
-			if !strings.Contains(string(gomod), "module example.com/acme/factory") || !strings.Contains(string(gomod), "replace github.com/nuulab/goflow => "+filepath.ToSlash(root)) {
+			wantReplace := "replace github.com/nuulab/goflow => " + filepath.ToSlash(root)
+			wantQuoted := `replace github.com/nuulab/goflow => "` + filepath.ToSlash(root) + `"`
+			if !strings.Contains(string(gomod), "module example.com/acme/factory") || (!strings.Contains(string(gomod), wantReplace) && !strings.Contains(string(gomod), wantQuoted)) {
 				t.Fatalf("go.mod:\n%s", gomod)
 			}
 			env := append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local",

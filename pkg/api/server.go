@@ -5,19 +5,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nuulab/goflow/pkg/console"
-	"github.com/nuulab/goflow/pkg/factory"
-	"github.com/nuulab/goflow/pkg/harness"
-	"github.com/nuulab/goflow/pkg/memory"
-	"github.com/nuulab/goflow/pkg/trace"
-	"github.com/nuulab/goflow/pkg/version"
-	"github.com/nuulab/goflow/pkg/workflowkit"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nuulab/goflow/pkg/ai"
+	"github.com/nuulab/goflow/pkg/console"
+	"github.com/nuulab/goflow/pkg/factory"
+	"github.com/nuulab/goflow/pkg/harness"
+	"github.com/nuulab/goflow/pkg/memory"
+	"github.com/nuulab/goflow/pkg/metrics"
+	"github.com/nuulab/goflow/pkg/trace"
+	"github.com/nuulab/goflow/pkg/version"
+	"github.com/nuulab/goflow/pkg/webhook"
+	"github.com/nuulab/goflow/pkg/workflowkit"
 
 	"github.com/nuulab/goflow/pkg/agent"
 	"github.com/nuulab/goflow/pkg/connect"
@@ -32,6 +36,10 @@ import (
 
 // Server is the GoFlow API server.
 type Server struct {
+	guardrails *ai.Guardrails
+	access     *Access
+	hooks      *webhook.WebhookHandler
+	metrics    *metrics.Metrics
 	llm        core.LLM
 	registry   *tools.Registry
 	engine     *workflow.Engine
@@ -176,6 +184,9 @@ func DefaultSettings() *Settings {
 
 // Config holds server configuration.
 type Config struct {
+	Guardrails *ai.Guardrails
+	Access     *Access
+	Webhooks   *webhook.WebhookHandler
 	Port       int
 	LLM        core.LLM
 	Registry   *tools.Registry
@@ -232,7 +243,10 @@ func NewServer(cfg Config) *Server {
 		cfg.Queue = queue.NewMemoryQueue(queue.Config{MaxRetries: 3})
 	}
 
-	s := &Server{
+	if cfg.Webhooks == nil {
+		cfg.Webhooks = webhook.NewWebhookHandler(cfg.Queue, cfg.Engine)
+	}
+	s := &Server{guardrails: cfg.Guardrails, access: cfg.Access, hooks: cfg.Webhooks, metrics: metrics.NewMetrics(),
 		llm:         cfg.LLM,
 		registry:    cfg.Registry,
 		engine:      cfg.Engine,
@@ -273,6 +287,7 @@ func (s *Server) Handler() http.Handler {
 	self := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { root.ServeHTTP(w, r) })
 
 	// Agents
+	s.mountOperations(mux)
 	mux.HandleFunc("/api/agents", s.corsMiddleware(s.handleAgents))
 	mux.HandleFunc("/api/agents/", s.corsMiddleware(s.handleAgent))
 
@@ -282,10 +297,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workflows/", s.corsMiddleware(s.handleWorkflow))
 	mux.HandleFunc("/.well-known/workflow/v1/webhook/", s.corsMiddleware(s.handleWorkflowWebhook))
 
-	// AI SDK (generate, stream, embed) & AI Gateway
+	// AI SDK (generate, stream, embed, media) & AI Gateway
 	mux.HandleFunc("/api/ai/generate", s.corsMiddleware(s.handleAIGenerate))
 	mux.HandleFunc("/api/ai/stream", s.corsMiddleware(s.handleAIStream))
 	mux.HandleFunc("/api/ai/embed", s.corsMiddleware(s.handleAIEmbed))
+	mux.HandleFunc("/api/ai/transcribe", s.corsMiddleware(s.handleAITranscribe))
+	mux.HandleFunc("/api/ai/speech", s.corsMiddleware(s.handleAISpeech))
+	mux.HandleFunc("/api/ai/images", s.corsMiddleware(s.handleAIImages))
 	mux.HandleFunc("/api/gateway/stats", s.corsMiddleware(s.handleGatewayStats))
 	mux.HandleFunc("/api/gateway/providers", s.corsMiddleware(s.handleGatewayProviders))
 	mux.HandleFunc("/api/gateway/generate", s.corsMiddleware(s.handleGatewayGenerate))
@@ -334,9 +352,31 @@ func (s *Server) Handler() http.Handler {
 	// WebSocket
 	mux.HandleFunc("/ws", s.handleWebSocket)
 
-	// Health check
+	// Health & readiness checks
 	mux.HandleFunc("/health", s.corsMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version.String()})
+	}))
+	mux.HandleFunc("/ready", s.corsMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		checks := map[string]string{
+			"engine": "ok",
+			"queue":  "ok",
+		}
+		status := http.StatusOK
+		if s.engine == nil {
+			checks["engine"] = "unavailable"
+			status = http.StatusServiceUnavailable
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if _, err := s.queue.Len(ctx); err != nil {
+			checks["queue"] = "unavailable"
+			status = http.StatusServiceUnavailable
+		}
+		state := "ready"
+		if status != http.StatusOK {
+			state = "not_ready"
+		}
+		writeJSON(w, status, map[string]any{"status": state, "version": version.String(), "checks": checks})
 	}))
 
 	// MCP endpoint, tool hub API, custom tools and upstream MCP servers
@@ -384,18 +424,44 @@ func (s *Server) Handler() http.Handler {
 
 	s.registerMCPRoutes(mux, self)
 
-	root = s.authMiddleware(mux)
+	root = s.bodyLimitMiddleware(s.authMiddleware(mux))
 	if s.traces != nil {
 		root = trace.NewMiddleware(trace.MiddlewareOptions{Skip: skipTracing})(root)
 	}
+	root = s.recoverMiddleware(root)
 	return root
+}
+
+const defaultMaxRequestBodyBytes int64 = 10 << 20 // 10 MiB
+
+func (s *Server) bodyLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Start starts the HTTP server.
 func (s *Server) Start(port int) error {
 	s.httpServer = &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
-		Handler: s.Handler(), // also starts the WebSocket hub
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           s.Handler(), // also starts the WebSocket hub
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	fmt.Printf("🚀 GoFlow API server starting on http://localhost:%d\n", port)
@@ -547,9 +613,11 @@ func (s *Server) createAgentHooks(agentID string) agent.Hooks {
 	}
 	return agent.NewHooks().
 		OnStart(func(ctx context.Context, task string) {
+			s.metrics.AgentRuns.Inc()
 			send("agent.started", map[string]string{"task": task})
 		}).
 		OnAfterStep(func(ctx context.Context, step agent.StepResult) {
+			s.metrics.AgentSteps.Inc()
 			send("agent.step", map[string]any{
 				"action":      step.Action.Action,
 				"observation": step.Observation,
@@ -557,6 +625,7 @@ func (s *Server) createAgentHooks(agentID string) agent.Hooks {
 			})
 		}).
 		OnToolCall(func(ctx context.Context, toolName string, input string) {
+			s.metrics.AgentToolCalls.Inc()
 			send("agent.tool_call", map[string]string{"tool": toolName, "input": input})
 		}).
 		OnComplete(func(ctx context.Context, result *agent.RunResult) {

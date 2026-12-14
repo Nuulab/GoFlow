@@ -536,7 +536,7 @@ cron:
 	}
 
 	// A bad config file fails every command.
-	_ = os.WriteFile("goflow.yaml", []byte("llm:\n  provider: mistral\n"), 0o600)
+	_ = os.WriteFile("goflow.yaml", []byte("llm:\n  provider: bogus-provider\n"), 0o600)
 	if _, err := run(t, "", "server"); err == nil || !strings.Contains(err.Error(), "llm.provider") {
 		t.Fatalf("bad provider: %v", err)
 	}

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { headers } from 'next/headers';
 import { Geist, Geist_Mono } from 'next/font/google';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import DocsSearchDialog from '@/components/search/search-dialog';
@@ -74,11 +75,12 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function Layout({ children }: LayoutProps<'/'>) {
+export default async function Layout({ children }: LayoutProps<'/'>) {
+  const nonce = (await headers()).get('x-nonce') ?? undefined;
   return (
     <html lang="en" className={`${sans.variable} ${mono.variable}`} suppressHydrationWarning>
       <body className="flex min-h-screen flex-col font-sans">
-        <RootProvider search={{ SearchDialog: DocsSearchDialog }}>{children}</RootProvider>
+        <RootProvider theme={{ nonce }} search={{ SearchDialog: DocsSearchDialog }}>{children}</RootProvider>
       </body>
     </html>
   );

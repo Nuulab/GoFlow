@@ -92,13 +92,13 @@ func TestResolve(t *testing.T) {
 	if want := []string{"core", "gateway", "sandbox", "console"}; !slices.Equal(ids(got), want) {
 		t.Errorf("default = %v, want %v", ids(got), want)
 	}
-	got, err = Resolve([]string{"trace, preview"})
+	got, err = Resolve([]string{"trace, runner"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"core", "gateway", "trace", "preview", "runner", "sandbox"} {
+	for _, id := range []string{"core", "gateway", "trace", "runner", "sandbox"} {
 		if !slices.Contains(ids(got), id) {
-			t.Errorf("trace,preview: missing %s in %v", id, ids(got))
+			t.Errorf("trace,runner: missing %s in %v", id, ids(got))
 		}
 	}
 	all, err := Resolve([]string{"all"})

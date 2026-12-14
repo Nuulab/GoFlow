@@ -155,13 +155,15 @@ func NormalizeProvider(p string) string {
 		return "anthropic"
 	case "gemini", "google", "googleai", "google-ai":
 		return "gemini"
+	case "xai", "grok":
+		return "xai"
 	default:
 		return strings.ToLower(strings.TrimSpace(p))
 	}
 }
 
 // ValidProviders lists accepted llm.provider values.
-var ValidProviders = []string{"openai", "anthropic", "claude", "gemini", "google"}
+var ValidProviders = []string{"openai", "anthropic", "claude", "gemini", "google", "ollama", "azure", "bedrock", "openrouter", "responses", "vertex", "groq", "deepseek", "xai", "grok", "mistral", "together", "perplexity", "cohere"}
 
 // ErrUnknownProvider is returned for an llm.provider that isn't supported.
 var ErrUnknownProvider = errors.New("unknown llm.provider")
@@ -170,7 +172,7 @@ var ErrUnknownProvider = errors.New("unknown llm.provider")
 func Validate(v *viper.Viper) error {
 	if p := v.GetString("llm.provider"); p != "" {
 		switch NormalizeProvider(p) {
-		case "openai", "anthropic", "gemini":
+		case "openai", "anthropic", "gemini", "ollama", "azure", "bedrock", "openrouter", "responses", "vertex", "groq", "deepseek", "xai", "mistral", "together", "perplexity", "cohere":
 		default:
 			return fmt.Errorf("%w %q (use one of %s)", ErrUnknownProvider, p, strings.Join(ValidProviders, ", "))
 		}

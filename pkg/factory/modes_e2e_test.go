@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nuulab/goflow/pkg/factory/integrations/github"
 	"github.com/nuulab/goflow/pkg/factory/sentinel"
 )
 
@@ -231,7 +230,7 @@ func TestE2E_SelfHealingCITriggers(t *testing.T) {
 	}
 
 	// Verify GitHub webhook parser.
-	ghEv, ok := ParseGitHubDeliveryToSystemEvent(&github.Delivery{
+	ghEv, ok := ParseGitHubDeliveryToSystemEvent(&GitHubDelivery{
 		Event:      "workflow_run",
 		Repository: "nuulab/goflow",
 		Body:       []byte(`{"action":"completed","workflow_run":{"id":99,"name":"CI","conclusion":"failure","head_branch":"main","head_sha":"abc123"}}`),

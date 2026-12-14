@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,10 +17,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 // OTLPConfig configures an OTLPExporter (OTLP/HTTP with JSON encoding).
 type OTLPConfig struct {
+	GRPC bool
 	// Endpoint is the collector base URL, e.g. "http://localhost:4318" (Jaeger,
 	// Tempo, an OpenTelemetry Collector) or "https://api.honeycomb.io".
 	// "/v1/traces" is appended unless the URL already ends with it.
@@ -58,6 +60,11 @@ func OTLPConfigFromEnv() (cfg OTLPConfig, ok bool) {
 	if cfg.Endpoint == "" {
 		return cfg, false
 	}
+	protocol := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+	if protocol == "" {
+		protocol = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
+	}
+	cfg.GRPC = protocol == "grpc"
 	cfg.Headers = ParseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))
 	for k, v := range ParseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS")) {
 		cfg.Headers[k] = v
@@ -84,6 +91,7 @@ func ParseOTLPHeaders(s string) map[string]string {
 // do not fit in the queue, or whose batch fails to send, are counted in
 // Dropped; Err reports the last export error.
 type OTLPExporter struct {
+	conn     *grpc.ClientConn
 	cfg      OTLPConfig
 	url      string
 	ch       chan SpanData
@@ -133,6 +141,13 @@ func NewOTLPExporter(cfg OTLPConfig) (*OTLPExporter, error) {
 		flushReq: make(chan chan error),
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
+	}
+	if cfg.GRPC {
+		conn, err := dialCollector(cfg.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		e.conn = conn
 	}
 	go e.loop()
 	return e, nil
@@ -201,6 +216,9 @@ func (e *OTLPExporter) Shutdown(ctx context.Context) error {
 
 func (e *OTLPExporter) loop() {
 	defer close(e.done)
+	if e.conn != nil {
+		defer e.conn.Close()
+	}
 	t := time.NewTicker(e.cfg.FlushInterval)
 	defer t.Stop()
 	var batch []SpanData
@@ -247,10 +265,7 @@ func (e *OTLPExporter) loop() {
 }
 
 func (e *OTLPExporter) export(spans []SpanData) error {
-	body, err := json.Marshal(EncodeOTLP(spans, e.cfg.ServiceName, e.cfg.ResourceAttrs))
-	if err == nil {
-		err = e.post(body)
-	}
+	err := e.sendBatch(spans)
 	e.errMu.Lock()
 	e.lastErr = err
 	e.errMu.Unlock()
@@ -342,10 +357,20 @@ func encodeSpan(s SpanData) map[string]any {
 	}
 	switch s.Kind {
 	case KindLLM:
+		attrs = append(attrs, kv("gen_ai.operation.name", "chat"))
 		alias(AttrProvider, "gen_ai.system")
 		alias(AttrModel, "gen_ai.request.model")
 		alias(AttrTokensIn, "gen_ai.usage.input_tokens")
 		alias(AttrTokensOut, "gen_ai.usage.output_tokens")
+		alias(AttrCacheReadTokens, "gen_ai.usage.cache_read_input_tokens")
+		alias(AttrCacheWriteTokens, "gen_ai.usage.cache_creation_input_tokens")
+		alias(AttrReasoningTokens, "gen_ai.usage.reasoning_tokens")
+	case KindTool:
+		attrs = append(attrs, kv("gen_ai.operation.name", "execute_tool"))
+		alias(AttrTool, "gen_ai.tool.name")
+	case KindAgent:
+		attrs = append(attrs, kv("gen_ai.operation.name", "invoke_agent"))
+		alias(AttrAgentID, "gen_ai.agent.name")
 	case KindHTTP:
 		alias(AttrHTTPMethod, "http.request.method")
 		alias(AttrHTTPStatus, "http.response.status_code")

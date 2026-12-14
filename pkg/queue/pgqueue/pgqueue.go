@@ -788,3 +788,42 @@ func (q *Queue) PurgeSucceeded(ctx context.Context, olderThan time.Duration) (in
 	tag, err := q.pool.Exec(ctx, q.sql.purge, q.cfg.Queue, secs(olderThan))
 	return tag.RowsAffected(), err
 }
+
+// Recent returns the latest jobs in this queue across all workers. A job ID
+// selects a single row. Status uses the public queue.JobStatus vocabulary.
+func (q *Queue) Recent(ctx context.Context, id, status string, limit int) ([]JobInfo, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 10000
+	}
+	if status == "all" {
+		status = ""
+	}
+	rows, err := q.pool.Query(ctx, `SELECT `+jobColumns+`, public_status, coalesce(last_error,''),coalesce(leased_by,''),lease_expires_at
+ FROM (SELECT *,CASE status
+ WHEN 'queued' THEN CASE WHEN run_at>now() THEN 'scheduled' ELSE 'pending' END
+ WHEN 'leased' THEN 'running' WHEN 'dead' THEN 'failed' WHEN 'succeeded' THEN 'completed' END AS public_status
+ FROM `+q.sql.jobs+` WHERE queue=$1 AND ($2='' OR id=$2)) j
+ WHERE ($3='' OR public_status=$3) ORDER BY created_at DESC,seq DESC LIMIT $4`, q.cfg.Queue, id, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []JobInfo
+	for rows.Next() {
+		var item JobInfo
+		job, err := scanJob(rows, &item.Status, &item.LastError, &item.LeasedBy, &item.LeaseExpiresAt)
+		if err != nil {
+			return nil, err
+		}
+		item.Job = job
+		list = append(list, item)
+	}
+	return list, rows.Err()
+}
+
+// PurgeDead deletes only the dead letters and corresponding terminal jobs in this queue.
+func (q *Queue) PurgeDead(ctx context.Context) error {
+	_, err := q.pool.Exec(ctx, `WITH gone AS (DELETE FROM `+q.sql.dead+` WHERE queue=$1 RETURNING id)
+ DELETE FROM `+q.sql.jobs+` WHERE queue=$1 AND status='dead' AND id IN (SELECT id FROM gone)`, q.cfg.Queue)
+	return err
+}

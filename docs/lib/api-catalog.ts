@@ -2,6 +2,7 @@
 // (pkg/api/server.go `Handler()` and pkg/api/mcp.go). Shapes mirror the Go
 // handlers and the JSON tags of the structs they serialize. Used by
 // <ApiPlayground />.
+import { BUILD_VERSION } from './version';
 import type { ApiEndpoint, ApiGroup } from './api-types';
 
 export const apiGroups: ApiGroup[] = [
@@ -69,6 +70,31 @@ export const apiGroups: ApiGroup[] = [
     id: 'mcp',
     title: 'MCP',
     description: 'The Streamable HTTP MCP endpoint and the upstream MCP servers whose tools the server re-exports.',
+  },
+  {
+    id: 'memory',
+    title: 'Memory',
+    description: 'Long-term fact extraction, hybrid vector/keyword recall, and temporal history via pkg/memory.',
+  },
+  {
+    id: 'traces',
+    title: 'Traces',
+    description: 'Search traces and spans, inspect full span trees, export OTLP, and subscribe over SSE.',
+  },
+  {
+    id: 'workflow-kit',
+    title: 'Workflow Kit',
+    description: 'Multi-tenant user-defined workflows, action catalogs, durable runs, webhooks, and tenant tokens.',
+  },
+  {
+    id: 'factory',
+    title: 'Factory',
+    description: 'Software factory projects, work orders, autonomous missions, Ed25519 receipts, and human approvals.',
+  },
+  {
+    id: 'harness',
+    title: 'Coding Harness',
+    description: 'Minimalist coding-agent sessions with 4 core tools, JSONL session trees, model hot-swap, and SSE.',
   },
 ];
 
@@ -1804,5 +1830,115 @@ export const apiEndpoints: ApiEndpoint[] = [
       },
     ],
     response: { status: 'removed', name: 'github' },
+  },
+  {
+    id: 'health.ready',
+    group: 'health',
+    method: 'GET',
+    path: '/ready',
+    summary: 'Readiness probe',
+    description: 'Returns 200 when the workflow engine and queue are initialized, or 503 if any core subsystem is unavailable.',
+    response: { status: 'ready', version: `v${BUILD_VERSION}`, checks: { engine: 'ok', queue: 'ok' } },
+  },
+  {
+    id: 'memory.add',
+    group: 'memory',
+    method: 'POST',
+    path: '/api/memory/memories',
+    summary: 'Add memories',
+    description: 'Extracts and reconciles long-term facts from messages or text, scoped by user, agent, or run.',
+    body: { user_id: 'ada', messages: [{ role: 'user', content: 'Prefer pnpm over npm.' }] },
+    response: { results: [{ id: 'mem_1', memory: 'Prefers pnpm over npm', event: 'ADD' }] },
+  },
+  {
+    id: 'memory.search',
+    group: 'memory',
+    method: 'POST',
+    path: '/api/memory/memories/search',
+    summary: 'Search memories',
+    description: 'Hybrid vector and keyword recall across stored long-term memories.',
+    body: { user_id: 'ada', query: 'package manager preference', limit: 5 },
+    response: { results: [{ id: 'mem_1', memory: 'Prefers pnpm over npm', score: 0.94 }] },
+  },
+  {
+    id: 'traces.list',
+    group: 'traces',
+    method: 'GET',
+    path: '/api/traces',
+    summary: 'List recent traces',
+    description: 'Query recent trace summaries with optional kind, status, text, and time-range filters.',
+    response: { traces: [{ trace_id: '4bf92f3577b34da6a3ce929d0e0e4736', name: 'POST /api/ai/generate', status: 'ok', duration_ms: 412 }] },
+  },
+  {
+    id: 'workflowkit.workflows.list',
+    group: 'workflow-kit',
+    method: 'GET',
+    path: '/api/workflow-kit/workflows',
+    summary: 'List Workflow Kit workflows',
+    description: 'Returns tenant-scoped end-user workflow definitions.',
+    response: { workflows: [{ id: 'wf_1', name: 'New signup onboarding', enabled: true, version: 2 }] },
+  },
+  {
+    id: 'factory.projects.list',
+    group: 'factory',
+    method: 'GET',
+    path: '/api/factory/v1/projects',
+    summary: 'List Factory projects',
+    description: 'Returns configured software factory projects, execution modes, and delivery policies.',
+    response: { projects: [{ id: 'proj_1', key: 'GF', name: 'GoFlow', execution_mode: 'pipeline' }] },
+  },
+  {
+    id: 'harness.sessions.create',
+    group: 'harness',
+    method: 'POST',
+    path: '/api/harness/sessions',
+    summary: 'Create coding harness session',
+    description: 'Creates a new coding-agent harness session (requires GOFLOW_HARNESS=1).',
+    body: { model: 'anthropic/claude-sonnet-4-5', work_dir: '.' },
+    response: { id: 'sess_1', model: 'anthropic/claude-sonnet-4-5', profile: 'safe' },
+  },
+  {
+    id: 'harness.sessions.prompt',
+    group: 'harness',
+    method: 'POST',
+    path: '/api/harness/sessions/:id/prompt',
+    summary: 'Stream a prompt to a harness session',
+    description: 'Runs a turn in the coding-agent session and streams tool calls and text deltas over SSE.',
+    params: [{ name: 'id', in: 'path', required: true, description: 'Session ID.', example: 'sess_1' }],
+    body: { prompt: 'Run go test ./... and summarize failures.' },
+    stream: 'sse',
+    response: { type: 'done', text: 'All tests passed.' },
+  },
+  {
+    id: 'ai.transcribe',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/transcribe',
+    summary: 'Transcribe audio to text',
+    description:
+      'Speech-to-text transcription using a configured core.Transcriber provider (e.g. OpenAI Whisper or Groq Whisper). Accepts base64-encoded audio bytes.',
+    body: { audio: 'UklGRiQAAABXQVZF', filename: 'clip.wav', language: 'en', model: 'whisper-1' },
+    response: { text: 'Hello from GoFlow.', language: 'en', duration: 1.4, model: 'whisper-1', provider: 'openai' },
+  },
+  {
+    id: 'ai.speech',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/speech',
+    summary: 'Synthesize speech from text',
+    description:
+      'Text-to-speech synthesis using a configured core.SpeechSynthesizer provider. Returns base64-encoded audio bytes and MIME type.',
+    body: { text: 'Welcome to GoFlow.', voice: 'alloy', format: 'mp3', model: 'tts-1' },
+    response: { audio: 'SUQzAwAAAA==', mime: 'audio/mpeg', format: 'mp3', model: 'tts-1', provider: 'openai' },
+  },
+  {
+    id: 'ai.images',
+    group: 'ai',
+    method: 'POST',
+    path: '/api/ai/images',
+    summary: 'Generate images from text',
+    description: 'Text-to-image generation using a configured core.ImageGenerator provider (e.g. OpenAI gpt-image-1).',
+    body: { prompt: 'A minimalist gopher running through a workflow graph', size: '1024x1024', n: 1 },
+    response: { images: [{ data: 'iVBORw0KGgo=', mime: 'image/png' }], model: 'gpt-image-1', provider: 'openai' },
   },
 ];

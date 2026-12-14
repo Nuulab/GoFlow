@@ -135,7 +135,8 @@ var serverCmd = &cobra.Command{
 API (/api/tools), AI Gateway, workspace agent and Connect, plus queue workers
 and the cron scheduler (--mode all, the default).
 
-Without --redis the queue is in-memory and workers run in this process.
+Set GOFLOW_DATABASE_URL for PostgreSQL or --redis for Redis/DragonflyDB.
+With neither configured the queue runs in memory.
 Set --api-key (or GOFLOW_API_KEY) to require "Authorization: Bearer <key>".`,
 	Args: cobra.NoArgs,
 	RunE: serverRunE,
@@ -145,8 +146,9 @@ func serverRunE(cmd *cobra.Command, args []string) error { return runService(cmd
 
 var workerCmd = &cobra.Command{
 	Use:   "worker",
-	Short: "Start a job worker (needs Redis/DragonflyDB)",
-	Long: `Start a GoFlow worker that processes queued jobs from Redis/DragonflyDB.
+	Short: "Start a job worker for PostgreSQL, Redis or DragonflyDB",
+	Long: `Start a GoFlow worker that processes queued jobs from PostgreSQL
+(GOFLOW_DATABASE_URL) or Redis/DragonflyDB (--redis or GOFLOW_REDIS).
 
 Built-in job types: agent_task, ai_generate, workflow_start (see 'goflow job enqueue --help').`,
 	Args: cobra.NoArgs,

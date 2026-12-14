@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,35 @@ func TestNormalizeServer(t *testing.T) {
 	for _, bad := range []string{"", "f.example.com", "http://f.example.com", "https://u:p@f.example.com", "https://f.example.com/?a=1"} {
 		if _, err := NormalizeServer(bad); err == nil {
 			t.Errorf("NormalizeServer(%q) accepted", bad)
+		}
+	}
+}
+
+func TestConnectPageCSP(t *testing.T) {
+	h := Handler(NewSession(&MemoryKeychain{}, filepath.Join(t.TempDir(), "desktop.json"), nil))
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+		return w
+	}
+	page := get("/desktop/")
+	policy := strings.Split(page.Header().Get("Content-Security-Policy"), "; ")
+	for _, directive := range []string{"default-src 'none'", "script-src 'self'", "style-src 'self'", "connect-src 'self'", "form-action 'none'", "frame-ancestors 'none'", "base-uri 'none'"} {
+		if !slices.Contains(policy, directive) {
+			t.Errorf("missing %q in %v", directive, policy)
+		}
+	}
+	html := page.Body.String()
+	if strings.Contains(html, "<script>") || strings.Contains(html, "<style>") {
+		t.Error("inline assets would be blocked on the connection screen")
+	}
+	for path, kind := range map[string]string{"/desktop/connect.js": "javascript", "/desktop/connect.css": "text/css"} {
+		asset := get(path)
+		if !strings.Contains(html, `"`+path+`"`) || asset.Body.Len() == 0 || !strings.Contains(asset.Header().Get("Content-Type"), kind) {
+			t.Errorf("missing or invalid asset %s", path)
 		}
 	}
 }
