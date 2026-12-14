@@ -88,7 +88,7 @@
     }
   },
   "dependencies": {
-    "preact": "^10.29.8"
+    "preact": "^11.3.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
