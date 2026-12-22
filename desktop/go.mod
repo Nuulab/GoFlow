@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	github.com/nuulab/goflow v0.0.0-00010101000000-000000000000
-	github.com/wailsapp/wails/v2 v2.17.2
-	github.com/zalando/go-keyring v0.2.8
+	github.com/wailsapp/wails/v2 v2.17.3
+	github.com/zalando/go-keyring v0.2.9
 )
 
 require (
@@ -55,7 +55,7 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
-	google.golang.org/grpc v1.85.0 // indirect
+	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
